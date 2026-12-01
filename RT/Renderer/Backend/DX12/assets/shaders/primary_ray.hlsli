@@ -10,8 +10,8 @@ struct PrimaryRayPayload
     uint primitive_idx;
     float2 barycentrics;
     float hit_distance;
-    int start_segment;                          // what level segment did the ray start in?
-    int hit_segment;                           // what level segment (if any) does the hit belong to.  Could look this up with instance and primitive idx's, but simpler to just record it here.
+	int start_segment;
+	int hit_segment;
 };
 
 void TracePrimaryRay(RayDesc ray, inout PrimaryRayPayload payload, uint2 pixel_pos, uint render_mask)
@@ -26,7 +26,7 @@ void TracePrimaryRay(RayDesc ray, inout PrimaryRayPayload payload, uint2 pixel_p
 	ray_query.TraceRayInline(
 		g_scene,
 		RAY_FLAG_CULL_BACK_FACING_TRIANGLES,
-        render_mask,
+		render_mask,
 		ray
 	);
 	
@@ -39,84 +39,52 @@ void TracePrimaryRay(RayDesc ray, inout PrimaryRayPayload payload, uint2 pixel_p
 		{
 			case CANDIDATE_NON_OPAQUE_TRIANGLE:
 			{
-                uint instance_idx = ray_query.CandidateInstanceIndex();
-                uint primitive_idx = ray_query.CandidatePrimitiveIndex();
-
-                InstanceData instance_data = g_instance_data_buffer[instance_idx];
-                RT_Triangle hit_triangle = GetHitTriangle(instance_data.triangle_buffer_idx, primitive_idx);
-                float hit_distance = ray_query.CandidateTriangleRayT();
-
+				uint instance_idx = ray_query.CandidateInstanceIndex();
+				uint primitive_idx = ray_query.CandidatePrimitiveIndex();
+				InstanceData instance_data = g_instance_data_buffer[instance_idx];
+				RT_Triangle hit_triangle = GetHitTriangle(instance_data.triangle_buffer_idx, primitive_idx);
+				float hit_distance = ray_query.CandidateTriangleRayT();
 				Material hit_material;
+				bool valid_hit = true;
 
-                bool valid_hit = true;
+				if (tweak.retrace_rays && payload.start_segment != -1 &&
+					hit_triangle.segment != -1 && hit_triangle.segment != payload.start_segment)
+				{
+					RayDesc retrace_ray;
+					retrace_ray.Origin = ray.Origin + ray.Direction * hit_distance;
+					retrace_ray.Direction = -ray.Direction;
+					retrace_ray.TMin = 0.0;
+					retrace_ray.TMax = hit_distance + 1.0;
 
-                if (tweak.retrace_rays && payload.start_segment != -1)  // retrace rays to handle intersecting level segments
-                {
-                   // bool found = false;
+					PortalRetraceRayPayload retrace;
+					retrace.search_segment = hit_triangle.segment;
+					retrace.found = false;
+					retrace.hit_distance = RT_RAY_T_MAX;
+					retrace.next_segment = -1;
+					TracePortalRetraceRay(retrace_ray, retrace, pixel_pos, false);
 
-                    // first check if the hit triangle is part of the segment we are looking for
-                    if (hit_triangle.segment != -1 && hit_triangle.segment != payload.start_segment)
-                    {
-                       // if not, setup a retrace ray that starts at the hit location and shoots back to the viewer
-                        float3 newOrigin = ray.Origin + (ray.Direction * hit_distance);
-                        RayDesc retrace_ray;
-                        retrace_ray.Origin = newOrigin;
-                        retrace_ray.Direction = ray.Direction * -1.0;
-                        retrace_ray.TMin = 0.0;
-                        retrace_ray.TMax = hit_distance + 1.0;	// add just a little bit to distance... it helps when the camera is close to a portal surface.
-
-                        // setup retrace to check if it passes through portal that leads to segment hit happened in.
-                        PortalRetraceRayPayload retrace_payload;
-                        retrace_payload.search_segment = hit_triangle.segment;
-                        retrace_payload.found = false;
-                        retrace_payload.hit_distance = RT_RAY_T_MAX;
-                        retrace_payload.next_segment = -1;
-
-                        TracePortalRetraceRay(retrace_ray, retrace_payload, pixel_pos, false);
-
-                        // retrace did pass through portal that leads to where the hit happened
-                        if (retrace_payload.found)
-                        {
-                            // does that portal lead to where the player ship is?
-                            if (retrace_payload.next_segment != payload.start_segment)
-                            {
-                                // if it does not, do one more retrace
-                                retrace_payload.search_segment = retrace_payload.next_segment;
-                                retrace_payload.found = false;
-                                retrace_payload.hit_distance = RT_RAY_T_MAX;
-                                retrace_payload.next_segment = -1;
-
-                                TracePortalRetraceRay(retrace_ray, retrace_payload, pixel_pos, false);
-                                if (!retrace_payload.found)
-                                {
-                                    // failed second retrace, not valid hit
-                                    valid_hit = false;
-                                }
-                            }
-                           
-                        }
-                        else
-                        {
-                            valid_hit = false;
-                        }
-                    }
-
-                }
+					if (retrace.found && retrace.next_segment != payload.start_segment)
+					{
+						retrace.search_segment = retrace.next_segment;
+						retrace.found = false;
+						retrace.hit_distance = RT_RAY_T_MAX;
+						retrace.next_segment = -1;
+						TracePortalRetraceRay(retrace_ray, retrace, pixel_pos, false);
+					}
+					valid_hit = retrace.found;
+				}
 
 				// Check for transparency on hit candidate
-               
-                if (valid_hit && !IsHitTransparent(
-                    instance_idx,
-                    primitive_idx,
-                    ray_query.CandidateTriangleBarycentrics(),
-                    pixel_pos,
-                    hit_material
-                ))
-                {
-                    ray_query.CommitNonOpaqueTriangleHit();
-                }
-                    
-               
+				if (valid_hit && !IsHitTransparent(
+					ray_query.CandidateInstanceIndex(),
+					ray_query.CandidatePrimitiveIndex(),
+					ray_query.CandidateTriangleBarycentrics(),
+					pixel_pos,
+					hit_material
+				))
+				{
+					ray_query.CommitNonOpaqueTriangleHit();
+				}
 				break;
 			}
 		}
@@ -126,35 +94,30 @@ void TracePrimaryRay(RayDesc ray, inout PrimaryRayPayload payload, uint2 pixel_p
 	// Determine instance/primitive indices, barycentrics and the hit distance
 	// Default values are set for a ray miss
 
+	payload.instance_idx = ~0;
+	payload.primitive_idx = ~0;
+	payload.barycentrics = float2(0.0, 0.0);
+	payload.hit_distance = RT_RAY_T_MAX;
+	payload.hit_segment = -1;
+
 	switch (ray_query.CommittedStatus())
 	{
 		case COMMITTED_TRIANGLE_HIT:
 		{
-            float hit_distance = ray_query.CommittedRayT();
-
-            uint instance_idx = ray_query.CommittedInstanceIndex();
-            uint primitive_idx = ray_query.CommittedPrimitiveIndex();
-
-            InstanceData instance_data = g_instance_data_buffer[instance_idx];
-            RT_Triangle hit_triangle = GetHitTriangle(instance_data.triangle_buffer_idx, primitive_idx);
-           
-            payload.instance_idx = instance_idx;
-            payload.primitive_idx = primitive_idx;
-            payload.barycentrics = ray_query.CommittedTriangleBarycentrics();
-            payload.hit_distance = hit_distance;
-            payload.hit_segment = hit_triangle.segment;
-
-            break;
+			// Triangle hit
+			payload.instance_idx = ray_query.CommittedInstanceIndex();
+			payload.primitive_idx = ray_query.CommittedPrimitiveIndex();
+			payload.barycentrics = ray_query.CommittedTriangleBarycentrics();
+			payload.hit_distance = ray_query.CommittedRayT();
+			InstanceData instance_data = g_instance_data_buffer[payload.instance_idx];
+			RT_Triangle hit_triangle = GetHitTriangle(instance_data.triangle_buffer_idx, payload.primitive_idx);
+			payload.hit_segment = hit_triangle.segment;
+			break;
 		}
 		// We do not need this case because we initialize the values by default to be as if the ray missed
 		case COMMITTED_NOTHING:
 		{
-            payload.instance_idx = ~0;
-            payload.primitive_idx = ~0;
-            payload.barycentrics = float2(0.0, 0.0);
-            payload.hit_distance = RT_RAY_T_MAX;
-            payload.hit_segment = -1;
-
+			// Missed
 			break;
 		}
 	}
@@ -182,7 +145,7 @@ struct HitGeometry
 
 void GetHitGeometryFromRay(RayDesc ray,
     uint instance_index, uint primitive_index, float2 barycentrics, float hit_distance,
-    uint recursion_depth, int2 pixel_pos, int2 render_dim, inout HitGeometry OUT,bool do_parallax)
+    uint recursion_depth, int2 pixel_pos, int2 render_dim, inout HitGeometry OUT)
 {
     // -------------------------------------------------------------------------------------
     // Determine gbuffer hit world direction value
@@ -207,73 +170,8 @@ void GetHitGeometryFromRay(RayDesc ray,
         float2 uv = (float2)0;
 		float3 interpolated_normal = (float3)0;
 		float3 tangent = (float3)0;
-        GetHitMaterialAndUVs(OUT.instance_data, OUT.hit_triangle, instance_index, pixel_pos, barycentrics, OUT.material_index, uv, interpolated_normal, tangent);
+        GetHitMaterialAndUVs(OUT.instance_data, OUT.hit_triangle, barycentrics, OUT.material_index, uv, interpolated_normal, tangent);
         Material hit_material = g_materials[OUT.material_index];
-
-        // ==========================================================================
-        // parallax mapping
-        // ==========================================================================
-        if (do_parallax)
-        {
-            Texture2D tex_height = GetTextureFromIndex(hit_material.height_index);
-
-            float3 bitangent = cross(normalize(tangent), normalize(interpolated_normal)) * OUT.hit_triangle.tangent0.w;
-
-            float3x3 rayTBN = float3x3(normalize(tangent.xyz), normalize(bitangent), normalize(interpolated_normal));
-
-            float3 viewDir = normalize(mul(rayTBN, normalize(ray.Direction.xyz)));
-
-            //Steep Parallax
-            const float minLayers = 8.0;
-            const float maxLayers = 64.0;
-
-            // reduce the number of layers by angle (if we are looking straight at the surface we don't need as many layers)
-            float numLayers = lerp(maxLayers, minLayers, max(dot(float3(0.0, 0.0, 1.0), viewDir), 0.0));
-
-            float layerDepth = 1.0 / numLayers;
-
-            float currentLayerDepth = 0.5;  // start the search in the middle of the height map.
-            float2 currentUV = uv;
-            float currentDepthMapValue = (tex_height.SampleLevel(g_sampler_linear_wrap, currentUV, 0).r);
-
-            float prevLayerDepth = 0;
-            float2 prevUV = (float2)0;
-            float prevDepthMapValue = 0;
-
-            // check to see if layerdepth is less than depthmapvalue.  If so the parallax should pop out, otherwise it should recess in.  
-            // In other words popout will control the direction we search for the correct layerdepth
-            bool popout = currentLayerDepth < currentDepthMapValue;
-
-            float2 P = viewDir.xy * 0.2;  // search down
-
-            if (popout)  // reverse search to up.
-            {
-                P *= -1.0;
-                layerDepth *= -1.0;
-            }
-
-            float2 deltaUV = (P / numLayers);
-
-            for (uint parallaxStep=0; parallaxStep<64 && ((currentLayerDepth < currentDepthMapValue) == popout); ++parallaxStep)  // if we were originally below depthmapvalue... see if we are now above, if we were above depthmapvalue... see if we are now below.
-            {
-                prevUV = currentUV;
-                prevDepthMapValue = currentDepthMapValue;
-                prevLayerDepth = currentLayerDepth;
-
-                currentUV += deltaUV;
-                currentDepthMapValue = (tex_height.SampleLevel(g_sampler_linear_wrap, currentUV, 0).r);
-                currentLayerDepth -= layerDepth;
-            }
-
-            // Occlusion Pass 
-            float currentDepthDiff = currentLayerDepth - currentDepthMapValue;
-            float prevDepthDiff = prevDepthMapValue - prevLayerDepth;
-            float totalDepthDiff = currentDepthDiff + prevDepthDiff;
-
-            float weight = abs(totalDepthDiff)>1e-6 && isfinite(totalDepthDiff) ? saturate(prevDepthDiff / totalDepthDiff) : 0.0;
-
-            uv = prevUV + (deltaUV * weight);
-        }
 
         float3 emissive_factor = UnpackRGBE(hit_material.emissive_factor);
 		float4 color_mod = UnpackRGBA(OUT.instance_data.material_color)*UnpackRGBA(OUT.hit_triangle.color);
@@ -298,6 +196,7 @@ void GetHitGeometryFromRay(RayDesc ray,
 
 			OUT.emissive *= color_mod.rgb;
 			OUT.emissive *= emissive_factor;
+			OUT.emissive *= GlowScale(hit_material);
         }
         else
         {
@@ -332,7 +231,7 @@ void GetHitGeometryFromRay(RayDesc ray,
 
             if (recursion_depth == 0)
             {
-                // Cockpit geometry is traced with a fixed FOV. Its ray-cone
+                // Cockpit geometry is traced with a fixed FOV.  Its ray-cone
                 // neighbours must use that same projection or the world-FOV
                 // mismatch selects excessively blurry texture/normal mips.
                 bool cockpit_geometry =
@@ -438,6 +337,7 @@ void GetHitGeometryFromRay(RayDesc ray,
                 OUT.metallic  = tweak.override_metallic;
                 OUT.roughness = tweak.override_roughness;
             }
+            OUT.roughness = max(OUT.roughness * tweak.roughness_scale, 0.02f); // Roughness (renderer value x pilot %)
 
             // Increase the roughness of secondary bounces to combat fireflies
             // ad-hoc implementation, TODO: learn about path space regularization
@@ -478,6 +378,45 @@ void GetHitGeometryFromRay(RayDesc ray,
             OUT.albedo *= color_mod.rgb;
             OUT.emissive *= color_mod.rgb;
             OUT.emissive *= emissive_factor;
+            OUT.emissive *= GlowScale(hit_material);
+
+            // Soft wall overlay: blend it over the wall texture by its alpha (see g_hit_overlay_alpha)
+            if (g_hit_overlay_alpha < 1.0 && g_hit_base_material != 0xFFFFFFFF && g_hit_base_material != OUT.material_index)
+            {
+                Material base_material = g_materials[g_hit_base_material];
+                if (!(base_material.flags & RT_MaterialFlag_BlackbodyRadiator))
+                {
+                    Texture2D tex_base_albedo = GetTextureFromIndex(base_material.albedo_index);
+                    Texture2D tex_base_emissive = GetTextureFromIndex(base_material.emissive_index);
+                    float3 base_albedo, base_emissive;
+                    if (tweak.albedo_sample_linear)
+                    {
+                        base_albedo = SampleTextureAnisotropic(tex_base_albedo, g_sampler_linear_wrap, tex_gradient1, tex_gradient2, g_hit_base_uv).rgb;
+                        base_emissive = SampleTextureAnisotropic(tex_base_emissive, g_sampler_linear_wrap, tex_gradient1, tex_gradient2, g_hit_base_uv).rgb;
+                    }
+                    else
+                    {
+                        base_albedo = SampleTextureAnisotropic(tex_base_albedo, g_sampler_point_wrap, tex_gradient1, tex_gradient2, g_hit_base_uv).rgb;
+                        base_emissive = SampleTextureAnisotropic(tex_base_emissive, g_sampler_point_wrap, tex_gradient1, tex_gradient2, g_hit_base_uv).rgb;
+                    }
+                    base_albedo *= color_mod.rgb;
+                    base_emissive *= color_mod.rgb * UnpackRGBE(base_material.emissive_factor) * GlowScale(base_material);
+                    OUT.albedo = lerp(base_albedo, OUT.albedo, g_hit_overlay_alpha);
+                    OUT.emissive = lerp(base_emissive, OUT.emissive, g_hit_overlay_alpha);
+                }
+            }
+
+            // Flickering glow (reactor walls): faint and uneven most of the time, a whitish
+            // flash now and then; a new state every couple of frames, each wall out of step.
+            if (hit_material.flags & RT_MaterialFlag_Flicker)
+            {
+                const uint step = g_global_cb.frame_index / 2;
+                const float seed = float(step) + float(OUT.hit_triangle.segment) * 37.0;
+                const float h = frac(sin(seed * 12.9898) * 43758.5453);
+                const float level = 0.45 + 0.30 * h;
+                const float glow = dot(OUT.emissive, float3(0.3, 0.59, 0.11));
+                OUT.emissive = h > 0.86 ? lerp(OUT.emissive, glow.xxx * 1.6, 0.65) * 1.25 : OUT.emissive * level;
+            }
         }
     }
 }

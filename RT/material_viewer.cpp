@@ -13,6 +13,7 @@ extern "C"
 	#include "piggy.h"
 	#include "3d.h"
 	#include "globvars.h"
+	#undef bool
 };
 
 #include "material_viewer.h"
@@ -614,7 +615,7 @@ void RT_DoMaterialViewerMenus()
 				ImGui::Checkbox("Highlight: Is Blackbody", &viewer.highlight_blackbodies);
 				ImGui::Checkbox("Highlight: Not casting shadows", &viewer.highlight_no_casting_shadows);
 				ImGui::Checkbox("Highlight: Is Light", &viewer.highlight_lights);
-				ImGui::Checkbox("Highlight: FSR2 reactive mask", &viewer.highlight_fsr2_reactive_mask);
+				ImGui::Checkbox("Highlight: FSR 3.1 reactive mask", &viewer.highlight_fsr2_reactive_mask);
 				ImGui::Checkbox("Highlight: Has Normal Map", &viewer.highlight_has_normal_map);
 				ImGui::Checkbox("Highlight: Has Metalness Map", &viewer.highlight_has_metalness_map);
 				ImGui::Checkbox("Highlight: Has Roughness Map", &viewer.highlight_has_roughness_map);
@@ -1028,7 +1029,7 @@ void RT_DoMaterialViewerMenus()
 			}
 
 			bool is_fsr2_reactive_mask = first_material->flags & RT_MaterialFlag_Fsr2ReactiveMask;
-			bool is_fsr2_reactive_changed = ImGui::Checkbox("FSR2 Reactive Mask", &is_fsr2_reactive_mask);
+			bool is_fsr2_reactive_changed = ImGui::Checkbox("FSR 3.1 Reactive Mask", &is_fsr2_reactive_mask);
 			active |= ImGui::IsItemActive();
 			ImGui::SameLine();
 			ImGui::TextDisabled("(?)");
@@ -1036,7 +1037,7 @@ void RT_DoMaterialViewerMenus()
 			{
 				ImGui::BeginTooltip();
 				ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);
-				ImGui::TextUnformatted("Whether this material should write to the FSR2 reactive mask.");
+				ImGui::TextUnformatted("Whether this material should write to the FSR 3.1 reactive mask.");
 				ImGui::PopTextWrapPos();
 				ImGui::EndTooltip();
 			}
@@ -1429,7 +1430,6 @@ void RT_RenderMaterialViewer()
 		params.key.value         = 0x800815;
 		params.material_override = viewer.selected_materials[current_index];
 		params.transform         = &transform;
-		params.instance_mask = RT_RENDER_MASK_OBJECTS;
 		RT_RaytraceMeshEx(&params);
 
 		viewer.spin_offset += 45.0f*viewer.spin_speed / 60.0f; // Assumes hardcoded 60 fps. Silly but it's a debug tool, don't care to figure out where frametime is kept.

@@ -408,7 +408,7 @@ void draw_copyright()
 	gr_set_fontcolor(BM_XRGB(6,6,6),-1);
 	gr_string(0x8000,SHEIGHT-LINE_SPACING,TXT_COPYRIGHT);
 	gr_set_fontcolor( BM_XRGB(25,0,0), -1);
-	gr_string(0x8000,SHEIGHT-(LINE_SPACING*2),DESCENT_VERSION);
+	gr_string(0x8000,SHEIGHT-(LINE_SPACING*2),GameArg.SysOpenVR ? DESCENT_VERSION " VR" : DESCENT_VERSION);	// -OpenVR: "... SLikeNet VR"
 }
 
 int main_menu_handler(newmenu *menu, d_event *event, int *menu_choice )
@@ -1682,6 +1682,7 @@ void input_config_sensitivity()
 	newmenu_item m[64];
 	int i, nitems = 0;
 	int keysens = -1, joysens = -1, joydead = -1, joyunder = -1, mousesens = -1, mouseimpulse = -1, mousefsdead = -1;
+	int mouseturnlimitx = -1, mouseturnlimity = -1, joyturnlimitx = -1, joyturnlimity = -1; /* Enhanced Turning */
 	int use_mouse, use_joy, old_school;
 
 	use_mouse = (PlayerCfg.ControlType & CONTROL_USING_MOUSE) ? 1 : 0;
@@ -1723,6 +1724,17 @@ void input_config_sensitivity()
 				mousefsdead = nitems;
 				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X/Y"; m[nitems].value = PlayerCfg.MouseFSDead; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 			}
+
+			if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_ENHANCED)
+			{
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Enhanced Turn Limits:"; nitems++;
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "0=Classic, 15=400%, 16=Uncapped"; nitems++;
+				mouseturnlimitx = nitems;
+				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+				mouseturnlimity = nitems;
+				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			}
 		}
 
 		m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
@@ -1748,6 +1760,12 @@ void input_config_sensitivity()
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.JoystickSens[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.JoystickSens[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_THROTTLE; m[nitems].value = PlayerCfg.JoystickSens[5]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Joystick Turn Cap (0=Classic, 16=Uncapped):"; nitems++;
+	joyturnlimitx = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+	joyturnlimity = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Joystick Deadzone:"; nitems++;
 	joydead = nitems;
@@ -1785,6 +1803,15 @@ void input_config_sensitivity()
 	if (mousefsdead >= 0)
 		PlayerCfg.MouseFSDead = m[mousefsdead].value;
 
+	if (mouseturnlimitx >= 0)
+		PlayerCfg.MouseTurnLimit[0] = m[mouseturnlimitx].value;
+	if (mouseturnlimity >= 0)
+		PlayerCfg.MouseTurnLimit[1] = m[mouseturnlimity].value;
+	if (joyturnlimitx >= 0)
+		PlayerCfg.JoystickTurnLimit[0] = m[joyturnlimitx].value;
+	if (joyturnlimity >= 0)
+		PlayerCfg.JoystickTurnLimit[1] = m[joyturnlimity].value;
+
 	if (joysens >= 0)
 		for (i = 0; i < 6; i++)
 		{
@@ -1794,6 +1821,7 @@ void input_config_sensitivity()
 		}
 }
 
+static int opt_ic_confvr = -1;
 static int opt_ic_usejoy = 0, opt_ic_usemouse = 0, opt_ic_confkey = 0, opt_ic_confjoy = 0, opt_ic_confmouse = 0, opt_ic_confweap = 0, opt_ic_confobs = 0, opt_ic_mouseflightsim = 0, opt_ic_joymousesens = 0, opt_ic_grabinput = 0, opt_ic_mousefsgauge = 0, opt_ic_stickyrear = 0, opt_ic_lastinput = 0, opt_ic_help0 = 0, opt_ic_help1 = 0, opt_ic_help2 = 0;
 int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 {
@@ -1816,6 +1844,8 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_FLIGHT_SIM;
 			if (citem == opt_ic_mouseflightsim+2)
 				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_OLDSCHOOL;			
+			if (citem == opt_ic_mouseflightsim+3)
+				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_ENHANCED;
 			if (citem == opt_ic_grabinput)
 				GameCfg.Grabinput = items[citem].value;
 			if (citem == opt_ic_mousefsgauge)
@@ -1837,6 +1867,8 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 				kconfig(3, "WEAPON KEYS");
 			if (citem == opt_ic_confobs)
 				kconfig(4, "OBSERVER CONTROLS");
+			if (citem == opt_ic_confvr)
+				kconfig(5, "VR CONTROLS");
 			if (citem == opt_ic_joymousesens)
 				input_config_sensitivity();
 			if (citem == opt_ic_help0)
@@ -1857,7 +1889,7 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 
 void input_config()
 {
-	newmenu_item m[24];
+	newmenu_item m[27];
 	int nitems = 0;
 
 	opt_ic_usejoy = nitems;
@@ -1875,6 +1907,8 @@ void input_config()
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE WEAPON KEYS"; nitems++;
 	opt_ic_confobs = nitems;
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE OBSERVER CONTROLS"; nitems++;
+	opt_ic_confvr = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE VR CONTROLS"; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "MOUSE CONTROL TYPE:"; nitems++;
 	opt_ic_mouseflightsim = nitems;
@@ -1882,6 +1916,7 @@ void input_config()
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Rebirth"; m[nitems].value = PlayerCfg.MouseControlStyle == MOUSE_CONTROL_REBIRTH; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "FlightSim"; m[nitems].value = PlayerCfg.MouseControlStyle == MOUSE_CONTROL_FLIGHT_SIM; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Old school"; m[nitems].value = PlayerCfg.MouseControlStyle == MOUSE_CONTROL_OLDSCHOOL; m[nitems].group = 0; nitems++;
+	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Enhanced Turning"; m[nitems].value = PlayerCfg.MouseControlStyle == MOUSE_CONTROL_ENHANCED; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	opt_ic_joymousesens = nitems;
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "SENSITIVITY & DEADZONE"; nitems++;
@@ -1962,7 +1997,8 @@ void reticle_config()
 }
 
 int opt_gr_texfilt, opt_gr_brightness, opt_gr_reticlemenu, opt_gr_alphafx, opt_gr_dynlightcolor, opt_gr_vsync, opt_gr_multisample, opt_gr_fpsindi, opt_gr_disablecockpit;
-int opt_gr_classicdepth, opt_gr_custommodels, opt_gr_customtextures, opt_gr_reducedflash;
+int opt_gr_classicdepth, opt_gr_custommodels, opt_gr_customtextures, opt_gr_reducedflash, opt_gr_shieldfx, opt_gr_fov;
+static char gr_fov_label[24];
 int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 {
 	newmenu_item *items = newmenu_get_items(menu);
@@ -1973,6 +2009,13 @@ int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 	switch (event->type)
 	{
 		case EVENT_NEWMENU_CHANGED:
+#ifdef OGL
+			if (citem == opt_gr_fov) // live: label and view follow the slider
+			{
+				GameCfg.FOV = 90 + 2 * items[opt_gr_fov].value;
+				snprintf(gr_fov_label, sizeof(gr_fov_label), "FOV: %d", GameCfg.FOV);
+			}
+#endif
 			if ( citem == opt_gr_texfilt + 3
 #ifdef OGL
 				&& ogl_maxanisotropy <= 1.0
@@ -2004,7 +2047,7 @@ void graphics_config()
 {
 #ifdef OGL
 	// +1 headroom for the conditional VSync item (see gr_vsync_supported).
-	newmenu_item m[21];
+	newmenu_item m[23]; // +1 FOV
 	int i = 0;
 #else
 	// +1 headroom for the conditional VSync item (see gr_vsync_supported).
@@ -2025,6 +2068,10 @@ void graphics_config()
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Bilinear"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Trilinear"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Anisotropic"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
+	// FOV 90-120, 2 degrees per notch (live: the label and the view follow the slider).
+	snprintf(gr_fov_label, sizeof(gr_fov_label), "FOV: %d", GameCfg.FOV);
+	opt_gr_fov = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = gr_fov_label; m[nitems].value = (GameCfg.FOV - 90) / 2; m[nitems].min_value = 0; m[nitems].max_value = 15; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 #endif
 	opt_gr_brightness = nitems;
@@ -2034,8 +2081,9 @@ void graphics_config()
 #ifdef OGL
 	opt_gr_alphafx = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Transparency Effects"; m[nitems].value = PlayerCfg.AlphaEffects; nitems++;
-	opt_gr_dynlightcolor = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Colored Dynamic Light"; m[nitems].value = PlayerCfg.DynLightColor; nitems++;
+	opt_gr_shieldfx = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Shield Effects"; m[nitems].value = PlayerCfg.ShieldEffects; nitems++;
+	opt_gr_dynlightcolor = -1; // hidden from the menu (setting kept in the pilot file)
 // VSync option is shown ONLY when the video backend can genuinely control vsync
 // (see gr_vsync_supported()). On the current SDL 1.2 backend it stays hidden,
 // because that API layer has no way to enable, disable or even query vsync --
@@ -2057,10 +2105,8 @@ void graphics_config()
 		// Sentinel, so the read-back below can never index the wrong entry.
 		opt_gr_vsync = -1;
 	}
-opt_gr_multisample = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="4x multisampling"; m[nitems].value = GameCfg.Multisample; nitems++;
-	opt_gr_classicdepth = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="Classic Depth Ordering (SP)"; m[nitems].value = GameCfg.ClassicDepth; nitems++;
+	opt_gr_multisample = -1; // hidden from the menu (setting kept in descent.cfg)
+	opt_gr_classicdepth = -1; // hidden from the menu (setting kept in descent.cfg)
 	opt_gr_custommodels = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="3D Models"; m[nitems].value = GameCfg.UseCustomModels; nitems++;
 	opt_gr_customtextures = nitems;
@@ -2074,8 +2120,7 @@ opt_gr_multisample = nitems;
 	opt_gr_fpsindi = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="FPS Counter"; m[nitems].value = GameCfg.FPSIndicator; nitems++;
 
-	opt_gr_disablecockpit = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="Disable Cockpit View"; m[nitems].value = PlayerCfg.DisableCockpit; nitems++;
+	opt_gr_disablecockpit = -1; // hidden from the menu (setting kept in the pilot file)
 #ifdef OGL
 	m[opt_gr_texfilt+GameCfg.TexFilt].value=1;
 #endif
@@ -2115,7 +2160,7 @@ opt_gr_multisample = nitems;
 #ifdef OGL
 	// Only guarded when the backend supports vsync (the VSync item is then
 	// present); otherwise this is purely the multisample notice.
-	if (GameCfg.Multisample != m[opt_gr_multisample].value)
+	if (opt_gr_multisample >= 0 && GameCfg.Multisample != m[opt_gr_multisample].value)
 		nm_messagebox( NULL, 1, TXT_OK,
 			"4x multisample is best used with classical texture rendering.\n"
 			"This option may require a restart.");
@@ -2124,13 +2169,17 @@ opt_gr_multisample = nitems;
 		if (m[i+opt_gr_texfilt].value)
 			GameCfg.TexFilt = i;
 	PlayerCfg.AlphaEffects = m[opt_gr_alphafx].value;
-	PlayerCfg.DynLightColor = m[opt_gr_dynlightcolor].value;
+	PlayerCfg.ShieldEffects = m[opt_gr_shieldfx].value;
+	if (opt_gr_dynlightcolor >= 0)
+		PlayerCfg.DynLightColor = m[opt_gr_dynlightcolor].value;
 	// The VSync item only exists when the backend supports vsync, so only read it
 	// back in that case. opt_gr_vsync is -1 otherwise (see graphics_config).
 	if (opt_gr_vsync >= 0)
 		GameCfg.VSync = m[opt_gr_vsync].value;
-	GameCfg.Multisample = m[opt_gr_multisample].value;
-	GameCfg.ClassicDepth = m[opt_gr_classicdepth].value;
+	if (opt_gr_multisample >= 0)
+		GameCfg.Multisample = m[opt_gr_multisample].value;
+	if (opt_gr_classicdepth >= 0)
+		GameCfg.ClassicDepth = m[opt_gr_classicdepth].value;
 	if (GameCfg.UseCustomModels != m[opt_gr_custommodels].value)
 	{
 		GameCfg.UseCustomModels = m[opt_gr_custommodels].value;
@@ -2144,7 +2193,11 @@ opt_gr_multisample = nitems;
 #endif
 	GameCfg.GammaLevel = m[opt_gr_brightness].value;
 	GameCfg.FPSIndicator = m[opt_gr_fpsindi].value;
-	PlayerCfg.DisableCockpit = m[opt_gr_disablecockpit].value; 
+	if (opt_gr_disablecockpit >= 0)
+		PlayerCfg.DisableCockpit = m[opt_gr_disablecockpit].value;
+#ifdef OGL
+	GameCfg.FOV = 90 + 2 * m[opt_gr_fov].value;
+#endif
 
 
 	PlayerCfg.maxFps=atoi(framerate_string);

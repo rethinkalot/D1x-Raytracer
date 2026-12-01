@@ -94,6 +94,8 @@ int new_player_config()
     PlayerCfg.MouseSens[0] = PlayerCfg.MouseSens[1] = PlayerCfg.MouseSens[2] = PlayerCfg.MouseSens[3] = PlayerCfg.MouseSens[4] = PlayerCfg.MouseSens[5] = 8;
     PlayerCfg.MouseOverrun[0] = PlayerCfg.MouseOverrun[1] = PlayerCfg.MouseOverrun[2] = PlayerCfg.MouseOverrun[3] = PlayerCfg.MouseOverrun[4] = PlayerCfg.MouseOverrun[5] = 0;
     PlayerCfg.MouseFSDead = 0;
+    PlayerCfg.MouseTurnLimit[0] = PlayerCfg.MouseTurnLimit[1] = PlayerCfg.JoystickTurnLimit[0] = PlayerCfg.JoystickTurnLimit[1] = 0;
+    PlayerCfg.UncappedTurning = 0;
     PlayerCfg.MouseFSIndicator = 1;
     PlayerCfg.CurrentCockpitMode = PlayerCfg.PreferredCockpitMode = CM_FULL_COCKPIT;
     PlayerCfg.ReticleType = RET_TYPE_CLASSIC;
@@ -111,6 +113,8 @@ int new_player_config()
     PlayerCfg.NoFireAutoselect = 1; /* SelectAfterFire */
     PlayerCfg.CycleAutoselectOnly = 0;
     PlayerCfg.AlphaEffects = 0;
+    PlayerCfg.ShieldEffects = 1;
+    memset(PlayerCfg.VRRecenterSettings, 255, sizeof(PlayerCfg.VRRecenterSettings));
     PlayerCfg.DynLightColor = 0;
     PlayerCfg.DisableCockpit = 0;  /* DisableCockpit */ 
     PlayerCfg.StickyRearview = 0; /* StickyRearview */
@@ -456,6 +460,25 @@ int read_player_d1x(char *filename)
                     PlayerCfg.VulcanAmmoWarnings = atoi(line);	
                 if(!strcmp(word,"SHIELDWARNINGS"))
                     PlayerCfg.ShieldWarnings = atoi(line);	
+                if(!strcmp(word,"SHIELDEFFECTS"))
+                    PlayerCfg.ShieldEffects = atoi(line);
+                if(!strcmp(word,"UNCAPPEDTURNING"))
+                    PlayerCfg.UncappedTurning = atoi(line);
+                if(!strcmp(word,"VRRECENTER"))
+                {
+                    int v[3 * NUM_VR_RECENTER_BINDINGS], n, k;
+                    n = sscanf(line, "%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+                    for (k = 0; k < n && k < 3 * NUM_VR_RECENTER_BINDINGS; k++)
+                        PlayerCfg.VRRecenterSettings[k / NUM_VR_RECENTER_BINDINGS][k % NUM_VR_RECENTER_BINDINGS] = (v[k] >= 0 && v[k] <= 255) ? (ubyte)v[k] : 255;
+                }
+                if(!strcmp(word,"MOUSETURNLIMITX"))
+                    PlayerCfg.MouseTurnLimit[0] = atoi(line);
+                if(!strcmp(word,"MOUSETURNLIMITY"))
+                    PlayerCfg.MouseTurnLimit[1] = atoi(line);
+                if(!strcmp(word,"JOYTURNLIMITX"))
+                    PlayerCfg.JoystickTurnLimit[0] = atoi(line);
+                if(!strcmp(word,"JOYTURNLIMITY"))
+                    PlayerCfg.JoystickTurnLimit[1] = atoi(line);
                 if(!strcmp(word,"AUTODEMO"))
                     PlayerCfg.AutoDemoMp = atoi(line);
                 if(!strcmp(word,"AUTODEMOSP"))
@@ -972,6 +995,16 @@ int write_player_d1x(char *filename)
         PHYSFSX_printf(fout,"autoselectonlyfirstweaponpickup=%i\n",PlayerCfg.AutoselectOnlyOnce);
         PHYSFSX_printf(fout,"vulcanammowarnings=%i\n",PlayerCfg.VulcanAmmoWarnings);		
         PHYSFSX_printf(fout,"shieldwarnings=%i\n",PlayerCfg.ShieldWarnings);				
+        PHYSFSX_printf(fout,"shieldeffects=%i\n",PlayerCfg.ShieldEffects);
+        PHYSFSX_printf(fout,"uncappedturning=%i\n",PlayerCfg.UncappedTurning);
+        PHYSFSX_printf(fout,"vrrecenter=%i,%i,%i,%i,%i,%i\n",
+            PlayerCfg.VRRecenterSettings[0][0], PlayerCfg.VRRecenterSettings[0][1],
+            PlayerCfg.VRRecenterSettings[1][0], PlayerCfg.VRRecenterSettings[1][1],
+            PlayerCfg.VRRecenterSettings[2][0], PlayerCfg.VRRecenterSettings[2][1]);
+        PHYSFSX_printf(fout,"mouseturnlimitx=%d\n",PlayerCfg.MouseTurnLimit[0]);
+        PHYSFSX_printf(fout,"mouseturnlimity=%d\n",PlayerCfg.MouseTurnLimit[1]);
+        PHYSFSX_printf(fout,"joyturnlimitx=%d\n",PlayerCfg.JoystickTurnLimit[0]);
+        PHYSFSX_printf(fout,"joyturnlimity=%d\n",PlayerCfg.JoystickTurnLimit[1]);
         PHYSFSX_printf(fout,"autodemosp=%i\n",PlayerCfg.AutoDemoSp);
         PHYSFSX_printf(fout,"autodemomp=%i\n",PlayerCfg.AutoDemoMp);
         PHYSFSX_printf(fout,"autodemohideui=%i\n",PlayerCfg.AutoDemoHideUi);
@@ -1551,6 +1584,8 @@ int read_netgame_settings_file(const char *filename, netgame_info *ng, int no_na
                 ng->RemoteHitSpark = strtol(value, NULL, 10);
             else if (!strcmp(token, "AllowCustomModelsTextures"))
                 ng->AllowCustomModelsTextures = strtol(value, NULL, 10);
+            else if (!strcmp(token, "AllowShieldEffects"))
+            	ng->AllowShieldEffects = strtol(value, NULL, 10);
             else if (!strcmp(token, "ReducedFlash"))
                 ng->ReducedFlash = strtol(value, NULL, 10);
 #ifdef USE_TRACKER
@@ -1622,6 +1657,7 @@ int write_netgame_settings_file(const char *filename, netgame_info *ng, int no_n
     PHYSFSX_printf(file, "HomingUpdateRate=%i\n", ng->HomingUpdateRate);
     PHYSFSX_printf(file, "RemoteHitSpark=%i\n", ng->RemoteHitSpark);
     PHYSFSX_printf(file, "AllowCustomModelsTextures=%i\n", ng->AllowCustomModelsTextures);
+    PHYSFSX_printf(file, "AllowShieldEffects=%i\n", ng->AllowShieldEffects);
     PHYSFSX_printf(file, "ReducedFlash=%i\n", ng->ReducedFlash);
 #ifdef USE_TRACKER
     PHYSFSX_printf(file, "Tracker=%i\n", ng->Tracker);

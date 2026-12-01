@@ -4,10 +4,7 @@
  * post-process pass (post_process.hlsl); this file keeps the game-side
  * state and hands it over once per frame. See shieldfx.h.
  *
- * Set D1_SHIELD_EFFECTS=0 in the environment to turn all of it off.
- *
- * Descent 1 has no energy-to-shield converter, so the "charging" effect
- * never triggers here; the code is kept identical to Descent 2's.
+ * Set D2_SHIELD_EFFECTS=0 in the environment to turn all of it off.
  */
 
 #include <math.h>
@@ -27,6 +24,8 @@
 #include "shieldfx.h"
 #ifdef RT_DX12
 #include "RTgr.h"
+#elif defined(OGL)
+#include "shieldfx_gl.h" // same bubble structures, drawn by arch/ogl/shieldgl.c
 #endif
 
 extern g3s_lrgb compute_light_emission(int objnum); // lighting.c
@@ -122,12 +121,18 @@ static float clampf(float v, float lo, float hi)
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Pilot setting, and in multiplayer the host's "Allow shield bubbles".
+static int shield_effects_wanted(void)
+{
+	return PlayerCfg.ShieldEffects && (!(Game_mode & GM_MULTI) || Netgame.AllowShieldEffects);
+}
+
 static int effects_enabled(void)
 {
 	static int enabled = -1;
 	if (enabled < 0)
 	{
-		const char *value = getenv("D1_SHIELD_EFFECTS");
+		const char *value = getenv("D2_SHIELD_EFFECTS");
 		enabled = !(value && value[0] == '0');
 	}
 	return enabled;
@@ -232,8 +237,13 @@ void shieldfx_player_hit(object *playerobj, object *weapon, vms_vector *hit_poin
 		(sp->known ? sp->shields : SHIELD_REFERENCE);
 	hit->shield_fraction = saturatef((known_shields - f2fl(damage)) / SHIELD_REFERENCE);
 
-	// Tint the ripple with the weapon's light colour.
-	if (weapon && weapon->type == OBJ_WEAPON)
+	// Tint the ripple with the weapon's light colour. Omega is skipped: its
+	// light code draws from the game's random number generator.
+	if (weapon && weapon->type == OBJ_WEAPON
+#ifdef OMEGA_ID
+	    && weapon->id != OMEGA_ID
+#endif
+	    )
 	{
 		const g3s_lrgb light = compute_light_emission((int)(weapon - Objects));
 		const float lr = f2fl(light.r), lg = f2fl(light.g), lb = f2fl(light.b);
@@ -405,7 +415,9 @@ static void build_player_bubble(RT_ShieldEffects *fx, int pnum, double now)
 	bubble->impact_fade = restarting ? 0.0f : impact_fade;
 	bubble->damage = 1.0f - fraction;
 	bubble->shutdown_fade = invul_ending ? invul_fade : collapse_fade;
-	bubble->self_bubble = pnum == Player_num ? 1.0f : 0.0f;
+	// Seen from inside only while you are looking out of that ship: flying a
+	// guided missile, your own bubble is an ordinary one around the ship.
+	bubble->self_bubble = (pnum == Player_num && Viewer == obj) ? 1.0f : 0.0f;
 	bubble->charging = sp->charge;
 
 	if (invulnerable || invul_ending)
@@ -581,7 +593,7 @@ void shieldfx_frame(void)
 	now = now_seconds();
 	fx.time = (float)fmod(now, 2048.0);
 
-	if (effects_enabled() && PlayerCfg.ShieldEffects && !Endlevel_sequence)
+	if (effects_enabled() && shield_effects_wanted() && !Endlevel_sequence)
 	{
 		// Options > Graphics > Shield Effects
 		if (Game_mode & GM_MULTI)
@@ -594,8 +606,7 @@ void shieldfx_frame(void)
 		// (kept in the code, not used), seen from inside on desktop and in VR:
 		// hits, invulnerability, collapse, power-up and energy transfer.
 		fx.sweep_progress = -1.0f;
-		// Observers have no ship of their own.
-		if (Player_num >= 0 && Player_num < MAX_PLAYERS && !(Game_mode & GM_OBSERVER))
+		if (Player_num >= 0 && Player_num < MAX_PLAYERS)
 			build_player_bubble(&fx, Player_num, now);
 	}
 
@@ -608,7 +619,7 @@ float shieldfx_gauge_pulse(void)
 	float shields, fraction, severity, critical_speed, wave, pulse;
 	const float now = (float)fmod(now_seconds(), 2048.0);
 
-	if (!effects_enabled() || !PlayerCfg.ShieldEffects || Player_is_dead)
+	if (!effects_enabled() || !shield_effects_wanted() || Player_is_dead)
 		return 0.0f;
 	if (Players[Player_num].flags & (PLAYER_FLAGS_CLOAKED | PLAYER_FLAGS_INVULNERABLE))
 		return 0.0f;

@@ -66,6 +66,7 @@ static const char CustomModelsStr[] ="CustomModels";
 static const char CustomTexturesStr[] ="CustomTextures";
 static const char ClassicDepthStr[] ="ClassicDepth";
 static const char ReducedFlashStr[] = "ReducedFlash";
+static const char FOVStr[] ="FOV";
 
 static const char FPSIndicatorStr[] ="FPSIndicator";
 static const char GrabinputStr[] ="GrabInput";
@@ -142,6 +143,7 @@ int ReadConfigFile()
 	// Off by default: full-strength flashes are what D1 players expect unless
 	// they deliberately ask for calmer effects.
 	GameCfg.ReducedFlash = 0;
+	GameCfg.FOV = 90;
 	GameCfg.FPSIndicator = 0;
 	GameCfg.Grabinput = 1;
 	GameCfg.BorderlessWindow = 0;
@@ -265,6 +267,12 @@ int ReadConfigFile()
 
 			else if (!strcmp(token, ClassicDepthStr))
 				GameCfg.ClassicDepth = strtol(value, NULL, 10);
+			else if (!strcmp(token, FOVStr))
+			{
+				GameCfg.FOV = strtol(value, NULL, 10);
+				if (GameCfg.FOV < 90) GameCfg.FOV = 90;
+				if (GameCfg.FOV > 120) GameCfg.FOV = 120;
+			}
 			else if (!strcmp(token, FPSIndicatorStr))
 				GameCfg.FPSIndicator = strtol(value, NULL, 10);
 			else if (!strcmp(token, GrabinputStr))
@@ -340,6 +348,7 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%i\n", CustomTexturesStr, GameCfg.UseCustomTextures);
 	PHYSFSX_printf(infile, "%s=%i\n", ClassicDepthStr, GameCfg.ClassicDepth);
 	PHYSFSX_printf(infile, "%s=%i\n", ReducedFlashStr, GameCfg.ReducedFlash);
+	PHYSFSX_printf(infile, "%s=%i\n", FOVStr, GameCfg.FOV);
 
 	PHYSFSX_printf(infile, "%s=%i\n", FPSIndicatorStr, GameCfg.FPSIndicator);
 	PHYSFSX_printf(infile, "%s=%i\n", GrabinputStr, GameCfg.Grabinput);

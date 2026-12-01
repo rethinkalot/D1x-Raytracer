@@ -28,7 +28,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "Game/Level.h"
 #endif
 
-#define MAX_RENDER_SEGS     500
+#define MAX_RENDER_SEGS    9000
 #define OBJS_PER_SEG          5
 #define N_EXTRA_OBJ_LISTS    50
 
@@ -103,6 +103,8 @@ g3s_codes rotate_list(int nv, int *pointnumlist);
 void project_list(int nv, int *pointnumlist);
 
 void render_mine(int start_seg_num,fix eye_offset);
+
+int game_fov(void); // render.c: FOV slider value, or 90 in non-co-op multiplayer
 
 #endif
 

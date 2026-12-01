@@ -10,6 +10,7 @@
 #include "OpenVRPrototype.h"
 #endif
 #include "Core/Common.h"
+#include "Core/Arena.h"
 
 //
 //
@@ -57,20 +58,6 @@ void RT_VREndReticle(void) {
 #endif
 }
 
-void RT_VRStart(void) {
-#ifdef D2_ENABLE_OPENVR
-    OpenVRPrototype::Init(true);
-#endif
-}
-
-bool RT_VRValidate(void) {
-#ifdef D2_ENABLE_OPENVR
-    return OpenVRPrototype::Validate();
-#else
-    return true;
-#endif
-}
-
 RT_VRGraphicsState RT_VRGetGraphicsState(void) {
 #ifdef D2_ENABLE_OPENVR
     return OpenVRPrototype::GraphicsState();
@@ -101,6 +88,16 @@ bool RT_VRCompositorPaced(void)
 #else
 	return false;
 #endif
+}
+
+int RT_BeginCameraView(int view)
+{
+	return RenderBackend::BeginCameraView(view);
+}
+
+void RT_EndCameraView(void)
+{
+	RenderBackend::EndCameraView();
 }
 
 float RT_VRObjectScale(void) {
@@ -155,6 +152,13 @@ RT_ResourceHandle RT_UploadTexture(const RT_UploadTextureParams* params)
 {
 	return RenderBackend::UploadTexture(*params);
 }
+
+#if 0
+void RT_UploadTextureData(const RT_ResourceHandle texture_handle, const RT_UploadTextureParams* params)
+{
+	RenderBackend::BackendUploadTextureData(texture_handle, *params);
+}
+#endif
 
 RT_ResourceHandle RT_GetDefaultWhiteTexture(void)
 {
@@ -278,6 +282,14 @@ void RT_ReleaseMesh(const RT_ResourceHandle mesh_handle)
 }
 
 static uint32_t g_override_flags = 0;
+extern uint32_t g_rt_instance_mask_override; // RenderBackend.cpp
+
+uint32_t RT_RaytraceSetInstanceMaskOverride(uint32_t mask)
+{
+	uint32_t old_mask = g_rt_instance_mask_override;
+	g_rt_instance_mask_override = mask;
+	return old_mask;
+}
 
 uint32_t RT_RaytraceSetRenderFlagsOverride(uint32_t flags)
 {
@@ -291,34 +303,45 @@ void RT_RaytraceMeshEx(RT_RenderMeshParams* render_mesh_params)
 {
     RT_RenderMeshParams params = *render_mesh_params;
     params.flags |= g_override_flags; // override is the wrong name
+	if (params.instance_mask == 0)
+		params.instance_mask = RT_RENDER_MASK_OBJECTS;
 
 	RenderBackend::RaytraceMesh(params);
 }
 
 void RT_RaytraceMeshColor(RT_ResourceHandle mesh, RT_Vec4 color, const RT_Mat4* transform,
-    const RT_Mat4* prev_transform, uint32_t render_mask) {
+    const RT_Mat4* prev_transform) {
     RT_RenderMeshParams params = {};
     params.mesh_handle = mesh;
     params.transform = transform;
     params.prev_transform = prev_transform;
     params.color = RT_PackRGBA(color);
-	params.instance_mask = render_mask;
 
     RT_RaytraceMeshEx(&params);
 }
 
-void RT_RaytraceMesh(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t render_mask) {
+void RT_RaytraceMesh(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform) {
     RT_RenderMeshParams params = {};
     params.mesh_handle = mesh;
     params.transform = transform;
     params.prev_transform = prev_transform;
     params.color = 0xFFFFFFFF;
-	params.instance_mask = render_mask;
 
     RT_RaytraceMeshEx(&params);
 }
 
-void RT_RaytraceMeshOverrideMaterial(RT_ResourceHandle mesh, uint16_t material_override, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t render_mask)
+void RT_RaytraceMeshMasked(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t instance_mask)
+{
+	RT_RenderMeshParams params = {};
+	params.mesh_handle = mesh;
+	params.transform = transform;
+	params.prev_transform = prev_transform;
+	params.color = 0xFFFFFFFF;
+	params.instance_mask = instance_mask;
+	RT_RaytraceMeshEx(&params);
+}
+
+void RT_RaytraceMeshOverrideMaterial(RT_ResourceHandle mesh, uint16_t material_override, const RT_Mat4* transform, const RT_Mat4* prev_transform)
 {
 	RT_RenderMeshParams params = {};
 	params.mesh_handle       = mesh;
@@ -327,23 +350,27 @@ void RT_RaytraceMeshOverrideMaterial(RT_ResourceHandle mesh, uint16_t material_o
 	params.color             = 0xFFFFFFFF;
 	params.material_override = material_override;
 	params.flags             = g_override_flags;
-	params.instance_mask = render_mask;
     RenderBackend::RaytraceMesh(params);
 }
 
-void RT_RaytraceBillboard(uint16_t material_index, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos, uint32_t render_mask)
+void RT_RaytraceBillboard(uint16_t material_index, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos)
 {
-	RT_RaytraceBillboardColored(material_index, { 1, 1, 1 }, dim, pos, prev_pos,render_mask);
+	RT_RaytraceBillboardColored(material_index, { 1, 1, 1 }, dim, pos, prev_pos);
 }
 
-void RT_RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos, uint32_t render_mask)
+void RT_RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos)
 {
-	RenderBackend::RaytraceBillboardColored(material_index, color, dim, pos, prev_pos,render_mask);
+	RenderBackend::RaytraceBillboardColored(material_index, color, dim, pos, prev_pos);
 }
 
-void RT_RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width, uint32_t render_mask)
+void RT_RaytraceBillboardColoredAlpha(uint16_t material_index, RT_Vec3 color, float alpha, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos)
 {
-	RenderBackend::RaytraceRod(material_index, bot_p, top_p, width,render_mask);
+	RenderBackend::RaytraceBillboardColoredAlpha(material_index, color, alpha, dim, pos, prev_pos);
+}
+
+void RT_RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width)
+{
+	RenderBackend::RaytraceRod(material_index, bot_p, top_p, width);
 }
 
 void RT_RaytraceRender()
@@ -364,6 +391,11 @@ void RT_RasterSetViewport(float x, float y, float width, float height)
 void RT_RasterSetRenderTarget(RT_ResourceHandle texture)
 {
 	RenderBackend::RasterSetRenderTarget(texture);
+}
+
+void RT_RasterSetRenderTargetNoClear(RT_ResourceHandle texture)
+{
+	RenderBackend::RasterSetRenderTarget(texture, false);
 }
 
 uint32_t RT_RaytraceGetCurrentLightCount() {
@@ -389,6 +421,11 @@ float RT_RaytraceGetVerticalOffset() {
 void RT_RaytraceSetSkyColors(const RT_Vec3 sky_top, const RT_Vec3 sky_bottom)
 {
 	RenderBackend::RaytraceSetSkyColors(sky_top, sky_bottom);
+}
+
+void RT_SetShieldEffects(const RT_ShieldEffects* effects)
+{
+	RenderBackend::SetShieldEffects(effects);
 }
 
 void RT_RasterTriangles(RT_RasterTrianglesParams* params, uint32_t num_params)
@@ -437,11 +474,6 @@ RT_API void RT_RenderImGuiTexture(RT_ResourceHandle texture_handle, float width,
 	RenderBackend::RenderImGuiTexture(texture_handle, width, height);
 }
 
-void RT_SetShieldEffects(const RT_ShieldEffects* effects)
-{
-	RenderBackend::SetShieldEffects(effects);
-}
-
 void RT_RenderImGui(void)
 {
 	RenderBackend::RenderImGui();
@@ -455,4 +487,19 @@ void RT_QueueScreenshot(const char *file_name)
 bool RT_GetRetraceRays()
 {
 	return RenderBackend::GetRetraceRays();
+}
+
+void RT_Flush()
+{
+	RenderBackend::Flush();
+}
+
+void RT_WaitForSharedSceneData(void)
+{
+	RenderBackend::WaitForSharedSceneData();
+}
+
+RT_Arena *RT_ArenaGetThreadArena()
+{
+	return &g_thread_arena;
 }

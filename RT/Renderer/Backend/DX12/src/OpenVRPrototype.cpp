@@ -20,15 +20,9 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <deque>
-#include <string>
 #include <DirectXPackedVector.h>
 
 using namespace RT;
-namespace RT { FrameData* g_vr_frame_override=nullptr; }
 namespace {
 FrameData eyeFrameData[BACK_BUFFER_COUNT_SWAP][2]={};
 FrameData* lastRightFrame;
@@ -46,7 +40,6 @@ constexpr GPUProfiler::GPUTimer stageTimers[]={GPUProfiler::GPUTimer_PrimaryRay,
 constexpr UINT stageCount=static_cast<UINT>(sizeof(stageTimers)/sizeof(stageTimers[0]));
 constexpr UINT timingStride=2+stageCount*2;
 double lastStageGPU[2][stageCount]={};
-double poseWaitMS,sceneBuildMS,outsideMS,desktopPresentMS,desktopFenceMS,sceneBuildStarted,lastSwapEnded;
 double ClockMS() {
     LARGE_INTEGER value,frequency;
     QueryPerformanceCounter(&value); QueryPerformanceFrequency(&frequency);
@@ -56,19 +49,22 @@ vr::IVRSystem* systemVR;
 bool active, inEyePass, haveOrigin, stereoThisFrame, recenterHeld, resetHistory;
 bool offlineTest;
 bool levelTest;
-unsigned externalStereoFrames;
 unsigned levelPresentedFrames;
 bool benchmarking;
 bool testingDetail;
 int currentEye;
 VRMath::Pose origin=VRMath::Identity(), head=VRMath::Identity();
 float unitsPerMetre=1.0f;
-float objectScale=0.9f;
-// True while WaitGetPoses is succeeding and therefore pacing the game loop.
-bool compositorPacing;
+// 1.0 keeps robots/players/powerups the size of their hitboxes. Set
+// D2_VR_OBJECT_SCALE (0.5-1.5) for a different visual size.
+float objectScale=1.0f;
 // Extra texture mip bias with FSR, on top of log2(render/output). AMD's
 // guidance is -1; D2_VR_TEXTURE_BIAS (-2..1) overrides it.
 float textureBias=-1.0f;
+// FSR RCAS sharpness for the eyes; negative selects the per-preset default.
+float fsrSharpness=-1.0f;
+// HUD/menu panel distance in metres (D2_VR_HUD_DISTANCE, 0.5-3.0).
+float hudDistance=1.6f;
 float reticleScale=1.5f;
 bool indirectLighting=true;
 bool fastVisualReference=false;
@@ -83,25 +79,28 @@ DescriptorAllocation mirrorSource={};
 uint64_t eyeFrames[2]={};
 uint32_t targetWidth, targetHeight;
 uint32_t eyeWidth=1280, eyeHeight=1280;
-ID3D12Resource* uiTexture;
-ID3D12Resource* panelImages[3]={};
-unsigned panelImageIndex;
-bool uiDrawn;
+// Two HUD textures, alternated each frame, so SteamVR can still read the
+// last submitted panel while the next one is cleared and drawn.
+ID3D12Resource* uiTextures[2];
+DescriptorAllocation uiViews[2]={};
+unsigned uiIndex;
+ID3D12Resource* uiTexture; // current entry of uiTextures
 ID3D12Resource* aimTexture;
 DescriptorAllocation aimView={};
 bool aimCapturing, haveAim;
 float aimX,aimY,aimZ=1000;
 ID3D12Resource* menuBackground;
 DescriptorAllocation uiView={}, menuView={};
-DescriptorAllocation hudSource={};
 uint32_t uiWidth,uiHeight;
 vr::VROverlayHandle_t uiOverlay=vr::k_ulOverlayHandleInvalid;
 bool poseSampled, poseValid;
-bool posesWaited;      // WaitGetPoses succeeded this frame (a Submit is expected).
-bool lastStereoValid;  // Eye final images hold a complete, submitted stereo frame.
-void StopVR(const char* reason);
-bool hideGameplayPanel, panelToggleHeld;
-unsigned trackingFailures;
+// True while WaitGetPoses is succeeding and therefore pacing the game loop.
+bool compositorPacing;
+// Gameplay frames in the current log window, and how many SteamVR had to
+// predict two or more extra frames for (the app missed its frame budget).
+unsigned budgetFrames, budgetLateFrames;
+float lastAppCpu; // SteamVR: poses ready -> second eye submitted, last logged frame
+float lastPreSubmitGpu; // SteamVR: all GPU work submitted before the eyes, last logged frame
 
 VRGraphics::Settings graphicsRunning;
 bool graphicsPending;
@@ -109,48 +108,12 @@ void ApplyPendingGraphics();
 void QueueGraphicsSettingsForTest(int mode);
 void EnsureUI();
 
-// File opens and flushes must not hold up the headset's render thread.
-class VRLogWriter {
-    std::mutex mutex;
-    std::condition_variable ready;
-    std::deque<std::string> pending;
-    bool stopping=false;
-    std::thread worker;
-public:
-    VRLogWriter():worker([this] {
-        FILE* file=std::fopen("openvr-prototype.log","a");
-        for(;;) {
-            std::deque<std::string> batch;
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                ready.wait(lock,[this] { return stopping || !pending.empty(); });
-                if(stopping && pending.empty()) break;
-                batch.swap(pending);
-            }
-            if(file) { for(const auto& line:batch) std::fprintf(file,"%s\n",line.c_str());std::fflush(file); }
-        }
-        if(file) std::fclose(file);
-    }) {}
-    void Write(const char* line) {
-        { std::lock_guard<std::mutex> lock(mutex);
-          if(stopping || pending.size()>=512) return;
-          pending.emplace_back(line); }
-        ready.notify_one();
-    }
-    void Stop() {
-        { std::lock_guard<std::mutex> lock(mutex);stopping=true; }
-        ready.notify_one();
-        if(worker.joinable()) worker.join();
-    }
-    ~VRLogWriter() { Stop(); }
-};
-VRLogWriter& LogWriter() { static VRLogWriter writer;return writer; }
-double peakRecordMS;
-
 void Log(const char* message) {
     if(benchmarking) return;
     OutputDebugStringA(message);
-    LogWriter().Write(message);
+    if(FILE* f=std::fopen("openvr-prototype.log","a")) {
+        std::fprintf(f,"%s\n",message); std::fclose(f);
+    }
 }
 bool HasArgument(const wchar_t* argument) {
     int argc=0;
@@ -165,29 +128,7 @@ FrameData* PrepareEyeFrame(const FrameData& source,int eye) {
     const UINT slot=g_d3d.current_back_buffer_index;
     auto* frame=&eyeFrameData[slot][eye];
     if(!frame->upload_buffer) {
-        frame->descriptors=g_d3d.cbv_srv_uav.Allocate(D3D12GlobalDescriptors_COUNT);
-        frame->non_shader_descriptors=g_d3d.cbv_srv_uav_staging.Allocate(D3D12GlobalDescriptors_COUNT);
-        // These SRVs are normally initialized only for the desktop slots.
-        // Each new eye table needs the same immutable noise textures.
-        for(int noise=0;noise<BLUE_NOISE_TEX_COUNT;++noise)
-            CreateTextureSRV(g_d3d.blue_noise_textures[noise],frame->descriptors.GetCPUDescriptor(D3D12GlobalDescriptors_SRV_BlueNoiseFirst+noise),DXGI_FORMAT_R8G8B8A8_UNORM);
-        CreateTextureSRV(g_d3d.blue_noise_atlas,frame->descriptors.GetCPUDescriptor(D3D12GlobalDescriptors_SRV_BlueNoiseAtlas),DXGI_FORMAT_R8G8B8A8_UNORM);
-        const size_t size=source.instance_descs.size+source.instance_data.size+source.scene_cb.size+
-            source.tweak_vars.size+source.lights.size+source.material_edges.size+source.material_indices.size+RT_MB(4);
-        frame->upload_buffer=RT_CreateUploadBuffer(L"VR eye frame upload",size);
-        void* mapped=nullptr; D3D12_RANGE empty={};
-        DX_CALL(frame->upload_buffer->Map(0,&empty,&mapped));
-        RT_ArenaInitWithMemory(&frame->upload_buffer_arena,mapped,size);
-        frame->instance_descs=AllocateFromUploadBuffer(frame,source.instance_descs.size,256);
-        frame->instance_data=AllocateFromUploadBuffer(frame,source.instance_data.size,256);
-        frame->scene_cb=AllocateFromUploadBuffer(frame,source.scene_cb.size,256);
-        frame->tweak_vars=AllocateFromUploadBuffer(frame,source.tweak_vars.size,256);
-        frame->lights=AllocateFromUploadBuffer(frame,source.lights.size,256);
-        frame->material_edges=AllocateFromUploadBuffer(frame,source.material_edges.size,256);
-        frame->material_indices=AllocateFromUploadBuffer(frame,source.material_indices.size,256);
-        frame->upload_buffer_arena_reset=RT_ArenaGetMarker(&frame->upload_buffer_arena);
-        if(source.pixel_debug_readback)
-            frame->pixel_debug_readback=RT_CreateReadbackBuffer(L"VR eye pixel debug",static_cast<size_t>(source.pixel_debug_readback->GetDesc().Width));
+        AllocateFrameDataLike(frame,source,L"VR eye frame upload",RT_MB(4));
     }
     // Only wait when reusing this swap-slot's eye data, never between eyes.
     // The fence covers this eye's query resolve and all its resource reads.
@@ -256,18 +197,14 @@ void ReleaseTargets() {
     }
     targetWidth=targetHeight=0;
     eyeFrames[0]=eyeFrames[1]=0;
-    lastStereoValid=false;
 }
 void EnsureTargets() {
     const auto render=VRGraphics::RenderSize(graphicsRunning,eyeWidth,eyeHeight);
     if(targetWidth==eyeWidth && targetHeight==eyeHeight) return;
     ReleaseTargets();
-    // Each eye owns a full target set. The previous-frame G-buffer, lighting
-    // history and TAA/FSR inputs are per eye; sharing them made each eye blend
-    // in the other eye's image (stereo shimmer once lighting history is on).
-    for(int eye=0;eye<2;++eye) {
+    for(auto& targets:eyeTargets) {
 #define CREATE_EYE_TARGET(name, reg, scale_x, scale_y, output_res, type, format) \
-        eyeTargets[eye][RenderTarget_##name]=RT_CreateTexture(eye ? L"OpenVR right " RT_PASTE(L, #name) : L"OpenVR left " RT_PASTE(L, #name),format, \
+        targets[RenderTarget_##name]=RT_CreateTexture(L"OpenVR " RT_PASTE(L, #name),format, \
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, \
             ((output_res ? eyeWidth : render.width)+scale_x-1)/scale_x,((output_res ? eyeHeight : render.height)+scale_y-1)/scale_y,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         RT_RENDER_TARGETS(CREATE_EYE_TARGET)
@@ -281,10 +218,8 @@ void EnsureTargets() {
             CreateTextureSRV(eyeTargets[0][RenderTarget_color_final],mirrorSource.cpu,DXGI_FORMAT_R8G8B8A8_UNORM);
         }
     }
-    FSR2::SuspendDesktop();
-    if(VRGraphics::Upscaling(graphicsRunning)) FSR2::InitStereo(eyeWidth,eyeHeight,render.width,render.height);
+    if(VRGraphics::Upscaling(graphicsRunning)) FSR2::InitStereo(eyeWidth,eyeHeight);
     targetWidth=eyeWidth; targetHeight=eyeHeight;
-    char allocation[160];std::snprintf(allocation,sizeof(allocation),"VR buffers: input %ux%u, output %ux%u; desktop FSR suspended.",render.width,render.height,eyeWidth,eyeHeight);Log(allocation);
     Log("Allocated separate left/right render targets and temporal histories.");
 }
 bool Tracking() {
@@ -292,38 +227,37 @@ bool Tracking() {
     if(poseSampled) return poseValid;
     poseSampled=true;
     poseValid=false;
-    posesWaited=false;
     vr::VREvent_t event;
     while(systemVR->PollNextEvent(&event,sizeof(event))) {
         if(event.eventType==vr::VREvent_Quit) {
-            StopVR("SteamVR requested shutdown; returning to desktop rendering.");
+            Log("SteamVR requested shutdown; releasing VR resources and returning to desktop rendering.");
+            // Point 2D drawing back at the desktop canvas before the VR HUD
+            // and reticle textures are released, then disconnect from SteamVR
+            // completely so it is not left waiting on a half-active client.
+            g_d3d_raster.render_target=g_d3d.rt.color_final;
+            g_d3d_raster.rtv_handle=g_d3d.color_final_rtv.cpu;
+            g_vr_frame_override=nullptr; inEyePass=false; stereoThisFrame=false;
+            compositorPacing=false;
+            OpenVRPrototype::Shutdown();
+            tweak_vars.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
+            g_d3d.io.scene_transition=true;
             return false;
         }
         if(event.eventType==vr::VREvent_SeatedZeroPoseReset) haveOrigin=false;
     }
     vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]={};
-    const auto poseError=vr::VRCompositor()->WaitGetPoses(poses,vr::k_unMaxTrackedDeviceCount,nullptr,0);
-    if(poseError!=vr::VRCompositorError_None) {
+    if(vr::VRCompositor()->WaitGetPoses(poses,vr::k_unMaxTrackedDeviceCount,nullptr,0)!=vr::VRCompositorError_None) {
         // WaitGetPoses returned without blocking (e.g. another app has focus).
         // Let the game's normal frame limiter run instead of spinning uncapped.
         compositorPacing=false;
-        if(++trackingFailures==1) { char text[120];std::snprintf(text,sizeof(text),"VR tracking interruption at %llu ms: WaitGetPoses error %d.",GetTickCount64(),static_cast<int>(poseError));Log(text); }
         resetHistory=true;
         return false;
     }
-    posesWaited=true;
     compositorPacing=true;
     const auto& hmd=poses[vr::k_unTrackedDeviceIndex_Hmd];
-    if(!hmd.bDeviceIsConnected || !hmd.bPoseIsValid) {
-        if(++trackingFailures==1) Log("VR tracking interruption: headset disconnected or pose invalid.");
-        resetHistory=true; return false;
-    }
+    if(!hmd.bDeviceIsConnected || !hmd.bPoseIsValid) { resetHistory=true; return false; }
     const auto sample=Pose(hmd.mDeviceToAbsoluteTracking);
-    if(!VRMath::Finite(sample)) {
-        if(++trackingFailures==1) Log("VR tracking interruption: non-finite headset pose.");
-        resetHistory=true; return false;
-    }
-    if(trackingFailures) { char text[120];std::snprintf(text,sizeof(text),"VR tracking recovered at %llu ms after %u frames.",GetTickCount64(),trackingFailures);Log(text);trackingFailures=0; }
+    if(!VRMath::Finite(sample)) { resetHistory=true; return false; }
     head=sample;
     const bool pressed=GetForegroundWindow()==g_d3d.hWnd &&
         (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_MENU)&0x8000) &&
@@ -336,7 +270,7 @@ bool Tracking() {
     poseValid=true;
     return poseValid;
 }
-void Submit(ID3D12Resource* left,ID3D12Resource* right,bool withPose) {
+void Submit(ID3D12Resource* left,ID3D12Resource* right) {
     if(offlineTest) return;
     ID3D12Resource* images[2]={left,right};
     auto& commands=g_d3d.command_queue_direct->GetCommandList();
@@ -348,7 +282,7 @@ void Submit(ID3D12Resource* left,ID3D12Resource* right,bool withPose) {
         vr::VRTextureWithPose_t texture={};
         texture.handle=&data; texture.eType=vr::TextureType_DirectX12; texture.eColorSpace=vr::ColorSpace_Gamma;
         std::memcpy(texture.mDeviceToAbsoluteTracking.m,renderedHead.m,sizeof(renderedHead.m));
-        const auto flags=withPose ? vr::Submit_TextureWithPose : vr::Submit_Default;
+        const auto flags=stereoThisFrame ? vr::Submit_TextureWithPose : vr::Submit_Default;
         const auto error=vr::VRCompositor()->Submit(static_cast<vr::EVREye>(i),&texture,nullptr,flags);
         if(error!=vr::VRCompositorError_None) {
             static bool logged;
@@ -357,53 +291,21 @@ void Submit(ID3D12Resource* left,ID3D12Resource* right,bool withPose) {
     }
 }
 
-// Leave VR cleanly while the game keeps running on the desktop. Called from
-// Tracking() at a frame boundary, before any eye or UI commands are recorded.
-void StopVR(const char* reason) {
-    Log(reason);
-    g_d3d.command_queue_direct->Flush();
-    // UI drawing may still target the VR HUD surface; point it back at the desktop.
-    g_d3d_raster.render_target=g_d3d.rt.color_final;
-    g_d3d_raster.rtv_handle=g_d3d.color_final_rtv.cpu;
-    aimCapturing=false; haveAim=false; uiDrawn=false;
-    ReleaseTargets(); // Eye images and both stereo FSR contexts.
-    if(systemVR) {
-        if(uiOverlay!=vr::k_ulOverlayHandleInvalid && vr::VROverlay()) {
-            vr::VROverlay()->HideOverlay(uiOverlay);
-            vr::VROverlay()->DestroyOverlay(uiOverlay);
-        }
-        uiOverlay=vr::k_ulOverlayHandleInvalid;
-        vr::VR_Shutdown();
-        systemVR=nullptr;
-    }
-    active=false; stereoThisFrame=false; inEyePass=false; compositorPacing=false;
-    poseSampled=poseValid=posesWaited=false;
-    g_vr_frame_override=nullptr;
-    g_d3d.io.scene_transition=true;
-}
-
 // One transparent, finite-distance panel. SteamVR projects this independently
 // into each eye, instead of treating a flat desktop image as two eye images.
 void EnsureUI() {
-    if(uiTexture && uiWidth==g_d3d.output_width && uiHeight==g_d3d.output_height) return;
-    if(!offlineTest && uiOverlay!=vr::k_ulOverlayHandleInvalid) {
-        vr::VROverlay()->HideOverlay(uiOverlay);
-        vr::VROverlay()->ClearOverlayTexture(uiOverlay);
-    }
+    if(uiTextures[0] && uiWidth==g_d3d.output_width && uiHeight==g_d3d.output_height) return;
     g_d3d.command_queue_direct->Flush();
-    if(uiTexture) RT_RELEASE_RESOURCE(uiTexture);
-    for(auto& image:panelImages) { if(image) RT_RELEASE_RESOURCE(image);image=nullptr; }
+    for(auto*& texture:uiTextures) { if(texture) RT_RELEASE_RESOURCE(texture); texture=nullptr; }
     if(aimTexture) RT_RELEASE_RESOURCE(aimTexture);
     uiWidth=g_d3d.output_width; uiHeight=g_d3d.output_height;
-    uiTexture=RT_CreateTexture(L"VR menus and HUD",DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,uiWidth,uiHeight,D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if(uiView.IsNull()) uiView=g_d3d.rtv.Allocate(1);
-    CreateTextureRTV(uiTexture,uiView.cpu,DXGI_FORMAT_R8G8B8A8_UNORM);
-    if(hudSource.IsNull()) hudSource=g_d3d.cbv_srv_uav.Allocate(1);
-    CreateTextureSRV(uiTexture,hudSource.cpu,DXGI_FORMAT_R8G8B8A8_UNORM);
-    for(auto& image:panelImages) image=RT_CreateTexture(L"VR HUD submission snapshot",DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_NONE,uiWidth,uiHeight,D3D12_RESOURCE_STATE_COPY_DEST);
-    panelImageIndex=0;
+    for(int i=0;i<2;++i) {
+        uiTextures[i]=RT_CreateTexture(i ? L"VR menus and HUD B" : L"VR menus and HUD A",DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,uiWidth,uiHeight,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if(uiViews[i].IsNull()) uiViews[i]=g_d3d.rtv.Allocate(1);
+        CreateTextureRTV(uiTextures[i],uiViews[i].cpu,DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    uiTexture=uiTextures[uiIndex]; uiView=uiViews[uiIndex];
     aimTexture=RT_CreateTexture(L"VR weapon reticle",DXGI_FORMAT_R8G8B8A8_UNORM,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,uiWidth,uiHeight,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(aimView.IsNull()) aimView=g_d3d.rtv.Allocate(1);
@@ -411,7 +313,7 @@ void EnsureUI() {
     if(!menuBackground) {
         menuBackground=RT_CreateTexture(L"VR menu background",DXGI_FORMAT_R8G8B8A8_UNORM,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,16,16,D3D12_RESOURCE_STATE_RENDER_TARGET);
-        menuView=g_d3d.rtv.Allocate(1);
+        if(menuView.IsNull()) menuView=g_d3d.rtv.Allocate(1);
         CreateTextureRTV(menuBackground,menuView.cpu,DXGI_FORMAT_R8G8B8A8_UNORM);
         auto& commands=g_d3d.command_queue_direct->GetCommandList();
         const float black[4]={0,0,0,1};
@@ -420,39 +322,17 @@ void EnsureUI() {
     }
 }
 
-ID3D12Resource* SnapshotPanel() {
-    auto* image=panelImages[panelImageIndex];
-    panelImageIndex=(panelImageIndex+1)%3;
-    auto& commands=g_d3d.command_queue_direct->GetCommandList();
-    ResourceTransition(commands,uiTexture,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    ResourceTransition(commands,image,D3D12_RESOURCE_STATE_COPY_DEST);
-    commands->CopyResource(image,uiTexture);
-    ResourceTransition(commands,image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    g_d3d.command_queue_direct->ExecuteCommandList(commands);
-    return image;
-}
 void UpdatePanel() {
     if(offlineTest || uiOverlay==vr::k_ulOverlayHandleInvalid || !haveOrigin) return;
-    const bool toggle=GetForegroundWindow()==g_d3d.hWnd &&
-        (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_MENU)&0x8000) &&
-        (GetAsyncKeyState('U')&0x8000);
-    if(toggle && !panelToggleHeld) {
-        hideGameplayPanel=!hideGameplayPanel;
-        Log(hideGameplayPanel ? "VR diagnostic: gameplay HUD panel hidden (Ctrl+Alt+U restores); menus remain visible." : "VR diagnostic: gameplay HUD panel restored.");
-    }
-    panelToggleHeld=toggle;
-    // Always restore the panel for menus so this diagnostic cannot hide navigation.
-    // Gameplay HUD is composed inside the eye images. Never submit its surface
-    // as a second, independently composited SteamVR overlay.
-    if(stereoThisFrame || !uiDrawn) { vr::VROverlay()->HideOverlay(uiOverlay);return; }
-    auto local=VRMath::Identity(); local.m[2][3]=-1.6f;
+    auto local=VRMath::Identity(); local.m[2][3]=-hudDistance;
     const auto panel=VRMath::Multiply(origin,local);
     vr::HmdMatrix34_t placement;
     std::memcpy(placement.m,panel.m,sizeof(placement.m));
     vr::VROverlay()->SetOverlayTransformAbsolute(uiOverlay,vr::TrackingUniverseSeated,&placement);
-    // Keep clear/draw operations off the texture most recently handed to SteamVR.
-    // Copies and compositor transfers use the same ordered D3D12 command queue.
-    vr::D3D12TextureData_t data={SnapshotPanel(),g_d3d.command_queue_direct->GetD3D12CommandQueue(),0};
+    auto& commands=g_d3d.command_queue_direct->GetCommandList();
+    ResourceTransition(commands,uiTexture,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    g_d3d.command_queue_direct->ExecuteCommandList(commands);
+    vr::D3D12TextureData_t data={uiTexture,g_d3d.command_queue_direct->GetD3D12CommandQueue(),0};
     vr::Texture_t texture={&data,vr::TextureType_DirectX12,vr::ColorSpace_Gamma};
     const auto error=vr::VROverlay()->SetOverlayTexture(uiOverlay,&texture);
     if(error==vr::VROverlayError_None) vr::VROverlay()->ShowOverlay(uiOverlay);
@@ -479,7 +359,7 @@ void MirrorLeftEye() {
     commands->OMSetRenderTargets(1,&g_d3d.color_final_rtv.cpu,FALSE,nullptr);
     if(graphicsRunning.mirror!=0) { const float black[4]={0,0,0,1};commands->ClearRenderTargetView(g_d3d.color_final_rtv.cpu,black,0,nullptr); }
     if(graphicsRunning.mirror==2) { g_d3d.command_queue_direct->ExecuteCommandList(commands);return; }
-    commands->SetPipelineState(g_d3d_raster.blit_state_vr);
+    commands->SetPipelineState(g_d3d_raster.blit_state);
     commands->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     const float constants[7]={(width-drawWidth)*0.5f,(height-drawHeight)*0.5f,drawWidth,drawHeight,0,width,height};
@@ -487,50 +367,6 @@ void MirrorLeftEye() {
     commands->SetGraphicsRootDescriptorTable(1,mirrorSource.gpu);
     commands->DrawInstanced(6,1,0,0);
     g_d3d.command_queue_direct->ExecuteCommandList(commands);
-}
-
-void CompositeGameplayHUD() {
-    if(!stereoThisFrame || !uiDrawn || hideGameplayPanel) return;
-    auto& commands=g_d3d.command_queue_direct->GetCommandList();
-    ResourceTransition(commands,uiTexture,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    ID3D12DescriptorHeap* heaps[]={g_d3d.cbv_srv_uav.GetHeap()};
-    commands->SetDescriptorHeaps(1,heaps);
-    commands->SetGraphicsRootSignature(g_d3d_raster.tri_root_sig);
-    commands->SetGraphicsRootDescriptorTable(0,g_d3d.cbv_srv_uav.GetGPUBase());
-    commands->SetPipelineState(g_d3d_raster.hud_state_vr);
-    commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    const D3D12_VIEWPORT viewport={0,0,static_cast<float>(eyeWidth),static_cast<float>(eyeHeight),0,1};
-    const D3D12_RECT scissor={0,0,static_cast<LONG>(eyeWidth),static_cast<LONG>(eyeHeight)};
-    commands->RSSetViewports(1,&viewport);commands->RSSetScissorRects(1,&scissor);
-    const float halfWidth=0.7f*unitsPerMetre;
-    const float halfHeight=halfWidth*static_cast<float>(uiHeight)/uiWidth;
-    const float distance=1.6f*unitsPerMetre;
-    const float corners[6][2]={{-1,-1},{-1,1},{1,1},{-1,-1},{1,1},{1,-1}};
-    auto Dot=[](RT_Vec3 a,RT_Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; };
-    for(int eye=0;eye<2;++eye) {
-        RT_ASSERT(g_d3d_raster.tri_at+2<=BACK_BUFFER_COUNT*MAX_RASTER_TRIANGLES);
-        const size_t offset=g_d3d_raster.tri_at*3*sizeof(RT_RasterTriVertex);
-        auto* vertices=g_d3d_raster.tri_vertex_buf_ptr+g_d3d_raster.tri_at*3;
-        const auto& camera=reticleEyes[eye];const auto* t=reticleTangents[eye];
-        for(int v=0;v<6;++v) {
-            const float u=corners[v][0],w=corners[v][1];
-            const auto local=Transform(reticleBase,u*halfWidth,w*halfHeight,distance);
-            const RT_Vec3 point={reticleBase.position.x+local.x-camera.position.x,reticleBase.position.y+local.y-camera.position.y,reticleBase.position.z+local.z-camera.position.z};
-            const float x=Dot(point,camera.right),y=Dot(point,camera.up),z=Dot(point,camera.forward);
-            vertices[v].pos={(2*x-(t[1]+t[0])*z)/(t[1]-t[0]),(2*y+(t[3]+t[2])*z)/(t[3]-t[2]),z};
-            vertices[v].uv={(u+1)*0.5f,(1-w)*0.5f};
-            vertices[v].color={1,1,1,1};vertices[v].texture_index=hudSource.heap_offset;
-        }
-        D3D12_VERTEX_BUFFER_VIEW vb={g_d3d_raster.tri_vertex_buffer->GetGPUVirtualAddress()+offset,6*sizeof(RT_RasterTriVertex),sizeof(RT_RasterTriVertex)};
-        commands->IASetVertexBuffers(0,1,&vb);
-        auto* target=eyeTargets[eye][RenderTarget_color_final];
-        ResourceTransition(commands,target,D3D12_RESOURCE_STATE_RENDER_TARGET);
-        commands->OMSetRenderTargets(1,&eyeViews[eye].cpu,FALSE,nullptr);
-        commands->DrawInstanced(6,1,0,0);
-        g_d3d_raster.tri_at+=2;
-    }
-    g_d3d.command_queue_direct->ExecuteCommandList(commands);
-    if(offlineTest) MirrorLeftEye();
 }
 
 uint64_t SaveEye(ID3D12Resource* image,const char* path) {
@@ -784,19 +620,62 @@ void TestHybridVisibilityCases(RT_Camera camera) {
     Log("Captured hybrid/ray visibility cases: alpha cockpit, reverse culling, mirrored mesh, rejected and connected segments.");
 }
 
+void TestStockLightingMaterial(RT_Camera camera) {
+    graphicsRunning.mode=0;
+    RenderBackend::EndFrame(); // Commit shader definitions before comparisons.
+    uint32_t white=0xFFFFFFFFu;
+    RT_UploadTextureParams upload={};upload.image.width=upload.image.height=1;
+    upload.image.format=RT_TextureFormat_RGBA8;upload.image.pixels=&white;
+    const auto texture=RenderBackend::UploadTexture(upload);
+    RT_Material material={};material.albedo_texture=texture;material.emissive_texture=texture;
+    material.emissive_color={1,1,1};material.emissive_strength=0.08f;material.roughness=1;
+    g_rt_material_indices[RT_MATERIAL_FLAT_WHITE]=RT_MATERIAL_FLAT_WHITE;
+    for(int stock=0;stock<2;++stock) for(int lit=0;lit<2;++lit) {
+        material.flags=stock ? RT_MaterialFlag_GameBitmap : 0;
+        RenderBackend::UpdateMaterial(RT_MATERIAL_FLAT_WHITE,&material);
+        RT_Triangle triangles[2]={};
+        RT_Vec3 positions[4]={{-1,-1,0},{1,-1,0},{1,1,0},{-1,1,0}};
+        const int indices[2][3]={{0,1,2},{0,2,3}};
+        for(int t=0;t<2;++t) {
+            for(int v=0;v<3;++v) {
+                triangles[t].positions[v]=positions[indices[t][v]];
+                triangles[t].normals[v]={0,0,1};triangles[t].tangents[v]={1,0,0,1};
+                triangles[t].uvs[v]={0.5f,0.5f};
+            }
+            triangles[t].color=0xFFFFFFFFu;triangles[t].material_edge_index=RT_TRIANGLE_MATERIAL_INSTANCE_OVERRIDE;
+            triangles[t].segment=triangles[t].segment_adjacent=-1;
+            triangles[t].baked_lighting=lit ? 0x3FFFFFFFu : 0;
+        }
+        RT_UploadMeshParams mesh={};mesh.triangles=triangles;mesh.triangle_count=2;
+        const auto handle=RenderBackend::UploadMesh(mesh);
+        RT_SceneSettings scene={};scene.camera=&camera;scene.render_segment=-1;
+        RenderBackend::BeginScene(&scene);g_d3d.scene.prev_camera=camera;g_d3d.io.scene_transition=true;
+        RT_Mat4 transform=RT_Mat4FromTranslation({0,0,0});
+        RT_RenderMeshParams draw={};draw.mesh_handle=handle;draw.transform=&transform;draw.prev_transform=&transform;
+        draw.flags=RT_RenderMeshFlags_ReverseCulling;
+        draw.color=0xFFFFFFFFu;draw.material_override=RT_MATERIAL_FLAT_WHITE;draw.instance_mask=RT_RENDER_MASK_LEVELGEOMETRY;
+        RenderBackend::RaytraceMesh(draw);OpenVRPrototype::RenderScene();
+        char name[80];std::snprintf(name,sizeof(name),"vr-stock-material-%s-%d.png",stock ? "stock" : "replacement",lit);
+        SaveEye(eyeTargets[0][RenderTarget_color_final],name);
+        RenderBackend::ReleaseMesh(handle);RenderBackend::EndFrame();
+    }
+    RenderBackend::ReleaseTexture(texture);
+}
+
 void RunOfflineTest() {
     Log("Starting synthetic stereo GPU self-test; no headset/runtime is used.");
     offlineTest=true; active=true; haveOrigin=true;
     if(HasArgument(L"-openvr-fsr-quality-test")) graphicsRunning.mode=3;
     if(HasArgument(L"-openvr-fsr-balanced-test")) graphicsRunning.mode=4;
     if(HasArgument(L"-openvr-fsr-performance-test")) graphicsRunning.mode=5;
+    if(HasArgument(L"-openvr-native-output-test")) { eyeWidth=2232;eyeHeight=2292; }
     TestUploadWrap();
     g_d3d.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
     tweak_vars.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
     RenderBackend::OnWindowResize(g_d3d.output_width,g_d3d.output_height);
     RT_Camera camera={}; camera.position={0,0,-3}; camera.right={1,0,0}; camera.up={0,1,0}; camera.forward={0,0,1}; camera.vfov=90;
+    if(HasArgument(L"-openvr-stock-material-test")) { TestStockLightingMaterial(camera);return; }
     RT_SceneSettings scene={}; scene.camera=&camera; scene.render_segment=-1;
-    scene.render_width_override=2560; scene.render_height_override=1440;
     RenderBackend::BeginScene(&scene);
     g_d3d.scene.prev_camera=camera;
     g_rt_material_indices[RT_MATERIAL_EMISSIVE_WHITE]=RT_MATERIAL_EMISSIVE_WHITE;
@@ -813,6 +692,22 @@ void RunOfflineTest() {
             SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-selftest-moved.png");
         g_d3d.frame_index=savedFrame;
     } else Log("FAIL: stereo render did not execute.");
+    if(HasArgument(L"-openvr-native-output-test")) {
+        RenderBackend::EndFrame();
+        for(int mode : {0,3,4,5,0}) {
+            QueueGraphicsSettingsForTest(mode);
+            for(int frame=0;frame<3;++frame) {
+                ++g_d3d.frame_index;RenderBackend::BeginScene(&scene);
+                RenderBackend::RaytraceBillboardColored(RT_MATERIAL_EMISSIVE_WHITE,{1.0f,0.4f,0.1f},{1.0f,1.0f},{0.3f,0.2f,0.0f},{0.3f,0.2f,0.0f});
+                OpenVRPrototype::RenderScene();RenderBackend::EndFrame();
+            }
+            RT_ASSERT(eyeWidth==2232 && eyeHeight==2292);
+            char name[96];std::snprintf(name,sizeof(name),"vr-native-output-mode-%d.png",mode);
+            SaveEye(eyeTargets[0][RenderTarget_color_final],name);
+        }
+        Log("PASS: full native output retained across Off/Quality/Balanced/Performance/Off transitions.");
+        return;
+    }
     if(HasArgument(L"-openvr-mirror-isolation-test")) {
         EnsureUI();
         auto* canvas=g_d3d.rt.color_final;auto* scratch=g_d3d.rt.depth;
@@ -829,7 +724,7 @@ void RunOfflineTest() {
             if(g_d3d.output_width!=RT_VR_MIRROR_WIDTH || g_d3d.output_height!=RT_VR_MIRROR_HEIGHT) { Log("FAIL: monitor resize changed VR canvas dimensions.");ExitProcess(3); }
             if(canvas!=g_d3d.rt.color_final || scratch!=g_d3d.rt.depth || hud!=uiTexture || reticle!=aimTexture || eye!=eyeTargets[0][RenderTarget_color_final]) { Log("FAIL: monitor resize recreated a VR render resource.");ExitProcess(3); }
             if(before!=SaveEye(eye,"vr-mirror-eye-after.png")) { Log("FAIL: monitor resize changed headset image pixels.");ExitProcess(3); }
-            char screenshot[100]; std::snprintf(screenshot,sizeof(screenshot),"vr-desktop-screenshot-%ux%u.png",size[0],size[1]);
+            char screenshot[100];std::snprintf(screenshot,sizeof(screenshot),"vr-desktop-screenshot-%ux%u.png",size[0],size[1]);
             RenderBackend::QueueScreenshot(screenshot);
             RenderBackend::BlitVRMirror();
             auto* target=g_d3d.back_buffers[g_d3d.current_back_buffer_index];
@@ -908,10 +803,6 @@ void RunOfflineTest() {
     RenderBackend::RasterTriangles(&quad,1);
     RenderBackend::RasterRender();
     const auto uiHash=SaveEye(uiTexture,"vr-selftest-ui.png");
-    for(int snapshot=0;snapshot<4;++snapshot) {
-        char name[80];std::snprintf(name,sizeof(name),"vr-selftest-panel-%d.png",snapshot);
-        Log(uiHash==SaveEye(SnapshotPanel(),name) ? "PASS: HUD submission snapshot preserves pixels and alpha." : "FAIL: HUD submission snapshot changed pixels or alpha.");
-    }
     SaveEye(g_d3d.rt.color_final,"vr-selftest-mirror.png");
     SaveEye(eyeTargets[1][RenderTarget_color_final],"vr-selftest-right-before-aim.png");
     MirrorLeftEye();
@@ -1050,43 +941,6 @@ void RunOfflineTest() {
     tweak_vars.debug_render_blend_factor=savedDebugBlend;
     RenderBackend::ReleaseTexture(detailTexture);
 
-    // Gameplay HUD must be inside both eye images with premultiplied alpha,
-    // leave transparent pixels untouched, and vanish completely when disabled.
-    EnsureUI();
-    {
-        auto& hudCommands=g_d3d.command_queue_direct->GetCommandList();
-        ResourceTransition(hudCommands,uiTexture,D3D12_RESOURCE_STATE_RENDER_TARGET);
-        hudCommands->ClearRenderTargetView(uiView.cpu,transparent,0,nullptr);
-        g_d3d.command_queue_direct->ExecuteCommandList(hudCommands);
-        g_d3d_raster.render_target=uiTexture;g_d3d_raster.rtv_handle=uiView.cpu;
-        RenderBackend::RasterSetViewport(0,0,static_cast<float>(uiWidth),static_cast<float>(uiHeight));
-        RT_RasterTriVertex hudVertices[6]={};
-        for(int i=0;i<6;++i) { hudVertices[i].pos=positions[i];hudVertices[i].color={1,0.5f,0.25f,0.5f}; }
-        RT_RasterTrianglesParams hudQuad={RT_RESOURCE_HANDLE_NULL,hudVertices,6};
-        RenderBackend::RasterTriangles(&hudQuad,1);RenderBackend::RasterRender();
-        SaveEye(uiTexture,"vr-selftest-hud-source.png");
-    }
-    auto ClearEyes=[&] {
-        auto& clearCommands=g_d3d.command_queue_direct->GetCommandList();
-        const float background[4]={0.08f,0.16f,0.24f,1};
-        for(int eye=0;eye<2;++eye) {
-            ResourceTransition(clearCommands,eyeTargets[eye][RenderTarget_color_final],D3D12_RESOURCE_STATE_RENDER_TARGET);
-            clearCommands->ClearRenderTargetView(eyeViews[eye].cpu,background,0,nullptr);
-        }
-        g_d3d.command_queue_direct->ExecuteCommandList(clearCommands);
-    };
-    ClearEyes();
-    SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-selftest-hud-clean.png");
-    stereoThisFrame=true;uiDrawn=true;hideGameplayPanel=false;
-    CompositeGameplayHUD();
-    SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-selftest-hud-left.png");
-    SaveEye(eyeTargets[1][RenderTarget_color_final],"vr-selftest-hud-right.png");
-    SaveEye(g_d3d.rt.color_final,"vr-selftest-hud-mirror.png");
-    ClearEyes();hideGameplayPanel=true;CompositeGameplayHUD();
-    SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-selftest-hud-hidden.png");
-    hideGameplayPanel=false;uiDrawn=false;CompositeGameplayHUD();
-    SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-selftest-hud-empty.png");
-
     g_d3d.current_back_buffer_index=savedSlot; g_d3d.prev_back_buffer_index=savedPrevSlot; g_d3d.frame_index=savedFrameIndex;
     head=VRMath::Identity();
     const auto savedMirror=graphicsRunning.mirror;
@@ -1100,13 +954,21 @@ void RunOfflineTest() {
 }
 
 #include "VRGraphicsSettings.inl"
-void OpenVRPrototype::Init(bool gameDataReady) {
+void OpenVRPrototype::Init() {
     const bool selfTest=HasArgument(L"-openvr-selftest");
-    if(selfTest && gameDataReady) return;
-    const bool vrRequested=HasArgument(L"-openvr");
     levelTest=HasArgument(L"-openvr-leveltest");
-    SetWindowTextA(g_d3d.hWnd,vrRequested ? "DMAX 12 VR" : "DMAX 12");
-    if(vrRequested && !selfTest && !gameDataReady) { Log("OpenVR startup deferred until D1 game data finishes loading."); return; }
+    const bool vrRequested=HasArgument(L"-openvr");
+    {
+        // "Dmax 12 <exe name>": D1x-RayTracer3 / D2x-RayTracer3 (this renderer is shared by both games)
+        char exe[MAX_PATH]="", title[MAX_PATH+32];
+        GetModuleFileNameA(NULL,exe,MAX_PATH);
+        const char* base=strrchr(exe,'\\'); base=base ? base+1 : exe;
+        char name[MAX_PATH]; snprintf(name,sizeof(name),"%s",base);
+        char* dot=strrchr(name,'.'); if(dot && !_stricmp(dot,".exe")) *dot=0;
+        if(!name[0]) snprintf(name,sizeof(name),"DXX-RayTracer");
+        snprintf(title,sizeof(title),vrRequested ? "Dmax 12 %s VR" : "Dmax 12 %s",name);
+        SetWindowTextA(g_d3d.hWnd,title);
+    }
     if(!vrRequested && !selfTest) {
         Log("DMAX 12: desktop mode; add -OpenVR to enable optimized VR.");
         return;
@@ -1117,9 +979,10 @@ void OpenVRPrototype::Init(bool gameDataReady) {
     Log("DMAX 12 VR optimization: exact blue-noise atlas; conservative opaque-alpha fast path.");
     fastVisualReference=HasArgument(L"-openvr-fast-visual-reference");
     indirectLighting=!fastVisualReference;
-    lightCandidateBudget=8u; // Optimized public -OpenVR default, as in D2.
+    // The public -OpenVR entry point uses the validated smooth lighting budget.
+    lightCandidateBudget=8u;
     Log(fastVisualReference ? "VR diagnostic fast visual profile selected." :
-        "VR restored visual profile: indirect lighting/reflections enabled; original light-clamping limits.");
+        "VR restored visual profile: primary rays and indirect lighting/reflections enabled; original light-clamping limits.");
     char lightSetting[32]={};
     if(GetEnvironmentVariableA("D2_VR_LIGHT_CANDIDATES",lightSetting,sizeof(lightSetting))>0) {
         const int value=std::atoi(lightSetting);
@@ -1134,7 +997,6 @@ void OpenVRPrototype::Init(bool gameDataReady) {
     fastSpatial=!(GetEnvironmentVariableA("D2_VR_REFERENCE_GPU",spatialSetting,sizeof(spatialSetting))>0 && std::atoi(spatialSetting)!=0);
     char serialSetting[16]={};
     serialStereo=GetEnvironmentVariableA("D2_VR_SERIAL_STEREO",serialSetting,sizeof(serialSetting))>0 && std::atoi(serialSetting)!=0;
-    if(HasArgument(L"-openvr-indirect-test")) indirectLighting=true; // Explicit reference capture.
     if(selfTest) {
         reticleScale=1.0f; // Preserve the established synthetic alignment fixture scale.
         if(HasArgument(L"-openvr-noise-atlas-test")) {
@@ -1149,24 +1011,14 @@ void OpenVRPrototype::Init(bool gameDataReady) {
     }
     if(levelTest) {
         offlineTest=active=haveOrigin=true;
-        uint32_t edge=1664;
-        char edgeSetting[32]={};
-        if(GetEnvironmentVariableA("D2_VR_MAX_EYE_EDGE",edgeSetting,sizeof(edgeSetting))>0) {
-            const int requested=std::atoi(edgeSetting);
-            if(requested>=768 && requested<=2048) edge=static_cast<uint32_t>(requested);
-        }
-        eyeWidth=1620*edge/1664; eyeHeight=edge;
-        if(HasArgument(L"-openvr-fsr-quality-test")) { graphicsRunning.mode=3; }
-        if(HasArgument(L"-openvr-fsr-balanced-test")) { graphicsRunning.mode=4; }
-        if(HasArgument(L"-openvr-fsr-performance-test")) { graphicsRunning.mode=5; }
-        const auto testSize=VRGraphics::Resolve(graphicsRunning,HasArgument(L"-openvr-quest2-profile") ? 2112 : 2232,HasArgument(L"-openvr-quest2-profile") ? 2304 : 2292,edge);
-        eyeWidth=testSize.width;eyeHeight=testSize.height;
+        graphicsRunning.mode=4; // Fixed Balanced policy for the offline level fixture.
+        const bool quest2High=HasArgument(L"-openvr-quest2-high-profile");
+        eyeWidth=quest2High ? 2496 : (HasArgument(L"-openvr-quest2-profile") ? 2112 : 2232);
+        eyeHeight=quest2High ? 2688 : (HasArgument(L"-openvr-quest2-profile") ? 2304 : 2292);
         g_d3d.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
         tweak_vars.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
-        RenderBackend::WarmVRVisibility();
-        EnsureTargets();
-        EnsureUI();
-        char testResolution[180];std::snprintf(testResolution,sizeof(testResolution),"D1 real-level stereo regression: fixed tracking, %ux%u eyes, no SteamVR submission.",eyeWidth,eyeHeight);Log(testResolution);
+        EnsureTargets();EnsureUI();
+        Log("D2 real-level regression: fixed tracking, headset-profile stereo output, Balanced; no headset submission.");
         return;
     }
     Log("OpenVR prototype requested (Valve OpenVR SDK 2.12.14).");
@@ -1199,12 +1051,32 @@ void OpenVRPrototype::Init(bool gameDataReady) {
         }
     }
     vr::VRCompositor()->SetTrackingSpace(vr::TrackingUniverseSeated);
+    {
+        char value[32];
+        if(GetEnvironmentVariableA("D2_VR_HUD_DISTANCE",value,sizeof(value))>0) {
+            const float d=static_cast<float>(std::atof(value));
+            if(std::isfinite(d) && d>=0.5f && d<=3.0f) hudDistance=d;
+        }
+        if(GetEnvironmentVariableA("D2_VR_TEXTURE_BIAS",value,sizeof(value))>0) {
+            const float b=static_cast<float>(std::atof(value));
+            if(std::isfinite(b) && b>=-2.0f && b<=1.0f) textureBias=b;
+        }
+        if(GetEnvironmentVariableA("D2_VR_FSR_SHARPNESS",value,sizeof(value))>0) {
+            const float s=static_cast<float>(std::atof(value));
+            if(std::isfinite(s) && s>=0.0f && s<=1.0f) fsrSharpness=s;
+        }
+        char textureLog[160];
+        if(fsrSharpness>=0) std::snprintf(textureLog,sizeof(textureLog),"VR textures: anisotropic 16x; FSR extra mip bias %.2f; FSR sharpness %.2f.",textureBias,fsrSharpness);
+        else std::snprintf(textureLog,sizeof(textureLog),"VR textures: anisotropic 16x; FSR extra mip bias %.2f; FSR sharpness per preset (0.45/0.55/0.65).",textureBias);
+        Log(textureLog);
+    }
     if(vr::VROverlay()) {
         char key[100]; std::snprintf(key,sizeof(key),"d2.raytracer.ui.%lu",GetCurrentProcessId());
         if(vr::VROverlay()->CreateOverlay(key,"Descent 2 cockpit UI",&uiOverlay)==vr::VROverlayError_None) {
-            vr::VROverlay()->SetOverlayWidthInMeters(uiOverlay,1.4f);
+            // Keep the same apparent size at any distance (1.4 m wide at 1.6 m).
+            vr::VROverlay()->SetOverlayWidthInMeters(uiOverlay,1.4f*hudDistance/1.6f);
             vr::VROverlay()->SetOverlayFlag(uiOverlay,vr::VROverlayFlags_IsPremultiplied,true);
-            Log("UI panel created: 1.4m wide, 1.6m ahead of the recentered seat.");
+            char panelLog[120]; std::snprintf(panelLog,sizeof(panelLog),"UI panel created: %.2fm wide, %.2fm ahead of the recentered seat (double-buffered).",1.4f*hudDistance/1.6f,hudDistance); Log(panelLog);
 
         }
     }
@@ -1224,13 +1096,6 @@ void OpenVRPrototype::Init(bool gameDataReady) {
     if(GetEnvironmentVariableA("D2_VR_OBJECT_SCALE",setting,sizeof(setting))>0) {
         const float value=static_cast<float>(std::atof(setting));
         if(std::isfinite(value) && value>=0.5f && value<=1.5f) objectScale=value;
-    }
-    if(GetEnvironmentVariableA("D2_VR_TEXTURE_BIAS",setting,sizeof(setting))>0) {
-        const float value=static_cast<float>(std::atof(setting));
-        if(std::isfinite(value) && value>=-2.0f && value<=1.0f) textureBias=value;
-    }
-    {
-        char textureLog[120]; std::snprintf(textureLog,sizeof(textureLog),"VR textures: anisotropic 16x; FSR extra mip bias %.2f.",textureBias); Log(textureLog);
     }
     if(GetEnvironmentVariableA("D2_VR_RETICLE_SCALE",setting,sizeof(setting))>0) {
         const float value=static_cast<float>(std::atof(setting));
@@ -1312,22 +1177,20 @@ void OpenVRPrototype::EndReticle() {
 
         }
     }
+    // Live presentation makes one final spectator copy after reticle drawing.
+    // Offline fixtures retain immediate copies for their capture assertions.
     if(offlineTest && stereoThisFrame && count) MirrorLeftEye();
     g_d3d_raster.viewport=savedViewport;
     g_d3d_raster.render_target=uiTexture; g_d3d_raster.rtv_handle=uiView.cpu;
 }
 void OpenVRPrototype::BeginFrame() {
     if(!active || offlineTest) return;
-    uiDrawn=false;
     haveAim=false; aimCapturing=false;
-    const double started=ClockMS();
-    outsideMS=lastSwapEnded ? started-lastSwapEnded : 0;
     Tracking();
-    poseWaitMS=ClockMS()-started;
-    sceneBuildStarted=ClockMS();
     if(!active) return;
     ApplyPendingGraphics();
     EnsureUI();
+    uiIndex^=1u; uiTexture=uiTextures[uiIndex]; uiView=uiViews[uiIndex];
     auto& commands=g_d3d.command_queue_direct->GetCommandList();
     ResourceTransition(commands,uiTexture,D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float clear[4]={0,0,0,0};
@@ -1340,15 +1203,19 @@ bool OpenVRPrototype::UIRenderTarget(ID3D12Resource** resource,D3D12_CPU_DESCRIP
     if(!active) return false;
     EnsureUI(); *resource=aimCapturing ? aimTexture : uiTexture; *view=aimCapturing ? aimView.cpu : uiView.cpu; return true;
 }
-void OpenVRPrototype::MarkUIDrawn() { uiDrawn=true; }
 bool OpenVRPrototype::EyePass() { return inEyePass; }
 bool OpenVRPrototype::FirstEye() { return inEyePass && currentEye==0; }
-bool OpenVRPrototype::CompositorPaced() { return active && (offlineTest || compositorPacing); }
-unsigned long long OpenVRPrototype::EyeHistoryIndex() { return eyeFrames[currentEye]; }
 bool OpenVRPrototype::QueueEyeUploads() { return inEyePass && !serialStereo; }
 bool OpenVRPrototype::HybridVisibility() { return hybridVisibility; }
 bool OpenVRPrototype::FastSpatial() { return fastSpatial; }
 bool OpenVRPrototype::ReuseScene() { return inEyePass && currentEye==1 && !serialStereo; }
+float OpenVRPrototype::FsrSharpness() {
+    if(fsrSharpness>=0) return fsrSharpness;
+    // Same RCAS strengths as the desktop presets (Quality/Balanced/Performance).
+    return graphicsRunning.mode==3 ? 0.45f : (graphicsRunning.mode==5 ? 0.65f : 0.55f);
+}
+bool OpenVRPrototype::CompositorPaced() { return active && (offlineTest || compositorPacing); }
+unsigned long long OpenVRPrototype::EyeHistoryIndex() { return eyeFrames[currentEye]; }
 ID3D12Resource* OpenVRPrototype::SharedTLAS() {
     return eyeFrameData[g_d3d.current_back_buffer_index][0].top_level_as;
 }
@@ -1368,42 +1235,32 @@ void OpenVRPrototype::EndEyeGpuTiming(ID3D12GraphicsCommandList* commands) {
         }
     }
 }
-ID3D12Resource* OpenVRPrototype::ScreenshotImage() {
-    // The monitor mirror is a 16:9 crop of the left eye. Screenshots use the
-    // whole eye image instead: the complete view at headset resolution, after
-    // FSR upscaling and with the cockpit HUD and reticle composited.
-    if(!active || offlineTest || !lastStereoValid) return nullptr;
-    return eyeTargets[0][RenderTarget_color_final];
-}
 void OpenVRPrototype::ProjectionTangents(float* left,float* right,float* top,float* bottom) {
     if(offlineTest) { *left=-1; *right=1; *top=-1; *bottom=1; return; }
     systemVR->GetProjectionRaw(static_cast<vr::EVREye>(currentEye),left,right,top,bottom);
 }
 bool OpenVRPrototype::RenderScene() {
-    // Outside-mine cutscenes are real 3D scenes too. Only flat blits bypass stereo.
-    if(!active || g_d3d.scene.render_blit) return false;
-    if(!Tracking()) {
-        // Headset pose lost after a successful WaitGetPoses: Present() resubmits
-        // the last eye images, so a desktop-resolution ray trace would be wasted.
-        // Report the scene as handled only while VR is still running.
-        return active && posesWaited && !offlineTest && lastStereoValid;
+    if(!active || g_d3d.scene.render_blit || g_d3d.scene.external) return false;
+    if(!Tracking()) return false;
+    // Head-only fixtures leave the ship and its headlights pointing forward.
+    if(levelTest) {
+        static unsigned headTestFrame;
+        const bool turn=HasArgument(L"-openvr-head-turntest");
+        if(turn || HasArgument(L"-openvr-head-right-test")) {
+            const float yaw=turn ? 1.3962634f*std::sin(headTestFrame++*0.05235988f) : 1.5707963f;
+            const float c=std::cos(yaw),s=std::sin(yaw);
+            head=VRMath::Pose{{{c,0,s,0},{0,1,0,0},{-s,0,c,0}}};
+        }
     }
     const double renderStarted=ClockMS();
     const auto savedDeltaTime=g_d3d.io.delta_time;
+    // Offline comparisons must not feed wall-clock compilation/loading delays
+    // into FSR's exposure history. Live VR retains the real frame delta.
     if(levelTest) g_d3d.io.delta_time=1.0f/72.0f;
-    sceneBuildMS=sceneBuildStarted ? renderStarted-sceneBuildStarted : 0;
     EnsureTargets();
-    if(levelTest) {
-        static bool loggedBudget;
-        if(!loggedBudget) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO m={};
-            if(SUCCEEDED(g_d3d.dxgi_adapter4->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&m))) {
-                char line[160];std::snprintf(line,sizeof(line),"D1 before first eye: budget %.1f MiB, usage %.1f MiB, %u instances.",m.Budget/1048576.0,m.CurrentUsage/1048576.0,g_d3d.tlas_instance_count);Log(line);
-            }
-            loggedBudget=true;
-        }
-    }
     if(serialStereo) g_d3d.command_queue_direct->Flush();
+    // Diagnostic only: exercise the same spherical lights used by weapons
+    // and explosions, without requiring interactive combat or a headset.
     static const bool lightStress=HasArgument(L"-openvr-light-stress");
     if(levelTest && lightStress) {
         RT_Light lights[64];
@@ -1427,8 +1284,6 @@ bool OpenVRPrototype::RenderScene() {
     const uint32_t savedOutputWidth=g_d3d.output_width,savedOutputHeight=g_d3d.output_height;
     const uint32_t savedRenderWidth=g_d3d.render_width,savedRenderHeight=g_d3d.render_height;
     const uint32_t savedOverrideWidth=g_d3d.render_width_override,savedOverrideHeight=g_d3d.render_height_override;
-    // D1 supplies desktop cockpit dimensions for normal scenes. Eye dispatches
-    // must use the same dimensions as their projection, buffers, and targets.
     g_d3d.render_width_override=g_d3d.render_height_override=0;
     ID3D12Resource* desktopTargets[RenderTarget_COUNT];
     std::memcpy(desktopTargets,g_d3d.render_targets,sizeof(desktopTargets));
@@ -1462,19 +1317,18 @@ bool OpenVRPrototype::RenderScene() {
         if(testingDetail) cb->debug_render_mode=RT_DebugRenderMode_Albedo;
         cb->viewport_offset_y=0.0f;
         cb->taa_jitter=fsr ? g_d3d.halton_samples[eyeFrames[eye] % HALTON_SAMPLE_COUNT] : RT_Vec2{0.0f,0.0f};
-        cb->debug_flags|=0x80000000u; // Match cockpit and world projections in stereo.
+        cb->debug_flags|=0x80000000u;
         static const bool stockFillReference=HasArgument(L"-openvr-stock-fill-reference");
-        if(stockFillReference) cb->debug_flags|=GlobalDebugFlags_DisableVRStockFill;
+        if(stockFillReference) cb->debug_flags|=GlobalDebugFlags_DisableVRStockFill; // Match cockpit and world projections in stereo.
         if(fastSpatial) cb->debug_flags|=0x40000000u; // Resolve foreground cockpit before hidden world rays.
         previousEye[eye]=*cb;
         auto* vars=CurrentFrameData()->tweak_vars.As<TweakVars>();
         tweak_vars.upscaling_aa_mode=g_d3d.upscaling_aa_mode;
         tweak_vars.taa_per_pixel_jitter=false;
         tweak_vars.motion_blur_quality=0;
-        // Restore the desktop lighting features for VR. Only the explicit
-        // diagnostic reference flag selects the former reduced visual profile.
-        tweak_vars.enable_pathtracing=indirectLighting || savedScene.external;
-        tweak_vars.enable_parallax_mapping=fastVisualReference ? false : savedTweaks.enable_parallax_mapping;
+        // Restore bounced lighting and reflections; the fast profile is now
+        // an explicit diagnostic comparison, not the normal VR path.
+        tweak_vars.enable_pathtracing=indirectLighting;
         tweak_vars.ris=(lightCandidateBudget && g_d3d.lights_count>lightCandidateBudget) ? 1 : 2;
         if(lightCandidateBudget) tweak_vars.ris_spp=lightCandidateBudget;
         tweak_vars.albedo_sample_linear=1;
@@ -1491,9 +1345,6 @@ bool OpenVRPrototype::RenderScene() {
         tweak_vars.svgf_firefly_specular=fastVisualReference ? std::min(savedTweaks.svgf_firefly_specular,4.0f) : savedTweaks.svgf_firefly_specular;
         tweak_vars.svgf_max_hist_len_diff=1;
         tweak_vars.svgf_max_hist_len_spec=1;
-        // A few frames of per-eye lighting history (resample_vr.hlsl) calm the
-        // frame-to-frame sparkle of one-sample ray tracing. Disocclusions and
-        // surfaces that changed are rejected, so it does not smear.
         if(!HasArgument(L"-openvr-spatial-reference")) {
             tweak_vars.svgf_max_hist_len_diff=4;
             tweak_vars.svgf_max_hist_len_spec=2;
@@ -1527,42 +1378,26 @@ bool OpenVRPrototype::RenderScene() {
     tweak_vars=savedTweaks;
     if(offlineTest) MirrorLeftEye();
     g_d3d.io.delta_time=savedDeltaTime;
-    peakRecordMS=std::max(peakRecordMS,ClockMS()-renderStarted);
     if(levelTest) {
-        const double recordMS=ClockMS()-renderStarted;
         static unsigned frames;
-        static std::vector<double> gpuSamples,cpuSamples;
+        static std::vector<double> samples;
         static double stageSums[stageCount]={};
-        ++frames;
-        if(frames>8 && lastEyeGPU[0]>0 && lastEyeGPU[1]>0) {
-            gpuSamples.push_back(lastEyeGPU[0]+lastEyeGPU[1]);cpuSamples.push_back(recordMS);
+        if(++frames>8 && lastEyeGPU[0]>0 && lastEyeGPU[1]>0) {
+            samples.push_back(lastEyeGPU[0]+lastEyeGPU[1]);
             for(UINT stage=0;stage<stageCount;++stage) stageSums[stage]+=lastStageGPU[0][stage]+lastStageGPU[1][stage];
         }
-        if(frames==120 && !gpuSamples.empty()) {
-            double gpuMean=0,cpuMean=0;
-            for(double v:gpuSamples) gpuMean+=v;
-            for(double v:cpuSamples) cpuMean+=v;
-            gpuMean/=gpuSamples.size();cpuMean/=cpuSamples.size();
-            std::sort(gpuSamples.begin(),gpuSamples.end());
-            const double p95=gpuSamples[static_cast<size_t>((gpuSamples.size()-1)*0.95)];
-            if(FILE* f=std::fopen("vr-leveltest-profile.json","w")) {
-                std::fprintf(f,"{\"light_candidates\":%u,\"samples\":%zu,\"eye_width\":%u,\"eye_height\":%u,\"gpu_pair_mean_ms\":%.4f,\"gpu_pair_p95_ms\":%.4f,\"cpu_record_mean_ms\":%.4f}\n",lightCandidateBudget,gpuSamples.size(),eyeWidth,eyeHeight,gpuMean,p95,cpuMean);
-                std::fclose(f);
-            }
-        }
-        if(frames==1 || frames==120) {
-            char name[80]; std::snprintf(name,sizeof(name),"vr-leveltest-%u-left.png",frames);
-            SaveEye(eyeTargets[0][RenderTarget_color_final],name);
-            if(FILE* stageFile=std::fopen("vr-leveltest-stages.json","wb")) {
+        if(frames==120 && !samples.empty()) {
+            double mean=0;for(double v:samples) mean+=v;mean/=samples.size();
+            if(FILE* f=std::fopen("vr-leveltest-stages.json","wb")) {
                 const char* labels[]={"primary","direct","resample","spatial","bloom","post","taa_fsr","indirect","tlas"};
-                std::fprintf(stageFile,"{");
+                std::fprintf(f,"{");
                 for(UINT stage=0;stage<stageCount;++stage)
-                    std::fprintf(stageFile,"%s\"%s\":%.4f",stage ? "," : "",labels[stage],stageSums[stage]/gpuSamples.size());
-                std::fprintf(stageFile,"}\n");std::fclose(stageFile);
+                    std::fprintf(f,"%s\"%s\":%.4f",stage ? "," : "",labels[stage],stageSums[stage]/samples.size());
+                std::fprintf(f,"}\n");std::fclose(f);
             }
-            DXGI_QUERY_VIDEO_MEMORY_INFO memory={};
-            if(SUCCEEDED(g_d3d.dxgi_adapter4->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memory))) {
-                char line[260];std::snprintf(line,sizeof(line),"D1 level frame %u: %u instances; GPU budget %.1f MiB, usage %.1f MiB; CPU record %.2f ms; GPU L/R %.3f/%.3f ms.",frames,g_d3d.tlas_instance_count,memory.Budget/1048576.0,memory.CurrentUsage/1048576.0,recordMS,lastEyeGPU[0],lastEyeGPU[1]);Log(line);
+            std::sort(samples.begin(),samples.end());
+            if(FILE* f=std::fopen("vr-leveltest-profile.json","wb")) {
+                std::fprintf(f,"{\"samples\":%zu,\"eye_width\":%u,\"eye_height\":%u,\"gpu_pair_mean_ms\":%.4f,\"gpu_pair_p95_ms\":%.4f}\n",samples.size(),eyeWidth,eyeHeight,mean,samples[samples.size()*95/100]);std::fclose(f);
             }
         }
     }
@@ -1570,14 +1405,8 @@ bool OpenVRPrototype::RenderScene() {
     if(!offlineTest && GetTickCount64()-lastTiming>5000) {
         lastTiming=GetTickCount64();
         char timing[220]; std::snprintf(timing,sizeof(timing),"VR stereo: CPU recording/reuse %.3f ms; GPU L %.3f ms R %.3f ms (prior completed slot); %ux%u; serial %d.",ClockMS()-renderStarted,lastEyeGPU[0],lastEyeGPU[1],eyeWidth,eyeHeight,serialStereo ? 1 : 0); Log(timing);
-        char pacing[280];std::snprintf(pacing,sizeof(pacing),"VR pacing CPU ms: outside renderer %.2f; poses %.2f; scene preparation %.2f; desktop Present %.2f; back-buffer fence %.2f. FSR GPU L/R %.2f/%.2f ms.",
-            outsideMS,poseWaitMS,sceneBuildMS,desktopPresentMS,desktopFenceMS,lastStageGPU[0][6],lastStageGPU[1][6]);Log(pacing);
         char lightTiming[160]; std::snprintf(lightTiming,sizeof(lightTiming),"VR light sampling: %u lights, candidate budget %u, mode %s.",g_d3d.lights_count,lightCandidateBudget,
             lightCandidateBudget && g_d3d.lights_count>lightCandidateBudget ? "subset" : "full"); Log(lightTiming);
-        DXGI_QUERY_VIDEO_MEMORY_INFO memory={};
-        if(SUCCEEDED(g_d3d.dxgi_adapter4->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memory))) {
-            char line[180];std::snprintf(line,sizeof(line),"VR GPU memory: usage %.1f MiB; budget %.1f MiB.",memory.CurrentUsage/1048576.0,memory.Budget/1048576.0);Log(line);
-        }
         char stages[640]; std::snprintf(stages,sizeof(stages),"VR GPU stages L/R ms: primary %.2f/%.2f; lighting %.2f/%.2f; resample %.2f/%.2f; spatial %.2f/%.2f; bloom %.2f/%.2f; post %.2f/%.2f; indirect %.2f/%.2f; taa_fsr %.2f/%.2f; tlas %.2f/%.2f; specialized %d (prior completed slot).",
             lastStageGPU[0][0],lastStageGPU[1][0],lastStageGPU[0][1],lastStageGPU[1][1],lastStageGPU[0][2],lastStageGPU[1][2],
             lastStageGPU[0][3],lastStageGPU[1][3],lastStageGPU[0][4],lastStageGPU[1][4],lastStageGPU[0][5],lastStageGPU[1][5],
@@ -1585,11 +1414,7 @@ bool OpenVRPrototype::RenderScene() {
 
     }
     stereoThisFrame=true;
-    if(savedScene.external) ++externalStereoFrames;
     return true;
-}
-void OpenVRPrototype::DesktopPacing(double presentMS,double fenceMS) {
-    desktopPresentMS=presentMS;desktopFenceMS=fenceMS;lastSwapEnded=ClockMS();
 }
 void OpenVRPrototype::Present() {
     static const bool captureMenu=HasArgument(L"-vr-graphics-menu-test");
@@ -1599,85 +1424,80 @@ void OpenVRPrototype::Present() {
         SaveEye(g_d3d.rt.color_final,"vr-graphics-menu-test.png");
     }
     if(!active) return;
-    if(Tracking()) {
+    if(Tracking() && active) {
         EnsureUI();
-        CompositeGameplayHUD();
+        if(levelTest && stereoThisFrame && HasArgument(L"-openvr-side-capture") &&
+            (levelPresentedFrames==29 || levelPresentedFrames==89)) {
+            SaveEye(eyeTargets[0][RenderTarget_color_final],levelPresentedFrames==29 ?
+                "vr-leveltest-side-a.png" : "vr-leveltest-side-b.png");
+        }
+        if(levelTest && stereoThisFrame && HasArgument(L"-openvr-temporal-capture") && levelPresentedFrames>=89 && levelPresentedFrames<97) {
+            char name[100]; std::snprintf(name,sizeof(name),"vr-leveltest-temporal-%u.png",levelPresentedFrames);
+            SaveEye(eyeTargets[0][RenderTarget_color_final],name);
+        }
         if(levelTest && stereoThisFrame && ++levelPresentedFrames==120) {
-            SaveEye(uiTexture,"vr-leveltest-hud-source.png");
             SaveEye(eyeTargets[0][RenderTarget_color_final],"vr-leveltest-final-left.png");
             SaveEye(eyeTargets[1][RenderTarget_color_final],"vr-leveltest-final-right.png");
+            Log("PASS: D2 level rendered 120 stereo frames.");
         }
         if(stereoThisFrame) {
             if(!offlineTest) MirrorLeftEye();
-            Submit(eyeTargets[0][RenderTarget_color_final],eyeTargets[1][RenderTarget_color_final],true);
-            lastStereoValid=true;
+            Submit(eyeTargets[0][RenderTarget_color_final],eyeTargets[1][RenderTarget_color_final]);
         }
-        else { Submit(menuBackground,menuBackground,false);lastStereoValid=false; } // Uniform background; UI exists only on the real quad.
-        if(!offlineTest) {
-            static bool previousStereo;
-            if(previousStereo && !stereoThisFrame) {
-                char text[180];std::snprintf(text,sizeof(text),"VR scene interrupted at %llu ms: submitting menu background (blit %d, external %d).",GetTickCount64(),g_d3d.scene.render_blit ? 1 : 0,g_d3d.scene.external ? 1 : 0);Log(text);
-            }
-            previousStereo=stereoThisFrame;
-        }
+        else Submit(menuBackground,menuBackground); // Uniform background; UI exists only on the real quad.
         UpdatePanel();
-        static ULONGLONG lastCompositorLog;
-        static uint32_t lastFrame=~0u, samples=0, repeated=0, smoothed=0, dropped=0;
-        static float peakGPU=0,peakInterval=0;
-        vr::Compositor_FrameTiming timing={}; timing.m_nSize=sizeof(timing);
-        // Observe every completed compositor frame; five-second snapshots can miss hitches.
-        if(!offlineTest && vr::VRCompositor()->GetFrameTiming(&timing) && timing.m_nFrameIndex!=lastFrame) {
-            lastFrame=timing.m_nFrameIndex;++samples;
-            lastRuntimeGPU=timing.m_flTotalRenderGpuMs;
-            lastFrameInterval=timing.m_flClientFrameIntervalMs;
-            repeated+=timing.m_nNumFramePresents>1 ? 1u : 0u;
-            smoothed+=(timing.m_nReprojectionFlags & vr::VRCompositor_ReprojectionMotion) ? 1u : 0u;
-            dropped+=timing.m_nNumDroppedFrames;
-            peakGPU=std::max(peakGPU,timing.m_flTotalRenderGpuMs);
-            peakInterval=std::max(peakInterval,timing.m_flClientFrameIntervalMs);
+        vr::Compositor_FrameTiming runtimeTiming={};runtimeTiming.m_nSize=sizeof(runtimeTiming);
+        if(!offlineTest && vr::VRCompositor()->GetFrameTiming(&runtimeTiming,1)) {
+            lastRuntimeGPU=runtimeTiming.m_flTotalRenderGpuMs;
+            lastFrameInterval=runtimeTiming.m_flClientFrameIntervalMs;
+            if(stereoThisFrame) {
+                ++budgetFrames;
+                if(VR_COMPOSITOR_ADDITIONAL_PREDICTED_FRAMES(runtimeTiming)>=2) ++budgetLateFrames;
+            }
         }
+        static ULONGLONG lastCompositorLog;
         if(!offlineTest && GetTickCount64()-lastCompositorLog>5000) {
             lastCompositorLog=GetTickCount64();
-            char text[350];std::snprintf(text,sizeof(text),"VR frame window at %llu ms: %u unique samples, peak GPU %.2f ms, peak pose interval %.2f ms, peak CPU stereo record %.2f ms; repeated %u, motion-smoothed %u, dropped %u.",GetTickCount64(),samples,peakGPU,peakInterval,peakRecordMS,repeated,smoothed,dropped);Log(text);
-            samples=repeated=smoothed=dropped=0;peakGPU=peakInterval=0;peakRecordMS=0;
+            vr::Compositor_FrameTiming timing={}; timing.m_nSize=sizeof(timing);
+            // Frame 1 ago is complete; frame 0 is still in progress and reports partial intervals.
+            if(vr::VRCompositor()->GetFrameTiming(&timing,1)) {
+                char text[240]; std::snprintf(text,sizeof(text),"VR compositor: interval %.2f ms, GPU %.2f ms, presents %u, dropped %u, motion-smoothed %u, extra predicted frames %u, reprojection flags 0x%x.",timing.m_flClientFrameIntervalMs,timing.m_flTotalRenderGpuMs,timing.m_nNumFramePresents,timing.m_nNumDroppedFrames,(timing.m_nReprojectionFlags & vr::VRCompositor_ReprojectionMotion) ? 1u : 0u,static_cast<unsigned>(VR_COMPOSITOR_ADDITIONAL_PREDICTED_FRAMES(timing)),timing.m_nReprojectionFlags); Log(text);
+                // Where the app's frame time goes, relative to this frame's vsync:
+                // poses ready -> both eyes submitted is CPU time from tracking to
+                // submission; pre-submit GPU is the scene work SteamVR waited for.
+                char path[340]; std::snprintf(path,sizeof(path),"VR frame path: poses ready %.2f ms, eyes submitted %.2f ms (app CPU %.2f ms), pre-submit GPU %.2f ms (eyes %.2f, cameras/HUD/other %.2f), compositor idle %.2f ms, vsyncs to first view %u.",
+                    timing.m_flNewPosesReadyMs,timing.m_flNewFrameReadyMs,timing.m_flNewFrameReadyMs-timing.m_flNewPosesReadyMs,
+                    timing.m_flPreSubmitGpuMs,lastEyeGPU[0]+lastEyeGPU[1],timing.m_flPreSubmitGpuMs-(lastEyeGPU[0]+lastEyeGPU[1]),
+                    timing.m_flCompositorIdleCpuMs,timing.m_nNumVSyncsToFirstView); Log(path);
+                lastAppCpu=timing.m_flNewFrameReadyMs-timing.m_flNewPosesReadyMs;
+                lastPreSubmitGpu=timing.m_flPreSubmitGpuMs;
+            }
+            // Sustained extra prediction means the frame is not finishing inside
+            // one refresh, which adds a refresh of head-motion latency.
+            if(budgetFrames>=30 && budgetLateFrames*2>budgetFrames) {
+                const double budget=graphicsRefresh>0 ? 1000.0/graphicsRefresh : 0.0;
+                const double gpu=lastEyeGPU[0]+lastEyeGPU[1];
+                // SteamVR adds prediction when tracking -> CPU -> GPU does not fit
+                // in one refresh. Name the part that dominates: CPU only when it is a
+                // large share, otherwise the GPU total (eyes plus cameras/HUD).
+                const double cpu=lastAppCpu>0 ? lastAppCpu : 0.0;
+                const double gpuTotal=lastPreSubmitGpu>gpu ? lastPreSubmitGpu : gpu;
+                const char* advice;
+                if(budget>0 && cpu>budget*0.4) advice="CPU-bound: time between tracking and submission is the largest part; graphics settings will not help much.";
+                else if(budget>0 && cpu+gpuTotal>budget*0.8) advice="GPU-bound: app CPU plus GPU is close to one refresh. Try VR Graphics > FSR 3.1 > Performance, or a lower D2_VR_LIGHT_CANDIDATES (e.g. 4).";
+                else advice="Frame fits the refresh; the extra prediction comes from outside the eye render (other GPU load or SteamVR scheduling).";
+                char warning[400]; std::snprintf(warning,sizeof(warning),"VR frame budget exceeded: %u of %u gameplay frames needed 2+ extra predicted frames (eye GPU %.1f ms, all pre-submit GPU %.1f ms, app CPU %.1f ms, budget %.1f ms). %s",
+                    budgetLateFrames,budgetFrames,gpu,gpuTotal,cpu,budget,advice); Log(warning);
+            }
+            budgetFrames=budgetLateFrames=0;
         }
         if(!offlineTest) vr::VRCompositor()->PostPresentHandoff();
-    } else if(active && posesWaited && !offlineTest) {
-        // WaitGetPoses succeeded but the headset pose is invalid. SteamVR still
-        // expects a frame; without one it greys out and marks the game as hung.
-        // Resubmit the last complete stereo frame with the pose it was rendered
-        // for, so the compositor reprojects it; otherwise a neutral background.
-        if(lastStereoValid) {
-            MirrorLeftEye(); // Keep the monitor mirror clean of stale UI layers.
-            Submit(eyeTargets[0][RenderTarget_color_final],eyeTargets[1][RenderTarget_color_final],true);
-        } else Submit(menuBackground,menuBackground,false);
-        vr::VRCompositor()->PostPresentHandoff();
     }
     stereoThisFrame=false;
-    poseSampled=poseValid=posesWaited=false;
+    poseSampled=poseValid=false;
     tweak_vars.upscaling_aa_mode=UPSCALING_AA_MODE_OFF;
 }
-bool OpenVRPrototype::Validate() {
-    if(HasArgument(L"-openvr-exittest") && externalStereoFrames<120) {
-        Log("FAIL: exit regression did not render 120 external stereo scenes.");return false;
-    }
-    g_d3d.command_queue_direct->Flush();
-    ID3D12InfoQueue* info=nullptr;
-    if(FAILED(g_d3d.device->QueryInterface(IID_PPV_ARGS(&info)))) { Log("FAIL: DirectX validation layer unavailable for real-level regression.");return false; }
-    unsigned errors=0;
-    for(UINT64 i=0;i<info->GetNumStoredMessages();++i) {
-        SIZE_T size=0;info->GetMessage(i,nullptr,&size);
-        std::vector<unsigned char> bytes(size);
-        auto* message=reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-        if(SUCCEEDED(info->GetMessage(i,message,&size)) && message->Severity<=D3D12_MESSAGE_SEVERITY_ERROR) { ++errors;Log(message->pDescription); }
-    }
-    info->Release();
-    Log(errors ? "FAIL: real D1 level generated DirectX validation errors." : "PASS: real D1 level completed with no DirectX validation errors.");
-    return errors==0;
-}
 void OpenVRPrototype::Shutdown() {
-    SafeRelease(g_d3d_raster.blit_state_vr);
-    SafeRelease(g_d3d_raster.hud_state_vr);
     if(systemVR) {
         g_d3d.command_queue_direct->Flush();
         if(uiOverlay!=vr::k_ulOverlayHandleInvalid) {
@@ -1689,31 +1509,29 @@ void OpenVRPrototype::Shutdown() {
         systemVR=nullptr;
     }
     ReleaseTargets();
+    lastRuntimeGPU=lastFrameInterval=0;
     if(!mirrorSource.IsNull()) { g_d3d.cbv_srv_uav.Free(mirrorSource); mirrorSource={}; }
-    if(!hudSource.IsNull()) { g_d3d.cbv_srv_uav.Free(hudSource);hudSource={}; }
-    for(auto& slot:eyeFrameData) for(auto& frame:slot) {
+    auto releaseFrame=[](FrameData& frame) {
         if(frame.upload_buffer) RT_RELEASE_RESOURCE(frame.upload_buffer);
         if(frame.top_level_as) RT_RELEASE_RESOURCE(frame.top_level_as);
         if(frame.top_level_as_scratch) RT_RELEASE_RESOURCE(frame.top_level_as_scratch);
         if(frame.pixel_debug_readback) RT_RELEASE_RESOURCE(frame.pixel_debug_readback);
         if(!frame.descriptors.IsNull()) g_d3d.cbv_srv_uav.Free(frame.descriptors);
+        const auto staging=frame.non_shader_descriptors;
         frame={};
-    }
+        frame.non_shader_descriptors=staging;
+    };
+    for(auto& slot:eyeFrameData) for(auto& frame:slot) releaseFrame(frame);
     lastRightFrame=nullptr; g_vr_frame_override=nullptr;
     if(eyeQueryReadback) RT_RELEASE_RESOURCE(eyeQueryReadback);
     eyeQueryReadback=nullptr;
     if(eyeQueryHeap) { eyeQueryHeap->Release(); eyeQueryHeap=nullptr; }
-    if(uiTexture) RT_RELEASE_RESOURCE(uiTexture);
-    for(auto& image:panelImages) { if(image) RT_RELEASE_RESOURCE(image);image=nullptr; }
+    for(auto*& texture:uiTextures) { if(texture) RT_RELEASE_RESOURCE(texture); texture=nullptr; }
     if(aimTexture) RT_RELEASE_RESOURCE(aimTexture);
     if(menuBackground) RT_RELEASE_RESOURCE(menuBackground);
     uiTexture=aimTexture=menuBackground=nullptr;
-    // RTV descriptors belong to the backend arena, which is released next.
-    uiView={}; aimView={}; menuView={};
-    hideGameplayPanel=panelToggleHeld=false;trackingFailures=0;
-    uiDrawn=false;panelImageIndex=0;
-    externalStereoFrames=0;
-    levelPresentedFrames=0;
+    // The RTV heap is a linear arena that cannot free. Keep these views so a
+    // later VR restart (SteamVR quit mid-game, then -OpenVR again) reuses them.
+    uiView={};
     active=false;
-    LogWriter().Stop();
 }

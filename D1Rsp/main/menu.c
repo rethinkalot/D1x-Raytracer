@@ -39,6 +39,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "gamesave.h"
 #include "palette.h"
 #include "args.h"
+#include "console.h"
 #include "newdemo.h"
 #include "timer.h"
 #include "sounds.h"
@@ -56,10 +57,12 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "state.h"
 #include "mission.h"
 #include "songs.h"
+#include "custom.h" // for load_custom_data (custom texture reload)
 #ifdef USE_SDLMIXER
 #include "jukebox.h" // for jukebox_exts
 #endif
 #include "config.h"
+#include "customsnd.h"
 #include "gauges.h"
 #include "hudmsg.h" //for HUD_max_num_disp
 #include "strutil.h"
@@ -81,6 +84,9 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "Core/String.h"
 #include "Core/Config.h"
 #include "Game/Lights.h"
+#include "RTmaterials.h"
+#include "RTgr.h"
+#define GR_MAX_TEXTURE_PACKS 16 // pack folders shown in Graphics > Use Custom Textures
 #endif
 
 
@@ -126,6 +132,7 @@ static window *menus[16] = { NULL };
 
 // Function Prototypes added after LINTING
 int do_option(int select);
+int do_new_game_menu(void);
 void do_multi_player_menu();
 #ifndef RELEASE
 void do_sandbox_menu();
@@ -410,7 +417,7 @@ void draw_copyright()
 	gr_set_fontcolor(BM_XRGB(6,6,6),-1);
 	gr_string(0x8000,SHEIGHT-LINE_SPACING,TXT_COPYRIGHT);
 	gr_set_fontcolor( BM_XRGB(25,0,0), -1);
-	gr_string(0x8000,SHEIGHT-(LINE_SPACING*2),GameArg.SysOpenVR ? DESCENT_VERSION " - DMAX 12 VR" : DESCENT_VERSION " - DMAX 12");
+	gr_string(0x8000,SHEIGHT-(LINE_SPACING*2),GameArg.SysOpenVR ? DESCENT_VERSION " VR" : DESCENT_VERSION);	// -OpenVR: "... SLikeNet VR"
 }
 
 int main_menu_handler(newmenu *menu, d_event *event, int *menu_choice )
@@ -449,7 +456,6 @@ int main_menu_handler(newmenu *menu, d_event *event, int *menu_choice )
 
 		case EVENT_NEWMENU_DRAW:
 			draw_copyright();
-
 			break;
 
 		case EVENT_NEWMENU_SELECTED:
@@ -503,7 +509,10 @@ void create_main_menu(newmenu_item *m, int *menu_choice, int *callers_num_option
 		ADD_ITEM("  Editor", MENU_EDITOR, KEY_E);
 		#endif
 	}
-	ADD_ITEM("  SANDBOX", MENU_SANDBOX, -1);
+	/* The sandbox viewers are developer tools, so only offer them when the
+	 * game was started with -debug. */
+	if (GameArg.DbgVerbose >= CON_DEBUG)
+		ADD_ITEM("  SANDBOX", MENU_SANDBOX, -1);
 	#endif
 
 	*callers_num_options = num_options;
@@ -531,6 +540,9 @@ int DoMenu()
 
 	create_main_menu(m, menu_choice, &num_options); // may have to change, eg, maybe selected pilot and no save games.
 
+	// Nudge the main menu slightly right of centre. Authored in pixels against the
+	// 2560x1440 background art; scaled to the canvas width at runtime.
+	newmenu_set_x_nudge(15);
 
 	newmenu_do3( "", NULL, num_options, m, (int (*)(newmenu *, d_event *, void *))main_menu_handler, menu_choice, 0, Menu_pcx_name);
 
@@ -552,7 +564,12 @@ int do_option ( int select)
 			select_demo();
 			break;
 		case MENU_LOAD_GAME:
-			state_restore_all(0);
+			// Note: speedrun_game_loaded() is NOT called here. It is invoked from
+		// inside state_restore_all_sub(), so every load path (this one, the
+		// in-game Alt+F3 path, and the coop path in multi.c) resets the IGT and
+		// flags both timer lines white exactly once, immediately before the
+		// saved RTA is restored.
+		state_restore_all(0);
 			break;
 		#ifdef EDITOR
 		case MENU_EDITOR:
@@ -615,7 +632,7 @@ int do_option ( int select)
 			break;
 #endif
 		default:
-			RT_LOGF(RT_LOGSERVERITY_HIGH, "Unknown option %d in do_option",select);
+			Error("Unknown option %d in do_option",select);
 			break;
 	}
 
@@ -884,92 +901,385 @@ int gcd(int a, int b)
 	return gcd(b, a%b);
 }
 
-void change_res()
+// Screen Resolution menu. "use custom values" is a checkbox: while it is ticked the aspect field is a
+// live filter on the list, custom resolutions autofill to that shape and up to 2 of them stay in the
+// list. Unticking it clears all that and puts the menu back to default. Saved in descent.cfg.
+#define RES_REBUILD_TOGGLE 1 // the checkbox changed
+#define RES_REBUILD_ASPECT 2 // Enter on the aspect field
+static int res_opt_custom, res_opt_res, res_opt_aspect, res_num_list, res_opt_fullscr, res_opt_borderless, res_apply_window;
+static int res_rebuild, res_focus, res_apply_custom, res_enter_item;
+static int res_click_ticked = -1; // the resolution that was ticked when the mouse button went down
+// The highlighted item, kept across rebuilds: a list line by its index, an item below the list by
+// its place after the list, so the cursor stays on the same field when the list grows or shrinks
+#define RES_FOCUS(citem) ((citem) < res_num_list ? (citem) : 1000 + (citem) - res_num_list)
+
+// Reads "16x9", "16:9" or "1600x900" into a and b; 0 if it isn't a pair of positive numbers
+static int res_parse_pair(const char *s, int *a, int *b)
 {
-	u_int32_t modes[50], new_mode = 0;
-	int i = 0, mc = 0, num_presets = 0, citem = -1, opt_cval = -1, opt_fullscr = -1;
+	const char *sep = strpbrk(s, "xX:");
+	if (!sep)
+		return 0;
+	*a = atoi(s);
+	*b = atoi(sep + 1);
+	return *a > 0 && *b > 0;
+}
 
-	num_presets = gr_list_modes( modes );
+// Whether a mode has the filter's shape, within 3% (1360x768 counts as 16:9, 2560x1080 as 21:9)
+static int res_in_filter(u_int32_t mode)
+{
+	float want, got;
+	if (!GameCfg.ResCustom || !GameCfg.ResFilterW || !GameCfg.ResFilterH)
+		return 1;
+	want = (float)GameCfg.ResFilterW / GameCfg.ResFilterH;
+	got = (float)SM_W(mode) / SM_H(mode);
+	return got >= want * 0.97f && got <= want * 1.03f;
+}
 
+// The shapes the arrow keys step through in the aspect field; 0x0 = every shape
+static const char *const res_aspect_presets[] = { "0x0", "4x3", "5x4", "16x10", "16x9", "21x9" };
+#define RES_NUM_ASPECT_PRESETS (sizeof(res_aspect_presets) / sizeof(res_aspect_presets[0]))
+
+// Common 16:9 and 16:10 sizes always offered in the list (monitors rarely list them; they work windowed)
+static const u_int32_t res_small_wide[] = { SM(960, 540), SM(854, 480),
+	SM(1024, 640), SM(1152, 720), SM(1280, 800), SM(1440, 900), SM(1680, 1050) };
+#define RES_NUM_SMALL_WIDE (sizeof(res_small_wide) / sizeof(res_small_wide[0]))
+
+// The modes the monitor lists, while the menu is open (the arrows in the resolution field step through them)
+static const u_int32_t *res_all_modes;
+static int res_all_n;
+
+// 1 while the aspect field is 0x0: the aspect then follows the typed resolution instead of filling it
+static int res_aspect_auto;
+
+
+// Fills the other side of the resolution for the filter's shape, from what has been typed so far
+// (the text before the edit position):
+// - a width: 555 -> 555x312, edit position stays after the width
+// - past the x (typed x, or the right arrow), a height: x312 -> 555x312, edit position stays at the end
+// so typing and backspace carry on from there.
+static void res_autofill(newmenu_item *it, int aw, int ah)
+{
+	char digits[6], *x;
+	int i, n = 0, len = (it->value < 0) ? (int)strlen(it->text) : it->value;
+
+	it->text[len] = 0;
+	x = strpbrk(it->text, "xX");
+	for (i = x ? (int)(x - it->text) + 1 : 0; it->text[i] && n < 5; i++)
+		if (it->text[i] >= '0' && it->text[i] <= '9')
+			digits[n++] = it->text[i];
+	digits[n] = 0;
+
+	if (x) // the height was typed: fill in the width
 	{
-	newmenu_item m[50+8];
-	char restext[50][12], crestext[12], casptext[12];
-
-	for (i = 0; i <= num_presets-1; i++)
-	{
-		snprintf(restext[mc], sizeof(restext[mc]), "%ix%i", SM_W(modes[i]), SM_H(modes[i]));
-		m[mc].type = NM_TYPE_RADIO;
-		m[mc].text = restext[mc];
-		m[mc].value = ((citem == -1) && (Game_screen_mode == modes[i]) && GameCfg.AspectY == SM_W(modes[i])/gcd(SM_W(modes[i]),SM_H(modes[i])) && GameCfg.AspectX == SM_H(modes[i])/gcd(SM_W(modes[i]),SM_H(modes[i])));
-		m[mc].group = 0;
-		if (m[mc].value)
-			citem = mc;
-		mc++;
+		if (n)
+			snprintf(it->text, it->text_len + 1, "%ix%s", (atoi(digits) * aw + ah / 2) / ah, digits);
+		else
+			x[1] = 0; // just the x so far: keep the width, wait for the height
+		it->value = strlen(it->text);
 	}
+	else // the width was typed: fill in the height
+	{
+		if (n)
+			snprintf(it->text, it->text_len + 1, "%sx%i", digits, (atoi(digits) * ah + aw / 2) / aw);
+		else
+			it->text[0] = 0;
+		it->value = n;
+	}
+}
 
-	m[mc].type = NM_TYPE_TEXT; m[mc].text = ""; mc++; // little space for overview
-	// the fields for custom resolution and aspect
-	opt_cval = mc;
-	m[mc].type = NM_TYPE_RADIO; m[mc].text = "use custom values"; m[mc].value = (citem == -1); m[mc].group = 0; mc++;
-	m[mc].type = NM_TYPE_TEXT; m[mc].text = "resolution:"; mc++;
-	snprintf(crestext, sizeof(crestext), "%ix%i", SM_W(Game_screen_mode), SM_H(Game_screen_mode));
-	m[mc].type = NM_TYPE_INPUT; m[mc].text = crestext; m[mc].text_len = 11; modes[mc] = 0; mc++;
-	m[mc].type = NM_TYPE_TEXT; m[mc].text = "aspect:"; mc++;
-	snprintf(casptext, sizeof(casptext), "%ix%i", GameCfg.AspectY, GameCfg.AspectX);
-	m[mc].type = NM_TYPE_INPUT; m[mc].text = casptext; m[mc].text_len = 11; modes[mc] = 0; mc++;
-	m[mc].type = NM_TYPE_TEXT; m[mc].text = ""; mc++; // little space for overview
-	// fullscreen
-	opt_fullscr = mc;
-	m[mc].type = NM_TYPE_CHECK; m[mc].text = "Fullscreen"; m[mc].value = gr_check_fullscreen(); mc++;
+// The shape in the aspect field, if it holds one and isn't following the typed resolution
+static int res_field_aspect(newmenu_item *items, int *aw, int *ah)
+{
+	return !res_aspect_auto && res_parse_pair(items[res_opt_aspect].text, aw, ah);
+}
 
-	// create the menu
-	newmenu_do1(NULL, "Screen Resolution", mc, m, NULL, NULL, 0);
+// Re-fills the resolution field from its width after the aspect changed
+static void res_refill(newmenu_item *items)
+{
+	newmenu_item *it = &items[res_opt_res];
+	char *x = strpbrk(it->text, "xX");
+	int aw, ah;
 
-	// menu is done, now do what we need to do
+	if (!res_field_aspect(items, &aw, &ah))
+		return;
+	it->value = x ? (int)(x - it->text) : (int)strlen(it->text);
+	res_autofill(it, aw, ah);
+	it->value = -1; // the next key typed starts over, as on entering the field
+}
 
-	// check which resolution field was selected
-	for (i = 0; i <= mc; i++)
-		if ((m[i].type == NM_TYPE_RADIO) && (m[i].group==0) && (m[i].value == 1))
+// The next bigger (up) or smaller known size of the aspect field's shape (any shape at 0x0), from
+// the monitor's modes, the common sizes and your custom ones, put in the resolution field
+static void res_step(newmenu_item *items, int up)
+{
+	newmenu_item *it = &items[res_opt_res];
+	char *x = strpbrk(it->text, "xX");
+	int cw = atoi(it->text), ch = x ? atoi(x + 1) : 0, aw, ah, shape, k, n;
+	long cur, a, best_a = 0;
+	u_int32_t cand, best = 0;
+
+	shape = res_field_aspect(items, &aw, &ah);
+	if (!ch && shape)
+		ch = cw * ah / aw;
+	cur = (long)cw * ch;
+	n = res_all_n + RES_NUM_SMALL_WIDE + 2;
+	for (k = 0; k < n; k++)
+	{
+		cand = (k < res_all_n) ? res_all_modes[k] : (k < res_all_n + (int)RES_NUM_SMALL_WIDE) ? res_small_wide[k - res_all_n] :
+			(GameCfg.ResCustom ? GameCfg.ResExtra[k - res_all_n - RES_NUM_SMALL_WIDE] : 0);
+		if (!cand)
+			continue;
+		if (shape) // within 3% of the shape, like the list filter
+		{
+			float want = (float)aw / ah, got = (float)SM_W(cand) / SM_H(cand);
+			if (got < want * 0.97f || got > want * 1.03f)
+				continue;
+		}
+		a = (long)SM_W(cand) * SM_H(cand);
+		if (up ? (a > cur && (!best || a < best_a)) : (a < cur && (!best || a > best_a)))
+		{
+			best = cand;
+			best_a = a;
+		}
+	}
+	if (!best)
+		return;
+	snprintf(it->text, it->text_len + 1, "%ix%i", SM_W(best), SM_H(best));
+	it->value = up ? (int)strlen(it->text) : 0; // the cursor stays at the end it stepped from
+	if (res_aspect_auto) // 0x0: the aspect follows the resolution
+		snprintf(items[res_opt_aspect].text, items[res_opt_aspect].text_len + 1, "%ix%i", SM_W(best) / gcd(SM_W(best), SM_H(best)), SM_H(best) / gcd(SM_W(best), SM_H(best)));
+}
+
+// The resolution field edits like a normal text box: the arrows, Home and End move the cursor, typing
+// inserts at it, Backspace and Delete remove. Right at the end steps to the next bigger size of the
+// aspect's shape, left at the start to the next smaller. Editing the width fills in the height from
+// the aspect as you type digits; deleting never refills. A height you type yourself is kept. Returns 0 for keys the menu handles (Enter, Esc, up, down).
+static int res_field_key(newmenu_item *items, int key)
+{
+	newmenu_item *it = &items[res_opt_res];
+	int len = strlen(it->text), cur = (it->value < 0 || it->value > len) ? len : it->value, ascii, aw, ah, typed = 0;
+	char *x;
+
+	if (key == (KEY_DELETE | KEY_DEBUGGED)) // the key handler marks keys pressed while Delete is down, Delete itself too
+		key = KEY_DELETE;
+	switch (key)
+	{
+		case KEY_LEFT: case KEY_PAD4:
+			if (cur > 0)
+				it->value = cur - 1;
+			else
+				res_step(items, 0);
+			return 1;
+		case KEY_RIGHT: case KEY_PAD6:
+			if (cur < len)
+				it->value = cur + 1;
+			else
+				res_step(items, 1);
+			return 1;
+		case KEY_HOME:
+			it->value = 0;
+			return 1;
+		case KEY_END:
+			it->value = len;
+			return 1;
+		case KEY_BACKSP:
+			if (cur == 0)
+				return 1;
+			memmove(it->text + cur - 1, it->text + cur, len - cur + 1);
+			cur--;
+			break;
+		case KEY_DELETE:
+			if (cur == len)
+				return 1;
+			memmove(it->text + cur, it->text + cur + 1, len - cur);
+			break;
+		case KEY_ENTER: case KEY_PADENTER: case KEY_ESC: case KEY_UP: case KEY_DOWN: case KEY_PAD8: case KEY_PAD2:
+		case KEY_TAB: case KEY_PAGEUP: case KEY_PAGEDOWN:
+			return 0;
+		default:
+			ascii = key_ascii();
+			if (ascii == 255)
+				return 0;
+			if (ascii == 'x' || ascii == 'X')
+			{
+				if ((x = strpbrk(it->text, "xX"))) // already has its x: jump past it
+				{
+					it->value = (int)(x - it->text) + 1;
+					return 1;
+				}
+				ascii = 'x';
+			}
+			else if (ascii < '0' || ascii > '9')
+				return 1; // digits and x only
+			if (len >= it->text_len)
+				return 1;
+			memmove(it->text + cur + 1, it->text + cur, len - cur + 1);
+			it->text[cur++] = ascii;
+			typed = (ascii != 'x');
+			break;
+	}
+	it->value = cur;
+	x = strpbrk(it->text, "xX");
+	if (res_field_aspect(items, &aw, &ah))
+	{
+		if (typed && (!x || cur <= (int)(x - it->text)) && atoi(it->text) > 0) // a digit typed in the width: the height follows the shape (deleting just deletes)
+			snprintf(it->text, it->text_len + 1, "%ix%i", atoi(it->text), (atoi(it->text) * ah + aw / 2) / aw);
+	}
+	else if (res_aspect_auto && res_parse_pair(it->text, &aw, &ah)) // 0x0: the aspect follows the resolution
+		snprintf(items[res_opt_aspect].text, items[res_opt_aspect].text_len + 1, "%ix%i", aw / gcd(aw, ah), ah / gcd(aw, ah));
+	return 1;
+}
+
+static int change_res_handler(newmenu *menu, d_event *event, void *userdata)
+{
+	newmenu_item *items = newmenu_get_items(menu);
+	int citem = newmenu_get_citem(menu), i, aw, ah, key;
+
+	userdata = userdata;
+
+	switch (event->type)
+	{
+		// Mouse: a click ticks a resolution; a click on the one already ticked applies it, like Enter
+		case EVENT_MOUSE_BUTTON_DOWN:
+			if (event_mouse_get_button(event) == MBTN_LEFT)
+				for (res_click_ticked = -1, i = 0; i < res_num_list; i++)
+					if (items[i].value)
+						res_click_ticked = i;
 			break;
 
+		case EVENT_MOUSE_BUTTON_UP:
+			if (event_mouse_get_button(event) == MBTN_LEFT && citem < res_num_list && citem == res_click_ticked && items[citem].value)
+			{
+				res_focus = RES_FOCUS(citem);
+				res_enter_item = citem;
+				window_close(newmenu_get_window(menu));
+				return 1;
+			}
+			break;
+
+		case EVENT_KEY_COMMAND:
+			key = event_key_get(event);
+			if (citem == res_opt_aspect && (key == KEY_LEFT || key == KEY_PAD4 || key == KEY_RIGHT || key == KEY_PAD6))
+			{
+				// arrows step through the preset shapes
+				int idx = -1, n = RES_NUM_ASPECT_PRESETS, w = 0, h = 0, pw, ph;
+				res_parse_pair(items[citem].text, &w, &h);
+				for (i = 0; i < n; i++)
+				{
+					if (!res_parse_pair(res_aspect_presets[i], &pw, &ph))
+						pw = ph = 0;
+					if ((w == 0 && pw == 0) || (w && pw && w * ph == h * pw))
+						idx = i;
+				}
+				if (key == KEY_RIGHT || key == KEY_PAD6)
+					idx = (idx + 1) % n;
+				else
+					idx = (idx < 0) ? n - 1 : (idx + n - 1) % n;
+				strcpy(items[citem].text, res_aspect_presets[idx]);
+				items[citem].value = -1;
+				res_aspect_auto = (idx == 0);
+				res_refill(items);
+				return 1;
+			}
+			if (citem == res_opt_res)
+				return res_field_key(items, key);
+			break;
+
+		case EVENT_NEWMENU_CHANGED:
+			if (citem == res_opt_custom) // ticked or unticked: rebuild the menu for it
+			{
+				res_rebuild = RES_REBUILD_TOGGLE;
+				res_focus = RES_FOCUS(citem);
+				window_close(newmenu_get_window(menu));
+				return 1;
+			}
+			if (citem == res_opt_aspect) // typed a shape: the resolution follows it; typed 0x0: the other way round
+			{
+				if (res_parse_pair(items[citem].text, &aw, &ah))
+				{
+					res_aspect_auto = 0;
+					res_refill(items);
+				}
+				else if (strpbrk(items[citem].text, "xX:") && atoi(items[citem].text) == 0)
+					res_aspect_auto = 1;
+			}
+			break;
+
+		case EVENT_NEWMENU_SELECTED: // Enter. Only the ticked, highlighted resolution changes the screen.
+			res_focus = RES_FOCUS(citem);
+			if (citem == res_opt_custom)
+			{
+				items[citem].value = !items[citem].value;
+				res_rebuild = RES_REBUILD_TOGGLE;
+			}
+			else if (citem == res_opt_aspect)
+				res_rebuild = RES_REBUILD_ASPECT;
+			else if (citem == res_opt_res)
+			{
+				if (items[res_opt_custom].value)
+					res_apply_custom = 1; // box ticked: apply the typed resolution
+				else
+				{
+					items[res_opt_custom].value = 1; // box unticked: tick it first
+					res_rebuild = RES_REBUILD_TOGGLE;
+				}
+			}
+			else if (citem < res_num_list)
+			{
+				if (items[citem].value)
+					res_enter_item = citem; // already ticked: apply it
+				else
+				{
+					for (i = 0; i < res_num_list; i++) // not ticked yet: tick it and stay
+						items[i].value = (i == citem);
+					return 1;
+				}
+			}
+			else if (citem == res_opt_fullscr || citem == res_opt_borderless)
+			{
+				// Space ticks and unticks. Enter on a ticked box applies it. Enter on an empty box does
+				// nothing, but two quick Enters tick it and apply it, like a double click.
+				static fix64 last_enter;
+				static int last_item = -1;
+				fix64 now = timer_query();
+
+				if (!items[citem].value)
+				{
+					if (last_item != citem || now - last_enter > F1_0 / 2)
+					{
+						last_item = citem;
+						last_enter = now;
+						return 1;
+					}
+					items[citem].value = 1;
+				}
+				last_item = -1;
+				res_apply_window = 1;
+			}
+			else
+				return 1; // anything else: stay in the menu
+			break;
+
+		default:
+			break;
+	}
+	return 0;
+}
+
+// Applies a screen mode plus the fullscreen and borderless settings
+static void res_apply(u_int32_t new_mode, int fullscr, int borderless)
+{
+	int cur_borderless = GameCfg.BorderlessWindow;
+
+	GameCfg.BorderlessWindow = borderless;
+
 	// now check for fullscreen toggle and apply if necessary
-	if (m[opt_fullscr].value != gr_check_fullscreen())
+	if (fullscr != gr_check_fullscreen())
 		gr_toggle_fullscreen();
-
-	if (i == opt_cval) // set custom resolution and aspect
-	{
-		u_int32_t cmode = Game_screen_mode, casp = Game_screen_mode;
-
-		if (!strchr(crestext, 'x'))
-			return;
-
-		cmode = SM(atoi(crestext), atoi(strchr(crestext, 'x')+1));
-		if (SM_W(cmode) < 320 || SM_H(cmode) < 200) // oh oh - the resolution is too small. Revert!
-		{
-			nm_messagebox( TXT_WARNING, 1, "OK", "Entered resolution is too small.\nReverting ..." );
-			cmode = new_mode;
-		}
-
-		casp = cmode;
-		if (strchr(casptext, 'x')) // we even have a custom aspect set up
-		{
-			casp = SM(atoi(casptext), atoi(strchr(casptext, 'x')+1));
-		}
-		GameCfg.AspectY = SM_W(casp)/gcd(SM_W(casp),SM_H(casp));
-		GameCfg.AspectX = SM_H(casp)/gcd(SM_W(casp),SM_H(casp));
-		new_mode = cmode;
-	}
-	else if (i >= 0 && i < num_presets) // set preset resolution
-	{
-		new_mode = modes[i];
-		GameCfg.AspectY = SM_W(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode));
-		GameCfg.AspectX = SM_H(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode));
-	}
 
 	// clean up and apply everything
 	newmenu_free_background();
 	set_screen_mode(SCREEN_MENU);
-	if (new_mode != Game_screen_mode)
+	if (new_mode != Game_screen_mode || cur_borderless != borderless)
 	{
 		gr_set_mode(new_mode);
 		Game_screen_mode = new_mode;
@@ -981,18 +1291,465 @@ void change_res()
 		}
 	}
 	game_init_render_buffers(SM_W(Game_screen_mode), SM_H(Game_screen_mode));
+}
+
+// The resolution list as shown in the menu, for counting steps above the monitor (NULL outside the menu)
+static const u_int32_t *res_steps;
+static int res_steps_n;
+
+// Whether a mode is too far above the monitor's own size to open without asking. Going up the list
+// from the monitor's size, the next two sizes open straight away and the third asks first (a typed
+// size counts by where it would sit in the list). Anything more than 1.5x the monitor on a side asks too.
+// The monitor's size is the screen the window is on; before there is a window, the largest listed mode.
+static int res_too_big(u_int32_t mode, const u_int32_t *modes, int n, int *maxw, int *maxh)
+{
+	const u_int32_t *list = res_steps ? res_steps : modes;
+	int i, nlist = res_steps ? res_steps_n : n, steps = 0;
+	long area = (long)SM_W(mode) * SM_H(mode), native;
+
+	if (!gr_monitor_size(maxw, maxh))
+	{
+		*maxw = *maxh = 0;
+		for (i = 0; i < n; i++)
+		{
+			if (SM_W(modes[i]) > *maxw)
+				*maxw = SM_W(modes[i]);
+			if (SM_H(modes[i]) > *maxh)
+				*maxh = SM_H(modes[i]);
+		}
+		if (!*maxw)
+			return 0;
+	}
+	native = (long)*maxw * *maxh;
+	if (area <= native)
+		return 0;
+	for (i = 0; i < nlist; i++) // listed sizes between the monitor's and this one
+	{
+		long a = (long)SM_W(list[i]) * SM_H(list[i]);
+		if (a > native && a < area)
+			steps++;
+	}
+	return steps >= 2 || SM_W(mode) * 2 > *maxw * 3 || SM_H(mode) * 2 > *maxh * 3;
+}
+
+// Startup: a saved resolution far bigger than the monitor isn't opened straight away. The game
+// starts at the default 960x540 and asks, once menus can show, whether to go back to it.
+static u_int32_t res_startup_big;
+
+void res_startup_check(void) // before the first gr_set_mode
+{
+	u_int32_t modes[50];
+	int maxw, maxh;
+
+	res_startup_big = 0;
+	if (res_too_big(Game_screen_mode, modes, gr_list_modes(modes), &maxw, &maxh))
+	{
+		res_startup_big = Game_screen_mode;
+		Game_screen_mode = SM(960, 540);
 	}
 }
 
+void res_startup_ask(void) // once menus can show
+{
+	if (!res_startup_big)
+		return;
+	if (nm_messagebox(NULL, 2, "Yes", "Default", "Your last game reported a larger than\nmonitor resolution selected.\n\nContinue with %ix%i?",
+		SM_W(res_startup_big), SM_H(res_startup_big)) == 0)
+	{
+		gr_set_mode(res_startup_big);
+		Game_screen_mode = res_startup_big;
+		set_screen_mode(SCREEN_MENU);
+	}
+	else // Default (or Esc): stay at 960x540, 16:9
+	{
+		GameCfg.AspectY = 16;
+		GameCfg.AspectX = 9;
+	}
+	res_startup_big = 0;
+}
+
+// "Keep this resolution?" countdown: Revert is highlighted, Keep must be picked on purpose,
+// and Esc or running out of time reverts
+#define RES_KEEP_SECONDS 15
+static fix64 res_keep_start;
+static int res_keep_expired;
+static char res_keep_text[40];
+
+static int res_keep_handler(newmenu *menu, d_event *event, void *userdata)
+{
+	userdata = userdata;
+	if (event->type == EVENT_IDLE)
+	{
+		int left = RES_KEEP_SECONDS - (int)((timer_query() - res_keep_start) / F1_0);
+		if (left <= 0)
+		{
+			res_keep_expired = 1;
+			window_close(newmenu_get_window(menu));
+			return 1;
+		}
+		snprintf(res_keep_text, sizeof(res_keep_text), "Reverting in %i seconds", left);
+	}
+	return 0;
+}
+
+static int res_keep_countdown(void)
+{
+	newmenu_item m[3];
+	int choice;
+
+	res_keep_start = timer_query();
+	res_keep_expired = 0;
+	snprintf(res_keep_text, sizeof(res_keep_text), "Reverting in %i seconds", RES_KEEP_SECONDS);
+	m[0].type = NM_TYPE_TEXT; m[0].text = res_keep_text;
+	m[1].type = NM_TYPE_MENU; m[1].text = "Revert";
+	m[2].type = NM_TYPE_MENU; m[2].text = "Keep";
+	choice = newmenu_do1(NULL, "Keep this resolution?", 3, m, res_keep_handler, NULL, 1);
+	return !res_keep_expired && choice == 2;
+}
+
+// Applies a mode. One bigger than the monitor needs "Are you sure?" first (No or Esc cancels), then
+// Keep within the countdown, else it switches back. Returns 1 if the new mode is in use.
+static int res_apply_checked(u_int32_t new_mode, int fullscr, int borderless, const u_int32_t *modes, int n)
+{
+	u_int32_t old_mode = Game_screen_mode;
+	int maxw, maxh, i;
+
+	if (fullscr && !borderless) // fullscreen exclusive: only the modes the monitor lists
+	{
+		for (i = 0; i < n && modes[i] != new_mode; i++)
+			;
+		if (n > 0 && i == n)
+		{
+			nm_messagebox("Screen Resolution", 1, "OK", "Fullscreen only runs at resolutions\nyour monitor lists.\n\nTick Borderless window, or untick\nFullscreen, for other sizes.");
+			return 0;
+		}
+		res_apply(new_mode, fullscr, borderless);
+		return 1;
+	}
+	if (fullscr) // fullscreen borderless: no bigger than the monitor it runs on
+	{
+		if (gr_monitor_size(&maxw, &maxh) && (SM_W(new_mode) > maxw || SM_H(new_mode) > maxh))
+		{
+			nm_messagebox("Screen Resolution", 1, "OK", "Fullscreen Borderless can't be bigger\nthan the monitor it runs on (%ix%i).", maxw, maxh);
+			return 0;
+		}
+		res_apply(new_mode, fullscr, borderless);
+		return 1;
+	}
+	if (!res_too_big(new_mode, modes, n, &maxw, &maxh)) // windowed: anything, far bigger than the monitor asks first
+	{
+		res_apply(new_mode, fullscr, borderless);
+		return 1;
+	}
+	if (nm_messagebox("Screen Resolution", 2, "Yes", "No", "%ix%i is larger than\nyour monitor (%ix%i).\n\nAre you sure?",
+		SM_W(new_mode), SM_H(new_mode), maxw, maxh) != 0)
+		return 0;
+	res_apply(new_mode, fullscr, borderless);
+	if (res_keep_countdown())
+		return 1;
+	res_apply(old_mode, fullscr, borderless);
+	return 0;
+}
+
+// Sets the render aspect for a mode: the filter's shape while the box is ticked, else the mode's own
+static void res_set_aspect(u_int32_t casp)
+{
+	if (GameCfg.ResCustom && GameCfg.ResFilterW && res_in_filter(casp)) // a size you typed with your own height keeps its own shape
+		casp = SM(GameCfg.ResFilterW, GameCfg.ResFilterH);
+	GameCfg.AspectY = SM_W(casp)/gcd(SM_W(casp),SM_H(casp));
+	GameCfg.AspectX = SM_H(casp)/gcd(SM_W(casp),SM_H(casp));
+}
+
+// Applies Fullscreen / Borderless, moving to a size the new mode allows if needed
+static void res_apply_window_mode(int fullscr, int borderless, u_int32_t *modes, int num_presets)
+{
+	u_int32_t new_mode;
+	int i;
+
+	new_mode = Game_screen_mode;
+	if (fullscr && !borderless && num_presets > 0) // fullscreen exclusive: a listed mode, else the monitor's largest
+	{
+		for (i = 0; i < num_presets && modes[i] != new_mode; i++)
+			;
+		if (i == num_presets)
+			for (new_mode = modes[0], i = 1; i < num_presets; i++)
+				if (SM_W(modes[i]) * SM_H(modes[i]) > SM_W(new_mode) * SM_H(new_mode))
+					new_mode = modes[i];
+	}
+	else if (fullscr) // fullscreen borderless: no bigger than the monitor
+	{
+		int monw, monh;
+		if (gr_monitor_size(&monw, &monh) && (SM_W(new_mode) > monw || SM_H(new_mode) > monh))
+			new_mode = SM(monw, monh);
+	}
+	if (new_mode != Game_screen_mode)
+	{
+		GameCfg.AspectY = SM_W(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode));
+		GameCfg.AspectX = SM_H(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode));
+	}
+	res_apply(new_mode, fullscr, borderless);
+}
+
+void change_res()
+{
+	u_int32_t modes[50], list[60], new_mode;
+	int i, k, mc, num_presets, nlist, citem, opt_fullscr, opt_borderless, fullscr, borderless, ax, ay;
+	newmenu_item m[60+10];
+	char restext[60][12], crestext[12], casptext[12];
+
+	num_presets = gr_list_modes( modes );
+	res_all_modes = modes;
+	res_all_n = num_presets;
+	fullscr = gr_check_fullscreen();
+	borderless = GameCfg.BorderlessWindow;
+	res_focus = 0;
+	snprintf(crestext, sizeof(crestext), "%ix%i", SM_W(Game_screen_mode), SM_H(Game_screen_mode));
+
+	// The menu stays open: Enter ticks, rebuilds or applies, and the menu is built again each time.
+	// Esc leaves it.
+	for (;;)
+	{
+		// The list: the modes of the filter's shape (or every mode), then the saved custom resolutions
+		nlist = 0;
+		for (i = 0; i < num_presets; i++)
+			if (res_in_filter(modes[i]))
+				list[nlist++] = modes[i];
+		for (k = 0; k < RES_NUM_SMALL_WIDE; k++) // common sizes the monitor does not list, for windowed play
+		{
+			for (i = 0; i < nlist && list[i] != res_small_wide[k]; i++)
+				;
+			if (i == nlist && res_in_filter(res_small_wide[k]))
+				list[nlist++] = res_small_wide[k];
+		}
+		if (GameCfg.ResCustom)
+			for (k = 0; k < 2; k++)
+			{
+				for (i = 0; i < nlist && list[i] != GameCfg.ResExtra[k]; i++)
+					;
+				if (GameCfg.ResExtra[k] && i == nlist)
+					list[nlist++] = GameCfg.ResExtra[k];
+			}
+		for (i = 1; i < nlist; i++) // in order, biggest first like the monitor's own list: by width, then height
+		{
+			u_int32_t v = list[i];
+			for (k = i; k > 0 && list[k - 1] < v; k--)
+				list[k] = list[k - 1];
+			list[k] = v;
+		}
+
+		mc = 0;
+		citem = -1;
+		for (i = 0; i < nlist; i++)
+		{
+			snprintf(restext[mc], sizeof(restext[mc]), "%ix%i", SM_W(list[i]), SM_H(list[i]));
+			m[mc].type = NM_TYPE_RADIO;
+			m[mc].text = restext[mc];
+			m[mc].value = (citem == -1 && Game_screen_mode == list[i]);
+			m[mc].group = 0;
+			if (m[mc].value)
+				citem = mc;
+			mc++;
+		}
+		res_num_list = nlist;
+		res_steps = list;
+		res_steps_n = nlist;
+
+		m[mc].type = NM_TYPE_TEXT; m[mc].text = ""; mc++; // little space for overview
+		// the custom checkbox and its resolution and aspect fields
+		res_opt_custom = mc;
+		m[mc].type = NM_TYPE_CHECK; m[mc].text = "use custom values"; m[mc].value = GameCfg.ResCustom; mc++;
+		m[mc].type = NM_TYPE_TEXT; m[mc].text = "resolution:"; mc++;
+		res_opt_res = mc;
+		m[mc].type = NM_TYPE_INPUT; m[mc].text = crestext; m[mc].text_len = 11; mc++;
+		m[mc].type = NM_TYPE_TEXT; m[mc].text = "aspect:"; mc++;
+		res_opt_aspect = mc;
+		if (GameCfg.ResCustom && GameCfg.ResFilterW)
+			snprintf(casptext, sizeof(casptext), "%ix%i", GameCfg.ResFilterW, GameCfg.ResFilterH); // the live filter
+		else if (GameCfg.ResCustom)
+			snprintf(casptext, sizeof(casptext), "0x0"); // every shape: the aspect follows the typed resolution
+		else
+			snprintf(casptext, sizeof(casptext), "%ix%i", GameCfg.AspectY, GameCfg.AspectX); // placeholder: the current aspect
+		res_aspect_auto = (GameCfg.ResCustom && !GameCfg.ResFilterW);
+		m[mc].type = NM_TYPE_INPUT; m[mc].text = casptext; m[mc].text_len = 11; mc++;
+		m[mc].type = NM_TYPE_TEXT; m[mc].text = ""; mc++; // little space for overview
+		// fullscreen
+		opt_fullscr = res_opt_fullscr = mc;
+		m[mc].type = NM_TYPE_CHECK; m[mc].text = "Fullscreen"; m[mc].value = fullscr; mc++;
+
+		opt_borderless = res_opt_borderless = mc;
+		m[mc].type = NM_TYPE_CHECK; m[mc].text = "Borderless window"; m[mc].value = borderless; mc++;
+
+		Assert(mc <= SDL_arraysize(m));
+
+		// create the menu
+		res_rebuild = res_apply_custom = res_apply_window = 0;
+		res_enter_item = -1;
+		newmenu_do1(NULL, "Screen Resolution", mc, m, change_res_handler, NULL,
+			(res_focus >= 1000) ? nlist + res_focus - 1000 : min(res_focus, max(nlist - 1, 0)));
+
+		fullscr = m[opt_fullscr].value;
+		borderless = m[opt_borderless].value;
+
+		if (res_rebuild == RES_REBUILD_ASPECT) // Enter on the aspect field ticks the box; the typed shape becomes the filter
+		{
+			int w, h;
+			GameCfg.ResCustom = 1;
+			if (res_parse_pair(casptext, &w, &h))
+			{
+				GameCfg.ResFilterW = w / gcd(w, h);
+				GameCfg.ResFilterH = h / gcd(w, h);
+			}
+			else if (strtol(casptext, NULL, 10) == 0) // 0x0: every shape again
+				GameCfg.ResFilterW = GameCfg.ResFilterH = 0;
+			continue;
+		}
+		if (res_rebuild == RES_REBUILD_TOGGLE)
+		{
+			GameCfg.ResCustom = m[res_opt_custom].value;
+			if (!GameCfg.ResCustom) // unticked: no filter, no custom entries, default menu
+			{
+				GameCfg.ResFilterW = GameCfg.ResFilterH = 0;
+				GameCfg.ResExtra[0] = GameCfg.ResExtra[1] = 0;
+			}
+			continue;
+		}
+		if (res_apply_custom) // Enter on a typed resolution with the box ticked
+		{
+			int w, h;
+			if (!res_parse_pair(crestext, &w, &h))
+				continue;
+			if (w < 320 || h < 200) // oh oh - the resolution is too small. Revert!
+			{
+				nm_messagebox( TXT_WARNING, 1, "OK", "Entered resolution is too small.\nReverting ..." );
+				snprintf(crestext, sizeof(crestext), "%ix%i", SM_W(Game_screen_mode), SM_H(Game_screen_mode));
+				continue;
+			}
+			new_mode = SM(w, h);
+			ax = GameCfg.AspectX;
+			ay = GameCfg.AspectY;
+			if (GameCfg.ResFilterW || !res_parse_pair(casptext, &w, &h)) // the filter's shape, or the mode's own
+				res_set_aspect(new_mode);
+			else // we even have a custom aspect set up
+			{
+				GameCfg.AspectY = w / gcd(w, h);
+				GameCfg.AspectX = h / gcd(w, h);
+			}
+			if (!res_apply_checked(new_mode, fullscr, borderless, modes, num_presets))
+			{
+				GameCfg.AspectX = ax; // cancelled or reverted
+				GameCfg.AspectY = ay;
+				continue;
+			}
+			if (new_mode != GameCfg.ResExtra[0]) // keep it in the list, newest first, at most 2
+			{
+				GameCfg.ResExtra[1] = GameCfg.ResExtra[0];
+				GameCfg.ResExtra[0] = new_mode;
+			}
+			continue;
+		}
+		if (res_enter_item >= 0) // Enter on the ticked, highlighted resolution
+		{
+			new_mode = list[res_enter_item];
+			ax = GameCfg.AspectX;
+			ay = GameCfg.AspectY;
+			GameCfg.AspectY = SM_W(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode)); // a listed mode keeps its true shape
+			GameCfg.AspectX = SM_H(new_mode)/gcd(SM_W(new_mode),SM_H(new_mode));
+			if (!res_apply_checked(new_mode, fullscr, borderless, modes, num_presets))
+			{
+				GameCfg.AspectX = ax; // cancelled or reverted
+				GameCfg.AspectY = ay;
+			}
+			snprintf(crestext, sizeof(crestext), "%ix%i", SM_W(Game_screen_mode), SM_H(Game_screen_mode));
+			continue;
+		}
+		if (res_apply_window) // Enter on Fullscreen or Borderless: apply it and stay in the menu
+		{
+			res_apply_window_mode(fullscr, borderless, modes, num_presets);
+			fullscr = gr_check_fullscreen();
+			borderless = GameCfg.BorderlessWindow;
+			snprintf(crestext, sizeof(crestext), "%ix%i", SM_W(Game_screen_mode), SM_H(Game_screen_mode));
+			continue;
+		}
+		break; // Esc: leave, keeping the resolution
+	}
+
+	// Leaving: apply Fullscreen / Borderless changes
+	res_apply_window_mode(fullscr, borderless, modes, num_presets);
+	res_steps = NULL; // the lists live on this function's stack
+	res_all_modes = NULL;
+	res_all_n = 0;
+}
+
+//	Sensitivity & Deadzone menu.
+//
+//	Built conditionally from the currently enabled control devices, so the
+//	player only sees sliders they can actually use. Order, top to bottom, is
+//	always: Mouse (if enabled), then Keyboard (always, it is the fallback
+//	scheme), then Joystick (if enabled).
 void input_config_sensitivity()
 {
 	newmenu_item m[64];
-	int i = 0, nitems = 0, keysens = 0, joysens = -1, joydead = -1, joyunder = -1, mousesens = -1, mouseoverrun = -1;
-	int mousefsdead = -1, mouseimpulse = -1, joyturnlimitx = -1, joyturnlimity = -1, mouseturnlimitx = -1, mouseturnlimity = -1;
-	int joysection = -1, mousesection = -1;
-	const int use_joy = PlayerCfg.ControlType & CONTROL_USING_JOYSTICK;
-	const int use_mouse = PlayerCfg.ControlType & CONTROL_USING_MOUSE;
+	int i, nitems = 0;
+	int keysens = -1, joysens = -1, joydead = -1, joyunder = -1, mousesens = -1, mouseimpulse = -1, mousefsdead = -1;
+	int mouseturnlimitx = -1, mouseturnlimity = -1, joyturnlimitx = -1, joyturnlimity = -1; /* Enhanced Turning */
+	int use_mouse, use_joy, old_school;
 
+	use_mouse = (PlayerCfg.ControlType & CONTROL_USING_MOUSE) ? 1 : 0;
+	use_joy   = (PlayerCfg.ControlType & CONTROL_USING_JOYSTICK) ? 1 : 0;
+
+	// Old school is one of the three radio styles, and the only one that uses a
+	// single Base Sensitivity slider instead of the per-axis set.
+	old_school = (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_OLDSCHOOL) ? 1 : 0;
+
+	// Hide the Oversteer Buffer from the list, but keep it active underneath at
+	// the minimum so it cannot skew the mouse response while being invisible.
+	for (i = 0; i < 6; i++)
+		PlayerCfg.MouseOverrun[i] = 0;
+
+	// ---- Mouse block: first, and only when the mouse is enabled ----
+	if (use_mouse)
+	{
+		m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Mouse Sensitivity:"; nitems++;
+
+		if (old_school)
+		{
+			mouseimpulse = nitems;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Base Sensitivity:"; m[nitems].value = PlayerCfg.MouseImpulse; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+		}
+		else
+		{
+			mousesens = nitems;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_TURN_LR; m[nitems].value = PlayerCfg.MouseSens[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_PITCH_UD; m[nitems].value = PlayerCfg.MouseSens[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_LR; m[nitems].value = PlayerCfg.MouseSens[2]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.MouseSens[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.MouseSens[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+
+			// FlightSim has its own separate X/Y deadzone.
+			if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_FLIGHT_SIM)
+			{
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Mouse FlightSim Deadzone:"; nitems++;
+				mousefsdead = nitems;
+				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X/Y"; m[nitems].value = PlayerCfg.MouseFSDead; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			}
+
+			if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_ENHANCED)
+			{
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Enhanced Turn Limits:"; nitems++;
+				m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "0=Classic, 15=400%, 16=Uncapped"; nitems++;
+				mouseturnlimitx = nitems;
+				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+				mouseturnlimity = nitems;
+				m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+			}
+		}
+
+		m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	}
+
+	// ---- Keyboard block: always present ----
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Keyboard Sensitivity:"; nitems++;
 	keysens = nitems;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_TURN_LR; m[nitems].value = PlayerCfg.KeyboardSens[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
@@ -1001,8 +1758,9 @@ void input_config_sensitivity()
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.KeyboardSens[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.KeyboardSens[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	if (use_joy) {
-	joysection = nitems;
+	// ---- Joystick block: last, and only when a joystick is enabled ----
+	if (use_joy)
+	{
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Joystick Sensitivity:"; nitems++;
 	joysens = nitems;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_TURN_LR; m[nitems].value = PlayerCfg.JoystickSens[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
@@ -1013,8 +1771,10 @@ void input_config_sensitivity()
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_THROTTLE; m[nitems].value = PlayerCfg.JoystickSens[5]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Joystick Turn Cap (0=Classic, 16=Uncapped):"; nitems++;
-	joyturnlimitx = nitems; m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	joyturnlimity = nitems; m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+	joyturnlimitx = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
+	joyturnlimity = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.JoystickTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Joystick Deadzone:"; nitems++;
 	joydead = nitems;
@@ -1033,94 +1793,45 @@ void input_config_sensitivity()
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.JoystickUndercalibrate[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.JoystickUndercalibrate[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_THROTTLE; m[nitems].value = PlayerCfg.JoystickUndercalibrate[5]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;	
-	}
-	if (use_mouse) {
-	mousesection = nitems;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Mouse Sensitivity:"; nitems++;
-	mousesens = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_TURN_LR; m[nitems].value = PlayerCfg.MouseSens[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_PITCH_UD; m[nitems].value = PlayerCfg.MouseSens[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_LR; m[nitems].value = PlayerCfg.MouseSens[2]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.MouseSens[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.MouseSens[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_THROTTLE; m[nitems].value = PlayerCfg.MouseSens[5]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_ENHANCED) {
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Enhanced Turn Limits:"; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "0=Classic, 15=400%, 16=Uncapped"; nitems++;
-	mouseturnlimitx = nitems; m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	mouseturnlimity = nitems; m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Y Axis"; m[nitems].value = PlayerCfg.MouseTurnLimit[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	}
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Mouse Smoothing:"; nitems++;
-	mouseoverrun = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_TURN_LR; m[nitems].value = PlayerCfg.MouseOverrun[0]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_PITCH_UD; m[nitems].value = PlayerCfg.MouseOverrun[1]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_LR; m[nitems].value = PlayerCfg.MouseOverrun[2]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_SLIDE_UD; m[nitems].value = PlayerCfg.MouseOverrun[3]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_BANK_LR; m[nitems].value = PlayerCfg.MouseOverrun[4]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = TXT_THROTTLE; m[nitems].value = PlayerCfg.MouseOverrun[5]; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_OLDSCHOOL) {
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Old School Mouse:"; nitems++;
-	mouseimpulse = nitems; 
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Base Sensitivity:"; m[nitems].value = PlayerCfg.MouseImpulse; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	}
-	if (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_FLIGHT_SIM) {
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Mouse FlightSim Deadzone:"; nitems++;
-	mousefsdead = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "X/Y"; m[nitems].value = PlayerCfg.MouseFSDead; m[nitems].min_value = 0; m[nitems].max_value = 16; nitems++;
-	}
-	}
+	} // end joystick block
 
-	/* Keep mouse settings first when both input devices are enabled. */
-	if (use_mouse && use_joy) {
-		newmenu_item joyitems[40];
-		const int joycount = mousesection - joysection;
-		const int mousecount = nitems - mousesection;
-		for (i = 0; i < joycount; i++) joyitems[i] = m[joysection + i];
-		for (i = 0; i < mousecount; i++) m[joysection + i] = m[mousesection + i];
-		for (i = 0; i < joycount; i++) m[joysection + mousecount + i] = joyitems[i];
-		mousesens -= joycount; mouseoverrun -= joycount;
-		if (mousefsdead >= 0) mousefsdead -= joycount;
-		if (mouseimpulse >= 0) mouseimpulse -= joycount;
-		if (mouseturnlimitx >= 0) mouseturnlimitx -= joycount;
-		if (mouseturnlimity >= 0) mouseturnlimity -= joycount;
-		joysens += mousecount; joydead += mousecount; joyunder += mousecount;
-		joyturnlimitx += mousecount; joyturnlimity += mousecount;
-	}
+	newmenu_do1(NULL, "SENSITIVITY & DEADZONE", nitems, m, NULL, NULL, 1);
 
-	newmenu_do1(NULL, "SENSITIVITY / ADVANCED TURNING", nitems, m, NULL, NULL, 1);
+	// Read back only the groups that were actually built. Every index starts at
+	// -1, so an absent group is skipped rather than indexed out of bounds.
+	for (i = 0; i < 5; i++)
+		PlayerCfg.KeyboardSens[i] = m[keysens + i].value;
 
-	for (i = 0; i <= 5; i++)
-	{
-		if (i < 5)
-			PlayerCfg.KeyboardSens[i] = m[keysens+i].value;
-		if (use_joy) {
-			PlayerCfg.JoystickSens[i] = m[joysens+i].value;
-			PlayerCfg.JoystickDead[i] = m[joydead+i].value;
-			PlayerCfg.JoystickUndercalibrate[i] = m[joyunder+i].value;
-		}
-		if (use_mouse) {
-			PlayerCfg.MouseSens[i] = m[mousesens+i].value;
-			PlayerCfg.MouseOverrun[i] = m[mouseoverrun+i].value;
-		}
-	}
-	if (use_mouse) {
-		if (mousefsdead >= 0) PlayerCfg.MouseFSDead = m[mousefsdead].value;
-		if (mouseimpulse >= 0) PlayerCfg.MouseImpulse = m[mouseimpulse].value;
-		if (mouseturnlimitx >= 0) PlayerCfg.MouseTurnLimit[0] = m[mouseturnlimitx].value;
-		if (mouseturnlimity >= 0) PlayerCfg.MouseTurnLimit[1] = m[mouseturnlimity].value;
-	}
-	if (use_joy) {
+	if (mousesens >= 0)
+		for (i = 0; i < 6; i++)
+			PlayerCfg.MouseSens[i] = m[mousesens + i].value;
+
+	if (mouseimpulse >= 0)
+		PlayerCfg.MouseImpulse = m[mouseimpulse].value;
+
+	if (mousefsdead >= 0)
+		PlayerCfg.MouseFSDead = m[mousefsdead].value;
+
+	if (mouseturnlimitx >= 0)
+		PlayerCfg.MouseTurnLimit[0] = m[mouseturnlimitx].value;
+	if (mouseturnlimity >= 0)
+		PlayerCfg.MouseTurnLimit[1] = m[mouseturnlimity].value;
+	if (joyturnlimitx >= 0)
 		PlayerCfg.JoystickTurnLimit[0] = m[joyturnlimitx].value;
+	if (joyturnlimity >= 0)
 		PlayerCfg.JoystickTurnLimit[1] = m[joyturnlimity].value;
-	}
+
+	if (joysens >= 0)
+		for (i = 0; i < 6; i++)
+		{
+			PlayerCfg.JoystickSens[i] = m[joysens + i].value;
+			PlayerCfg.JoystickDead[i] = m[joydead + i].value;
+			PlayerCfg.JoystickUndercalibrate[i] = m[joyunder + i].value;
+		}
 }
 
-static int opt_ic_usejoy = 0, opt_ic_usemouse = 0, opt_ic_confkey = 0, opt_ic_confjoy = 0, opt_ic_confmouse = 0, opt_ic_confweap = 0, opt_ic_mouseflightsim = 0, opt_ic_joymousesens = 0, opt_ic_grabinput = 0, opt_ic_mousefsgauge = 0, opt_ic_stickyrear = 0, opt_ic_help0 = 0, opt_ic_help1 = 0, opt_ic_help2 = 0;
+static int opt_ic_confvr = -1;
+static int opt_ic_usejoy = 0, opt_ic_usemouse = 0, opt_ic_confkey = 0, opt_ic_confjoy = 0, opt_ic_confmouse = 0, opt_ic_confweap = 0, opt_ic_confobs = 0, opt_ic_mouseflightsim = 0, opt_ic_joymousesens = 0, opt_ic_grabinput = 0, opt_ic_mousefsgauge = 0, opt_ic_stickyrear = 0, opt_ic_lastinput = 0, opt_ic_help0 = 0, opt_ic_help1 = 0, opt_ic_help2 = 0;
 int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 {
 	newmenu_item *items = newmenu_get_items(menu);
@@ -1141,15 +1852,17 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 			if (citem == opt_ic_mouseflightsim+1)
 				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_FLIGHT_SIM;
 			if (citem == opt_ic_mouseflightsim+2)
-				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_OLDSCHOOL;
+				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_OLDSCHOOL;			
 			if (citem == opt_ic_mouseflightsim+3)
 				PlayerCfg.MouseControlStyle = MOUSE_CONTROL_ENHANCED;
 			if (citem == opt_ic_grabinput)
 				GameCfg.Grabinput = items[citem].value;
 			if (citem == opt_ic_mousefsgauge)
 				PlayerCfg.MouseFSIndicator = items[citem].value;
-			if (citem == opt_ic_stickyrear)			
-				PlayerCfg.StickyRearview = items[citem].value;			
+			if (citem == opt_ic_stickyrear)
+				PlayerCfg.StickyRearview = items[citem].value;
+			if (citem == opt_ic_lastinput)
+				PlayerCfg.LastInputWins = items[citem].value;
 			break;
 
 		case EVENT_NEWMENU_SELECTED:
@@ -1161,6 +1874,10 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 				kconfig(2, "MOUSE");
 			if (citem == opt_ic_confweap)
 				kconfig(3, "WEAPON KEYS");
+			if (citem == opt_ic_confobs)
+				kconfig(4, "OBSERVER CONTROLS");
+			if (citem == opt_ic_confvr)
+				kconfig(5, "VR CONTROLS");
 			if (citem == opt_ic_joymousesens)
 				input_config_sensitivity();
 			if (citem == opt_ic_help0)
@@ -1181,7 +1898,7 @@ int input_config_menuset(newmenu *menu, d_event *event, void *userdata)
 
 void input_config()
 {
-	newmenu_item m[28];
+	newmenu_item m[27];
 	int nitems = 0;
 
 	opt_ic_usejoy = nitems;
@@ -1197,6 +1914,10 @@ void input_config()
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE MOUSE"; nitems++;
 	opt_ic_confweap = nitems;
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE WEAPON KEYS"; nitems++;
+	opt_ic_confobs = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE OBSERVER CONTROLS"; nitems++;
+	opt_ic_confvr = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "CUSTOMIZE VR CONTROLS"; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "MOUSE CONTROL TYPE:"; nitems++;
 	opt_ic_mouseflightsim = nitems;
@@ -1207,7 +1928,7 @@ void input_config()
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Enhanced Turning"; m[nitems].value = PlayerCfg.MouseControlStyle == MOUSE_CONTROL_ENHANCED; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	opt_ic_joymousesens = nitems;
-	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "SENSITIVITY / ADVANCED TURNING"; nitems++;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "SENSITIVITY & DEADZONE"; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	opt_ic_grabinput = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text= "Keep Keyboard/Mouse focus"; m[nitems].value = GameCfg.Grabinput; nitems++;
@@ -1215,6 +1936,8 @@ void input_config()
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text= "Mouse FlightSim Indicator"; m[nitems].value = PlayerCfg.MouseFSIndicator; nitems++;
 	opt_ic_stickyrear = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text= "Sticky Rearview"; m[nitems].value = PlayerCfg.StickyRearview; nitems++;
+	opt_ic_lastinput = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text= "Last Input Wins (Slide/Bank)"; m[nitems].value = PlayerCfg.LastInputWins; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	opt_ic_help0 = nitems;
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "GAME SYSTEM KEYS"; nitems++;
@@ -1283,6 +2006,9 @@ void reticle_config()
 }
 
 #ifdef RT_DX12
+int opt_gr_customtextures;
+#endif
+#ifdef RT_DX12
 
 int RT_GetIntFromConfig(RT_Config* config, RT_String key) 
 {
@@ -1305,61 +2031,729 @@ RT_Vec3 RT_GetVec3FromConfig(RT_Config* config, RT_String key)
 	return temp;
 }
 
-bool preset_changed = false;
-void preset_selection()
+// ------------------------------------------------------------------
+// Render profiles: the .vars files in assets/render_presets, shared by every pilot and
+// every texture pack. The active one is GameCfg.RenderProfile (descent.cfg), and each
+// pack remembers the profile last used with it in render_profiles.cfg ("pack=profile",
+// "Original" when no pack is on), so any profile can go with any pack.
+
+#define GR_MAX_RENDER_PROFILES 24
+#define RENDER_PROFILE_MAP_FILE "render_profiles.cfg"
+#define GR_NAME_MAX 64
+
+static int gr_compare_names(const void *a, const void *b)
 {
-	newmenu_item* m = malloc(sizeof(newmenu_item) * 3); // Enough for text + 2 default presets
-	int nitems = 0;
-	int max_items = 3;
-	int opt_gr_preset_selection = 0;
-
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Preset:"; nitems++;
-	opt_gr_preset_selection = nitems;
-
-	char** rc = PHYSFS_enumerateFiles("assets/render_presets/");
-	char** file_itterator;
-
-	for (file_itterator = rc; *file_itterator != NULL; file_itterator++){
-
-		if (nitems + 1 > max_items){
-			newmenu_item* np = realloc(m, sizeof(newmenu_item) * ++max_items);
-			if (np != NULL){
-				m = np;
-			}
-		}
-		m[nitems].type = NM_TYPE_RADIO; m[nitems].text = *file_itterator; m[nitems].value = 0; m[nitems].group = 0; nitems++;
-	}
-
-	newmenu_do1( NULL, "Preset Selection", nitems, m, NULL, NULL, 1 );
-
-	RT_RendererIO* io = RT_GetRendererIO();
-	RT_Config* config = io->config;
-
-	// Apply preset
-	int index = 0;
-	for (file_itterator = rc; *file_itterator != NULL; file_itterator++){
-		if (m[opt_gr_preset_selection + index].value == 1){
-			
-			// Should be big enough, if not, increase the size;
-			char buff[255];
-			strcpy(buff, "assets/render_presets/");
-			strcat(buff, *file_itterator);
-
-			RT_DeserializeConfigFromFile(config, buff);
-			config->last_modified_time = RT_GetHighResTime().value;
-
-			preset_changed = true;
-			RT_LOGF(RT_LOGSERVERITY_INFO, "Applied Preset: %s", *file_itterator);
-			break;
-		}
-		index++;
-	}
-
-	PHYSFS_freeList(rc);
-	free(m);
+	return d_stricmp((const char *)a, (const char *)b);
 }
 
-int opt_gr_change_preset = 0;
+// Profile name as shown in menus: the file name without ".vars".
+static void gr_profile_label(char *out, size_t out_size, const char *file)
+{
+	size_t len;
+	snprintf(out, out_size, "%s", file);
+	len = strlen(out);
+	if (len > 5 && !d_stricmp(out + len - 5, ".vars"))
+		out[len - 5] = 0;
+}
+
+static int gr_list_render_profiles(char names[][GR_NAME_MAX], int max)
+{
+	char **rc = PHYSFS_enumerateFiles("assets/render_presets/");
+	char **it;
+	int n = 0;
+	for (it = rc; *it; it++)
+	{
+		size_t len = strlen(*it);
+		if (len > 5 && len < GR_NAME_MAX && !d_stricmp(*it + len - 5, ".vars") && n < max)
+			snprintf(names[n++], GR_NAME_MAX, "%s", *it);
+	}
+	PHYSFS_freeList(rc);
+	qsort(names, n, GR_NAME_MAX, gr_compare_names);
+	return n;
+}
+
+static const char *gr_texture_pack_key(void)
+{
+	return (GameCfg.UseCustomTextures && GameCfg.TexturePack[0]) ? GameCfg.TexturePack : "Original";
+}
+
+// Applies a profile like Raytracing Options > Change preset does, and saves it as the active one.
+// Light levels (Raytracing Options: explosion, weapon, headlight, game lights) ride along in the
+// render settings as game_* keys, so a profile or a pilot carries them. RT_StartImGuiFrame keeps
+// the keys current every frame.
+void RT_ApplyGameLightKeys(RT_Config *config)
+{
+	float v;
+	if (RT_ConfigReadFloat(config, RT_StringLiteral("game_explosion_brightness"), &v)) g_rt_dynamic_light_info.explosionBrightMod = v;
+	if (RT_ConfigReadFloat(config, RT_StringLiteral("game_weapon_brightness"), &v))    g_rt_dynamic_light_info.weaponBrightMod = v;
+	if (RT_ConfigReadFloat(config, RT_StringLiteral("game_headlight_brightness"), &v)) g_headlights.brightness = v;
+	if (RT_ConfigReadFloat(config, RT_StringLiteral("game_light_brightness"), &v))
+	{
+		g_light_multiplier_default = g_light_multiplier = v;
+		g_pending_light_update = true;
+	}
+}
+
+void RT_StoreGameLightKeys(RT_Config *config)
+{
+	RT_ConfigWriteFloat(config, RT_StringLiteral("game_explosion_brightness"), g_rt_dynamic_light_info.explosionBrightMod);
+	RT_ConfigWriteFloat(config, RT_StringLiteral("game_weapon_brightness"), g_rt_dynamic_light_info.weaponBrightMod);
+	RT_ConfigWriteFloat(config, RT_StringLiteral("game_headlight_brightness"), g_headlights.brightness);
+	RT_ConfigWriteFloat(config, RT_StringLiteral("game_light_brightness"), g_light_multiplier_default);
+}
+
+static void gr_apply_render_profile(const char *name)
+{
+	char path[128];
+	RT_Config *config = RT_GetRendererIO()->config;
+	int smooth = 1;
+	RT_ConfigReadInt(config, RT_StringLiteral("smooth_transparency"), &smooth);
+	snprintf(path, sizeof(path), "assets/render_presets/%s", name);
+	if (!RT_DeserializeConfigFromFile(config, path))
+		return;
+	RT_ConfigWriteInt(config, RT_StringLiteral("smooth_transparency"), smooth); // pilot setting, not the profile's
+	config->last_modified_time = RT_GetHighResTime().value;
+	RT_SerializeConfigToFile(config, RT_RENDER_SETTINGS_CONFIG_FILE);
+	snprintf(GameCfg.RenderProfile, sizeof(GameCfg.RenderProfile), "%s", name);
+	RT_SetLightsProfile(name); // that profile's lights (lights/<profile>/, else shared)
+	RT_ApplyGameLightKeys(config); // light levels saved in the profile itself win
+	snprintf(RT_GetRendererIO()->active_profile, sizeof(RT_GetRendererIO()->active_profile), "%s", name);
+	con_printf(CON_NORMAL, "Render profile: %s\n", name);
+}
+
+// render_profiles.cfg: one "pack=profile" line per pack.
+static int gr_read_profile_map(char packs[][GR_NAME_MAX], char profiles[][GR_NAME_MAX], int max)
+{
+	char line[2 * GR_NAME_MAX + 4];
+	int n = 0;
+	FILE *f = fopen(RENDER_PROFILE_MAP_FILE, "r");
+	if (!f)
+		return 0;
+	while (n < max && fgets(line, sizeof(line), f))
+	{
+		char *eq = strchr(line, '=');
+		size_t len;
+		if (!eq)
+			continue;
+		*eq = 0;
+		len = strlen(eq + 1);
+		while (len && isspace((unsigned char)eq[len]))
+			eq[len--] = 0;
+		snprintf(packs[n], GR_NAME_MAX, "%s", line);
+		snprintf(profiles[n], GR_NAME_MAX, "%s", eq + 1);
+		n++;
+	}
+	fclose(f);
+	return n;
+}
+
+// The profile each shipped pack starts with until you pick another one for it.
+static const char *const gr_default_pack_profiles[][2] =
+{
+	{ "Rethink", "RTXRETHINK.vars" },
+	{ "DMAX",    "RTXDMAX.vars" },
+};
+
+static int gr_profile_exists(const char *profile)
+{
+	char path[128];
+	snprintf(path, sizeof(path), "assets/render_presets/%s", profile);
+	return PHYSFSX_exists(path, 0);
+}
+
+static int gr_profile_for_pack(const char *pack, char *out, size_t out_size)
+{
+	char packs[GR_MAX_TEXTURE_PACKS + 1][GR_NAME_MAX], profiles[GR_MAX_TEXTURE_PACKS + 1][GR_NAME_MAX];
+	int i, n = gr_read_profile_map(packs, profiles, GR_MAX_TEXTURE_PACKS + 1);
+	for (i = 0; i < n; i++)
+		if (!d_stricmp(packs[i], pack) && gr_profile_exists(profiles[i]))
+		{
+			snprintf(out, out_size, "%s", profiles[i]);
+			return 1;
+		}
+	for (i = 0; i < (int)(sizeof(gr_default_pack_profiles) / sizeof(gr_default_pack_profiles[0])); i++)
+		if (!d_stricmp(gr_default_pack_profiles[i][0], pack) && gr_profile_exists(gr_default_pack_profiles[i][1]))
+		{
+			snprintf(out, out_size, "%s", gr_default_pack_profiles[i][1]);
+			return 1;
+		}
+	return 0;
+}
+
+// One frame with "Applying <pack> Textures and Shaders..." in a menu box, shown before the
+// (slow) pack/profile switch so the game doesn't look frozen.
+static void gr_show_applying(const char *pack)
+{
+	char msg[128];
+	snprintf(msg, sizeof(msg), "Applying %s Textures and Shaders...", pack);
+	RT_BeginFrame();
+	RT_StartImGuiFrame();
+	show_boxed_message(msg, 1);
+	RT_EndImguiFrame();
+	RT_EndFrame();
+	gr_flip();
+}
+
+static void gr_remember_profile_for_pack(const char *pack, const char *profile);
+static void gr_pilot_pack_save(const char *pack);
+static void gr_pilot_pack_load(const char *pack);
+
+// Graphics menu pack/profile items (built in graphics_config, used by its callback too).
+static char gr_texture_packs[GR_MAX_TEXTURE_PACKS][RT_TEXTURE_PACK_NAME_MAX]; // the menu keeps pointers to these
+static char gr_render_profiles[GR_MAX_RENDER_PROFILES][GR_NAME_MAX];
+static char gr_render_profile_labels[GR_MAX_RENDER_PROFILES][GR_NAME_MAX]; // shown without ".vars"
+static int  gr_texpack_count, gr_opt_texpack = -1, gr_opt_profilemenu = -1;
+static char gr_pending_profile[GR_NAME_MAX];        // profile picked in the menu, applied by gr_menu_apply
+static char gr_profile_item_text[GR_NAME_MAX + 32]; // "Render Profile: X" line in the Graphics menu
+
+static void gr_set_pending_profile(const char *file)
+{
+	char label[GR_NAME_MAX];
+	snprintf(gr_pending_profile, sizeof(gr_pending_profile), "%s", file);
+	gr_profile_label(label, sizeof(label), file[0] ? file : "(none)");
+	snprintf(gr_profile_item_text, sizeof(gr_profile_item_text), "Render Profile: %s", label);
+}
+
+// Graphics > Render Profile: the profiles open in their own window, so the Graphics menu stays short.
+// Enter picks the highlighted profile, Esc keeps the ticked one (Space ticks).
+static void gr_profile_menu(void)
+{
+	newmenu_item m[GR_MAX_RENDER_PROFILES];
+	int n = gr_list_render_profiles(gr_render_profiles, GR_MAX_RENDER_PROFILES), k, cur = 0, r;
+	if (!n)
+	{
+		nm_messagebox(NULL, 1, TXT_OK, "No profiles in assets\\render_presets");
+		return;
+	}
+	for (k = 0; k < n; k++)
+	{
+		gr_profile_label(gr_render_profile_labels[k], GR_NAME_MAX, gr_render_profiles[k]);
+		m[k].type = NM_TYPE_RADIO; m[k].text = gr_render_profile_labels[k];
+		m[k].value = !d_stricmp(gr_render_profiles[k], gr_pending_profile); m[k].group = 0;
+		if (m[k].value)
+			cur = k;
+	}
+	r = newmenu_do1(NULL, "Render Profile", n, m, NULL, NULL, cur);
+	if (r >= 0 && r < n)
+	{
+		gr_set_pending_profile(gr_render_profiles[r]);
+		return;
+	}
+	for (k = 0; k < n; k++)
+		if (m[k].value)
+			gr_set_pending_profile(gr_render_profiles[k]);
+}
+static char gr_applied_pack_key[GR_NAME_MAX]; // pack in effect, to tell whether a switch is needed
+extern int opt_gr_customtextures;
+
+// The pack the menu items currently point at ("Original" when Use Custom Textures is off).
+static const char *gr_menu_pack_key(newmenu_item *m)
+{
+	int k;
+	if (!m[opt_gr_customtextures].value)
+		return "Original";
+	for (k = 0; k < gr_texpack_count; k++)
+		if (m[gr_opt_texpack + k].value)
+			return gr_texture_packs[k];
+	return "Original";
+}
+
+// Picking a pack (Space) moves the Render Profile line to that pack's profile, so you see it.
+static void gr_menu_sync_profile(newmenu_item *m)
+{
+	char profile[GR_NAME_MAX];
+	if (gr_profile_for_pack(gr_menu_pack_key(m), profile, sizeof(profile)))
+		gr_set_pending_profile(profile);
+}
+
+// Applies the ticked pack and profile (Enter keeps the menu open, Esc applies on the way out).
+static void gr_menu_apply(newmenu_item *m)
+{
+	const char *chosen = NULL;
+	int k, pack_changed, profile_changed;
+
+	GameCfg.UseCustomTextures = m[opt_gr_customtextures].value;
+	for (k = 0; k < gr_texpack_count; k++)
+		if (m[gr_opt_texpack + k].value)
+			snprintf(GameCfg.TexturePack, sizeof(GameCfg.TexturePack), "%s", gr_texture_packs[k]);
+	if (gr_pending_profile[0])
+		chosen = gr_pending_profile;
+
+	pack_changed = d_stricmp(gr_applied_pack_key, gr_texture_pack_key()) != 0;
+	profile_changed = chosen && d_stricmp(chosen, GameCfg.RenderProfile);
+	if (pack_changed || profile_changed)
+	{
+		gr_show_applying(gr_texture_pack_key());
+		gr_pilot_pack_save(gr_applied_pack_key); // keep what the pilot set on the pack being left
+	}
+
+	// Switches right away (reloads what is on screen); Original only when unchecked.
+	RT_SetTexturePack(GameCfg.UseCustomTextures ? GameCfg.TexturePack : "");
+	if (profile_changed)
+		gr_apply_render_profile(chosen);
+	if (pack_changed || profile_changed)
+		gr_pilot_pack_load(gr_texture_pack_key()); // and bring back what it set on this one
+	if (GameCfg.RenderProfile[0])
+		gr_remember_profile_for_pack(gr_texture_pack_key(), GameCfg.RenderProfile);
+	snprintf(gr_applied_pack_key, sizeof(gr_applied_pack_key), "%s", gr_texture_pack_key());
+}
+
+// Pilot memory: each pilot keeps the texture pack, render profile and Smooth Transparency it last
+// used. Synced into PlayerCfg whenever the pilot file is written, applied when a pilot is selected.
+// The profile file itself only changes from the renderer.
+
+// Players/<pilot>-<pack>.rtpilot: what this pilot set in Raytracing Options while on that pack.
+// The adjustments (bloom %, exposure offset ...) ride on top of the renderer's values; the on/off
+// choices, FOV and light levels are the pilot's own. Each pack keeps its own set, so switching packs
+// brings back what was last set on that pack.
+static float *rt_pilot_field(const char *key);
+static void rt_pilot_neutral(void);
+static const char *const rt_pilot_int_keys[] = {
+	"enable_pathtracing", "enable_pbr", "upscaling_aa_mode", "amd_fsr2_mode", "screen_flash_mul",
+	"override_materials", "retrace_rays", "smooth_transparency", "lights_cast_shadows", "projectiles_cast_shadows" };
+static const char *const rt_pilot_float_keys[] = {
+	"amd_fsr2_sharpness", "fov", "game_explosion_brightness", "game_weapon_brightness",
+	"game_headlight_brightness", "game_light_brightness" };
+static const char *const rt_pilot_adjust_keys[] = {
+	"bloom_amount", "sharpen_amount", "vignette_strength", "specular_scale", "roughness_scale", "exposure", "gamma",
+	"surface_glow", "light_glow", "effect_glow" };
+
+static void gr_pilot_pack_path(char *out, size_t out_size, const char *pack)
+{
+	snprintf(out, out_size, GameArg.SysUsePlayersDir ? "Players/%.8s-%s.rtpilot" : "%.8s-%s.rtpilot",
+		Players[Player_num].callsign, pack);
+}
+
+static void gr_pilot_pack_save(const char *pack)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	RT_Config cfg;
+	char path[128], key[48];
+	size_t k;
+	int iv;
+	float fv;
+	if (!io || !io->config || !Players[Player_num].callsign[0])
+		return;
+	if (!io->pilot_set)
+		rt_pilot_neutral();
+	RT_StoreGameLightKeys(io->config);
+	RT_InitializeConfig(&cfg, &g_thread_arena);
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_int_keys); k++)
+		if (RT_ConfigReadInt(io->config, RT_StringFromCString(rt_pilot_int_keys[k]), &iv))
+			RT_ConfigWriteInt(&cfg, RT_StringFromCString(rt_pilot_int_keys[k]), iv);
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_float_keys); k++)
+		if (RT_ConfigReadFloat(io->config, RT_StringFromCString(rt_pilot_float_keys[k]), &fv))
+			RT_ConfigWriteFloat(&cfg, RT_StringFromCString(rt_pilot_float_keys[k]), fv);
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_adjust_keys); k++)
+	{
+		snprintf(key, sizeof(key), "pilot_%s", rt_pilot_adjust_keys[k]);
+		RT_ConfigWriteFloat(&cfg, RT_StringFromCString(key), *rt_pilot_field(rt_pilot_adjust_keys[k]));
+	}
+	gr_pilot_pack_path(path, sizeof(path), pack);
+	RT_SerializeConfigToFile(&cfg, path);
+}
+
+// Puts this pilot's settings for the pack back on top of what the profile just loaded. A pack the
+// pilot never set anything on starts with no adjustments and the profile's choices.
+static void gr_pilot_pack_load(const char *pack)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	RT_Config cfg;
+	char path[128], key[48];
+	size_t k;
+	int iv;
+	float fv;
+	if (!io || !io->config || !Players[Player_num].callsign[0])
+		return;
+	rt_pilot_neutral();
+	gr_pilot_pack_path(path, sizeof(path), pack);
+	RT_InitializeConfig(&cfg, &g_thread_arena);
+	if (!PHYSFSX_exists(path, 0) || !RT_DeserializeConfigFromFile(&cfg, path))
+		return;
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_int_keys); k++)
+		if (RT_ConfigReadInt(&cfg, RT_StringFromCString(rt_pilot_int_keys[k]), &iv))
+			RT_ConfigWriteInt(io->config, RT_StringFromCString(rt_pilot_int_keys[k]), iv);
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_float_keys); k++)
+		if (RT_ConfigReadFloat(&cfg, RT_StringFromCString(rt_pilot_float_keys[k]), &fv))
+			RT_ConfigWriteFloat(io->config, RT_StringFromCString(rt_pilot_float_keys[k]), fv);
+	for (k = 0; k < RT_ARRAY_COUNT(rt_pilot_adjust_keys); k++)
+	{
+		snprintf(key, sizeof(key), "pilot_%s", rt_pilot_adjust_keys[k]);
+		if (RT_ConfigReadFloat(&cfg, RT_StringFromCString(key), &fv))
+			*rt_pilot_field(rt_pilot_adjust_keys[k]) = fv;
+	}
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("smooth_transparency"), &iv))
+		PlayerCfg.SmoothTransparency = iv ? 1 : 0;
+	RT_ApplyGameLightKeys(io->config);
+	io->config->last_modified_time = RT_GetHighResTime().value;
+}
+
+void RT_SyncPilotRenderSettings(void)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	int smooth;
+	PlayerCfg.RTCustomTextures = GameCfg.UseCustomTextures ? 1 : 0;
+	snprintf(PlayerCfg.RTTexturePack, sizeof(PlayerCfg.RTTexturePack), "%s", GameCfg.TexturePack);
+	snprintf(PlayerCfg.RTRenderProfile, sizeof(PlayerCfg.RTRenderProfile), "%s", GameCfg.RenderProfile);
+	if (io && io->config && RT_ConfigReadInt(io->config, RT_StringLiteral("smooth_transparency"), &smooth))
+		PlayerCfg.SmoothTransparency = smooth ? 1 : 0;
+	if (io && io->config && Players[Player_num].callsign[0])
+		gr_pilot_pack_save(gr_texture_pack_key()); // this pack's in-game settings for this pilot
+}
+
+void RT_ApplyPilotRenderSettings(void)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	char old_pack[GR_NAME_MAX];
+	int pack_changed, profile_changed;
+
+	snprintf(old_pack, sizeof(old_pack), "%s", gr_texture_pack_key());
+	if (PlayerCfg.RTCustomTextures != 255)
+	{
+		GameCfg.UseCustomTextures = PlayerCfg.RTCustomTextures;
+		if (PlayerCfg.RTTexturePack[0])
+			snprintf(GameCfg.TexturePack, sizeof(GameCfg.TexturePack), "%s", PlayerCfg.RTTexturePack);
+	}
+	pack_changed = d_stricmp(old_pack, gr_texture_pack_key()) != 0;
+	profile_changed = PlayerCfg.RTRenderProfile[0] && gr_profile_exists(PlayerCfg.RTRenderProfile) &&
+		d_stricmp(PlayerCfg.RTRenderProfile, GameCfg.RenderProfile);
+
+	if (!io || !io->config) // renderer not up yet: startup reads GameCfg itself
+	{
+		if (profile_changed)
+			snprintf(GameCfg.RenderProfile, sizeof(GameCfg.RenderProfile), "%s", PlayerCfg.RTRenderProfile);
+		return;
+	}
+	if (pack_changed || profile_changed)
+		gr_show_applying(gr_texture_pack_key());
+	if (pack_changed)
+		RT_SetTexturePack(GameCfg.UseCustomTextures ? GameCfg.TexturePack : ""); // no-op before bitmaps load
+	if (profile_changed)
+	{
+		gr_apply_render_profile(PlayerCfg.RTRenderProfile);
+	}
+	RT_ConfigWriteInt(io->config, RT_StringLiteral("smooth_transparency"), PlayerCfg.SmoothTransparency);
+	// Then what this pilot set in game on this pack, on top of the profile (renderer values stay).
+	gr_pilot_pack_load(gr_texture_pack_key());
+	io->config->last_modified_time = RT_GetHighResTime().value;
+	RT_SerializeConfigToFile(io->config, RT_RENDER_SETTINGS_CONFIG_FILE);
+	WriteConfigFile();
+}
+
+static void gr_remember_profile_for_pack(const char *pack, const char *profile)
+{
+	char packs[GR_MAX_TEXTURE_PACKS + 1][GR_NAME_MAX], profiles[GR_MAX_TEXTURE_PACKS + 1][GR_NAME_MAX];
+	int i, n = gr_read_profile_map(packs, profiles, GR_MAX_TEXTURE_PACKS + 1);
+	FILE *f;
+	for (i = 0; i < n; i++)
+		if (!d_stricmp(packs[i], pack))
+			break;
+	if (i == n)
+	{
+		if (n == GR_MAX_TEXTURE_PACKS + 1)
+			return;
+		snprintf(packs[n++], GR_NAME_MAX, "%s", pack);
+	}
+	snprintf(profiles[i], GR_NAME_MAX, "%s", profile);
+	f = fopen(RENDER_PROFILE_MAP_FILE, "w");
+	if (!f)
+		return;
+	for (i = 0; i < n; i++)
+		fprintf(f, "%s=%s\n", packs[i], profiles[i]);
+	fclose(f);
+}
+
+// ------------------------------------------------------------------
+// Raytracing Options. The sliders are the renderer's own values (same numbers as the renderer
+// window, full range), applied live so the game behind the menu shows each change. Changes belong
+// to the pilot: saved with the pilot (Players/<pilot>.rtvars); a profile only changes from the
+// renderer window.
+
+static const char *const rt_fsr_mode_names[6] = { "No Upscaling", "High Quality", "Quality", "Balanced", "Performance", "Ultra Performance" };
+static const int rt_fsr_mode_values[6] = { 0, 5, 1, 2, 3, 4 }; // amd_fsr2_mode for each name above
+
+#define RT_SLIDER_STEPS 10 // the menu draws one character per notch: keep them small
+
+// Where a slider's value lives. RT_VAL_PILOT_*: the pilot's own adjustment on top of the renderer's
+// value (RT_RendererIO::pilot_*), so the renderer window and profiles keep theirs.
+enum { RT_VAL_CONFIG, RT_VAL_EXPLOSION, RT_VAL_WEAPON, RT_VAL_HEADLIGHT, RT_VAL_LEVEL_LIGHTS,
+       RT_VAL_PILOT_SCALE, RT_VAL_PILOT_ADD, RT_VAL_PILOT_CAP };
+#define RT_IS_PILOT(where) ((where) >= RT_VAL_PILOT_SCALE)
+
+typedef struct RT_MenuSlider
+{
+	const char *name;
+	int         where;     // RT_VAL_*
+	const char *key;       // renderer setting (RT_VAL_CONFIG)
+	float       lo, hi;    // the renderer window's range
+	float       curve;     // 1 = even steps, >1 = finer steps near the bottom
+	const char *fmt;
+	int         steps;     // notches (0 = RT_SLIDER_STEPS)
+	float       logmin;    // unused (kept for the table below)
+	const float *table;    // exact notch values (when set): the slider steps through these
+	int         table_n;
+	int         inverted;  // 1: slider right = lower value (gamma: right = brighter)
+	int         opt;       // menu item index
+	int         start;     // notch when the menu opened
+	char        label[48];
+} RT_MenuSlider;
+
+// Exact light notches: fine at the bottom, landing on 1, 5, 25, 50 ... up to the game's max.
+static const float rt_light_notches[] = {
+	0.0f, 0.05f, 0.5f, 1.0f, 3.0f, 5.0f, 10.0f, 25.0f, 50.0f, 100.0f, 160.0f };
+#define RT_LIGHT_NOTCHES_160 RT_ARRAY_COUNT(rt_light_notches)
+#define RT_LIGHT_NOTCHES_100 10 // up to 100.0
+
+static RT_MenuSlider rt_sliders[] = {
+	{ "Bloom",             RT_VAL_PILOT_SCALE,  "bloom_amount",      0.0f,    1.0f, 1.0f, "%.2f", 20 }, // 5% of the renderer's per notch
+	{ "Explosion Lights",  RT_VAL_EXPLOSION,    NULL,                0.0f,  160.0f, 1.0f, "%.2f", 0, 0, rt_light_notches, RT_LIGHT_NOTCHES_160 }, // game max 160 (renderer goes to 1000)
+	{ "Weapon Lights",     RT_VAL_WEAPON,       NULL,                0.0f,  160.0f, 1.0f, "%.2f", 0, 0, rt_light_notches, RT_LIGHT_NOTCHES_160 },
+	{ "Exposure",          RT_VAL_PILOT_ADD,    "exposure",         -2.0f,    0.0f, 1.0f, "%.2f", 20 }, // right = the renderer's, left darker
+	{ "Specular",          RT_VAL_PILOT_SCALE,  "specular_scale",    0.0f,    1.0f, 1.0f, "%.2f", 20 },
+	{ "Roughness",         RT_VAL_PILOT_SCALE,  "roughness_scale",   0.0f,    1.0f, 1.0f, "%.2f", 20 },
+	{ "Gamma",             RT_VAL_PILOT_ADD,    "gamma",             0.0f,    1.0f, 1.0f, "%.2f", 20, 0, NULL, 0, 1 }, // right = the renderer's, left darker
+	{ "Sharpen",           RT_VAL_PILOT_SCALE,  "sharpen_amount",    0.0f,    1.0f, 1.0f, "%.2f", 20 },
+	{ "Vignette",          RT_VAL_PILOT_SCALE,  "vignette_strength", 0.0f,    1.0f, 1.0f, "%.2f", 20 },
+	{ "FOV",               RT_VAL_CONFIG,       "fov",              90.0f,  120.0f, 1.0f, "%.0f", 15 }, // full renderer range, 2 degrees per notch
+	{ "Headlight",         RT_VAL_HEADLIGHT,    NULL,                0.0f,  100.0f, 1.0f, "%.2f", 0, 0, rt_light_notches, RT_LIGHT_NOTCHES_100 },
+	{ "Global Game Lights", RT_VAL_LEVEL_LIGHTS, NULL,                1.0f,   15.0f, 1.0f, "%.2f", 14 }, // 1 per notch
+	{ "Surface Glow",      RT_VAL_PILOT_CAP,    "surface_glow",      0.0f,    0.2f, 1.0f, "%.2f", 20 }, // up to the renderer's cap (hi set when the menu opens)
+	{ "Light Glow",        RT_VAL_PILOT_SCALE,  "light_glow",        0.0f,    1.0f, 1.0f, "%.2f", 20 },
+	{ "Effect Glow",       RT_VAL_PILOT_SCALE,  "effect_glow",       0.0f,    1.0f, 1.0f, "%.2f", 20 },
+};
+enum { RT_S_BLOOM, RT_S_EXPLOSION, RT_S_WEAPON, RT_S_EXPOSURE, RT_S_SPECULAR, RT_S_ROUGHNESS,
+       RT_S_GAMMA, RT_S_SHARPEN, RT_S_VIGNETTE, RT_S_FOV, RT_S_HEADLIGHT,
+       RT_S_LIGHT_BRIGHTNESS, RT_S_SURFACE_GLOW, RT_S_LIGHT_GLOW, RT_S_EFFECT_GLOW, RT_S_COUNT };
+
+// The pilot's adjustment for a renderer setting (RT_RendererIO::pilot_*), NULL if it has none.
+static float *rt_pilot_field(const char *key)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	if (!strcmp(key, "bloom_amount"))      return &io->pilot_bloom;
+	if (!strcmp(key, "sharpen_amount"))    return &io->pilot_sharpen;
+	if (!strcmp(key, "vignette_strength")) return &io->pilot_vignette;
+	if (!strcmp(key, "specular_scale"))    return &io->pilot_specular;
+	if (!strcmp(key, "roughness_scale"))   return &io->pilot_roughness;
+	if (!strcmp(key, "exposure"))          return &io->pilot_exposure;
+	if (!strcmp(key, "gamma"))             return &io->pilot_gamma;
+	if (!strcmp(key, "surface_glow"))      return &io->pilot_surface_glow;
+	if (!strcmp(key, "light_glow"))        return &io->pilot_light_glow;
+	if (!strcmp(key, "effect_glow"))       return &io->pilot_effect_glow;
+	return NULL;
+}
+
+// No adjustments: everything exactly as the renderer has it.
+static void rt_pilot_neutral(void)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	io->pilot_bloom = io->pilot_sharpen = io->pilot_vignette = io->pilot_specular = io->pilot_roughness = 1.0f;
+	io->pilot_exposure = io->pilot_gamma = 0.0f;
+	io->pilot_surface_glow = 0.15f; // as authored
+	io->pilot_light_glow = io->pilot_effect_glow = 1.0f;
+	io->pilot_set = true;
+}
+
+static float rt_slider_get(const RT_MenuSlider *s)
+{
+	float v = 0.0f;
+	if (RT_IS_PILOT(s->where))
+	{
+		if (!RT_GetRendererIO()->pilot_set)
+			rt_pilot_neutral();
+		return *rt_pilot_field(s->key);
+	}
+	switch (s->where)
+	{
+		case RT_VAL_CONFIG:       RT_ConfigReadFloat(RT_GetRendererIO()->config, RT_StringFromCString(s->key), &v); break;
+		case RT_VAL_EXPLOSION:    v = g_rt_dynamic_light_info.explosionBrightMod; break;
+		case RT_VAL_WEAPON:       v = g_rt_dynamic_light_info.weaponBrightMod; break;
+		case RT_VAL_HEADLIGHT:    v = g_headlights.brightness; break;
+		case RT_VAL_LEVEL_LIGHTS: v = g_light_multiplier_default; break;
+	}
+	return v;
+}
+
+static void rt_slider_set(const RT_MenuSlider *s, float v)
+{
+	if (RT_IS_PILOT(s->where))
+	{
+		if (!RT_GetRendererIO()->pilot_set)
+			rt_pilot_neutral();
+		*rt_pilot_field(s->key) = v;
+		return;
+	}
+	switch (s->where)
+	{
+		case RT_VAL_CONFIG:       RT_ConfigWriteFloat(RT_GetRendererIO()->config, RT_StringFromCString(s->key), v); break;
+		case RT_VAL_EXPLOSION:    g_rt_dynamic_light_info.explosionBrightMod = v; break;
+		case RT_VAL_WEAPON:       g_rt_dynamic_light_info.weaponBrightMod = v; break;
+		case RT_VAL_HEADLIGHT:    g_headlights.brightness = v; break;
+		case RT_VAL_LEVEL_LIGHTS: g_light_multiplier_default = g_light_multiplier = v; g_pending_light_update = true; break;
+	}
+}
+
+static int rt_slider_steps(const RT_MenuSlider *s)
+{
+	if (s->table)
+		return s->table_n - 1;
+	return s->steps ? s->steps : RT_SLIDER_STEPS;
+}
+
+static int rt_slider_notch(const RT_MenuSlider *s, float v)
+{
+	if (s->table) // nearest exact notch
+	{
+		int k, best = 0;
+		for (k = 1; k < s->table_n; k++)
+			if (fabsf(s->table[k] - v) < fabsf(s->table[best] - v))
+				best = k;
+		return best;
+	}
+	float t = RT_CLAMP((v - s->lo) / (s->hi - s->lo), 0.0f, 1.0f);
+	if (s->inverted)
+		t = 1.0f - t;
+	return (int)(powf(t, 1.0f / s->curve) * rt_slider_steps(s) + 0.5f);
+}
+
+static float rt_slider_value(const RT_MenuSlider *s, int notch)
+{
+	if (s->table)
+		return s->table[RT_CLAMP(notch, 0, s->table_n - 1)];
+	float t = powf((float)notch / rt_slider_steps(s), s->curve);
+	if (s->inverted)
+		t = 1.0f - t;
+	return s->lo + (s->hi - s->lo) * t;
+}
+
+static void rt_slider_label(RT_MenuSlider *s, float v)
+{
+	char num[24];
+	float base = 0.0f;
+	if (RT_IS_PILOT(s->where))
+		RT_ConfigReadFloat(RT_GetRendererIO()->config, RT_StringFromCString(s->key), &base);
+	if (s->where == RT_VAL_PILOT_SCALE) // "Bloom: 80% (0.08)": share of the renderer's value, and the result
+	{
+		snprintf(s->label, sizeof(s->label), "%s: %d%% (%.2f)", s->name, (int)(v * 100.0f + 0.5f), base * v);
+		return;
+	}
+	if (s->where == RT_VAL_PILOT_CAP) // "Surface Glow: 15% (max 20%)": the strength itself, up to the renderer's cap
+	{
+		snprintf(s->label, sizeof(s->label), "%s: %d%% (max %d%%)", s->name, (int)(v * 100.0f + 0.5f), (int)(base * 100.0f + 0.5f));
+		return;
+	}
+	if (s->where == RT_VAL_PILOT_ADD) // "Exposure: -0.40 (-0.30)": change from the renderer's, and the result
+	{
+		snprintf(s->label, sizeof(s->label), "%s: %+.2f (%.2f)", s->name, v, base + v);
+		return;
+	}
+	snprintf(num, sizeof(num), s->fmt, v);
+	snprintf(s->label, sizeof(s->label), "%s: %s", s->name, num);
+}
+
+static int  rt_opt_render_mode, rt_opt_fsr_mode; // render mode radios: Off, TAA, FSR
+static int  rt_fsr_mode_pending, rt_fsr_mode_start;
+static float rt_fsr_sharpness;
+static int  rt_fsr_sharpness_changed;
+static char rt_fsr_mode_label[48];
+
+static void rt_update_fsr_label(void)
+{
+	snprintf(rt_fsr_mode_label, sizeof(rt_fsr_mode_label), "  FSR Mode: %s", rt_fsr_mode_names[rt_fsr_mode_pending]);
+}
+
+// Render Mode > FSR Mode: the modes and the FSR sharpening in their own window.
+static void rt_fsr_mode_menu(void)
+{
+	static char sharpen_label[48];
+	newmenu_item m[9];
+	int n = 0, k, opt_first, opt_sharpen;
+	opt_first = n;
+	for (k = 0; k < 6; k++)
+	{
+		m[n].type = NM_TYPE_RADIO; m[n].text = (char *)rt_fsr_mode_names[k];
+		m[n].value = (k == rt_fsr_mode_pending); m[n].group = 0; n++;
+	}
+	m[n].type = NM_TYPE_TEXT; m[n].text = ""; n++;
+	opt_sharpen = n;
+	snprintf(sharpen_label, sizeof(sharpen_label), "FSR Sharpening: %.2f", rt_fsr_sharpness);
+	m[n].type = NM_TYPE_SLIDER; m[n].text = sharpen_label; m[n].value = (int)(RT_CLAMP(rt_fsr_sharpness, 0.0f, 1.0f) * RT_SLIDER_STEPS + 0.5f);
+	m[n].min_value = 0; m[n].max_value = RT_SLIDER_STEPS; n++;
+	int sharpen_start = m[opt_sharpen].value;
+
+	newmenu_do1(NULL, "FSR Mode", n, m, NULL, NULL, opt_first + rt_fsr_mode_pending);
+
+	for (k = 0; k < 6; k++)
+		if (m[opt_first + k].value)
+			rt_fsr_mode_pending = k;
+	if (m[opt_sharpen].value != sharpen_start)
+	{
+		rt_fsr_sharpness = (float)m[opt_sharpen].value / RT_SLIDER_STEPS;
+		RT_ConfigWriteFloat(RT_GetRendererIO()->config, RT_StringLiteral("amd_fsr2_sharpness"), rt_fsr_sharpness);
+		rt_fsr_sharpness_changed = 1;
+	}
+	rt_update_fsr_label();
+}
+
+static void rt_show_fsr_mode(newmenu_item *items, int show)
+{
+	items[rt_opt_fsr_mode].type = show ? NM_TYPE_MENU : NM_TYPE_TEXT;
+	items[rt_opt_fsr_mode].text = show ? rt_fsr_mode_label : "";
+}
+
+// Raytracing Options state while the menu is open.
+static int rt_menu_nitems;
+static int start_values[48];
+static int opt_ignore_materials, opt_raytracing, opt_pbr, opt_flash_mul, opt_retrace_rays;
+static int opt_soft_transparency, opt_lights_shadows, opt_projectile_shadows;
+static int rt_opt_reset = -1, rt_reset_requested;
+
+// Pushes the menu's current values into the renderer and the game right away (only what was
+// changed since the menu opened), and refreshes the value shown in each slider's label.
+static void rt_menu_apply(newmenu_item *m)
+{
+	RT_Config *config = RT_GetRendererIO()->config;
+	int k;
+
+#define RT_WRITE_CHECK(opt, key) \
+	if (m[opt].value != start_values[opt]) RT_ConfigWriteInt(config, RT_StringLiteral(key), m[opt].value);
+	RT_WRITE_CHECK(opt_ignore_materials, "override_materials");
+	RT_WRITE_CHECK(opt_retrace_rays, "retrace_rays");
+	RT_WRITE_CHECK(opt_raytracing, "enable_pathtracing");
+	RT_WRITE_CHECK(opt_pbr, "enable_pbr");
+	RT_WRITE_CHECK(opt_flash_mul, "screen_flash_mul");
+	RT_WRITE_CHECK(opt_soft_transparency, "smooth_transparency");
+	RT_WRITE_CHECK(opt_lights_shadows, "lights_cast_shadows");
+	RT_WRITE_CHECK(opt_projectile_shadows, "projectiles_cast_shadows");
+#undef RT_WRITE_CHECK
+	for (k = 0; k < 3; k++)
+		if (m[rt_opt_render_mode + k].value && !start_values[rt_opt_render_mode + k])
+			RT_ConfigWriteInt(config, RT_StringLiteral("upscaling_aa_mode"), k);
+	if (rt_fsr_mode_pending != rt_fsr_mode_start)
+		RT_ConfigWriteInt(config, RT_StringLiteral("amd_fsr2_mode"), rt_fsr_mode_values[rt_fsr_mode_pending]);
+
+	for (k = 0; k < RT_S_COUNT; k++)
+	{
+		RT_MenuSlider *s = &rt_sliders[k];
+		if (m[s->opt].value != s->start)
+		{
+			float v = rt_slider_value(s, m[s->opt].value);
+			rt_slider_set(s, v);
+			rt_slider_label(s, v);
+		}
+	}
+
+
+	config->last_modified_time = RT_GetHighResTime().value; // renderer picks the changes up next frame
+}
+
+static int rt_menu_any_changed(newmenu_item *m)
+{
+	int k, changed = rt_fsr_mode_pending != rt_fsr_mode_start || rt_fsr_sharpness_changed;
+	for (k = 0; k < rt_menu_nitems; k++)
+		changed |= (m[k].value != start_values[k]);
+	return changed;
+}
+
 int raytrace_config_menuset(newmenu *menu, d_event *event, void *userdata)
 {
 	newmenu_item *items = newmenu_get_items(menu);
@@ -1369,14 +2763,25 @@ int raytrace_config_menuset(newmenu *menu, d_event *event, void *userdata)
 
 	switch (event->type)
 	{
-		case EVENT_NEWMENU_SELECTED:
-			if (citem == opt_gr_change_preset) {
-				preset_selection();
-				return 0;
-			}
-			
-			return 1;		// stay in menu
+		case EVENT_NEWMENU_CHANGED:
+			// The FSR Mode line only shows while FSR is the render mode.
+			if (citem >= rt_opt_render_mode && citem < rt_opt_render_mode + 3)
+				rt_show_fsr_mode(items, items[rt_opt_render_mode + 2].value);
+			rt_menu_apply(items); // live: see it in the game behind the menu
 			break;
+
+		case EVENT_NEWMENU_SELECTED:
+			if (citem == rt_opt_reset)
+			{
+				rt_reset_requested = 1;
+				return 0;	// close; raytrace_config resets and reopens
+			}
+			if (citem == rt_opt_fsr_mode)
+			{
+				rt_fsr_mode_menu();
+				rt_menu_apply(items);
+			}
+			return 1;		// stay in menu
 
 		default:
 			break;
@@ -1387,246 +2792,130 @@ int raytrace_config_menuset(newmenu *menu, d_event *event, void *userdata)
 
 void raytrace_config()
 {
-	newmenu_item m[50];
+	newmenu_item m[48];
 	int nitems = 0;
-
-	int opt_gr_vsync = 0;
-
-	// Pathtracing ops
-	int opt_gr_enable_pathtracing = 0, opt_gr_enable_pbr = 0, opt_gr_important_sample_brdf = 0, opt_gr_lighting_quality = 0;
-
-	// TAA & AMD FSR 3.1 options
-	int opt_gr_upscaling_aa_mode = 0,opt_gr_amd_fsr2_mode = 0;
-
-	// Motion Blur ops
-	int opt_gr_motion_blur_quality = 0, opt_gr_motion_blur_strength = 0;
-
-	// Bloom ops
-	int opt_gr_bloom_amount = 0, opt_gr_bloom_threshold = 0;
-
-	// FOV
-	int opt_gr_fov = 0;
-
-	// Post Processing ops
-	int opt_gr_sharpen_amount = 0, opt_gr_gamma = 0, opt_gr_vignette_scale = 0, opt_gr_vignette_strength = 0;
+	int flash_mul = 1, upscaling, fsr_mode, k;
 
 	RT_RendererIO* io = RT_GetRendererIO();
 	RT_Config* config = io->config;
 
-	// --- PRESETS ---
+#define RT_CHECK(var, label, key) \
+	var = nitems; m[nitems].type = NM_TYPE_CHECK; m[nitems].text = label; \
+	m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral(key)) != 0; nitems++;
+#define RT_SLIDER(index) { \
+	RT_MenuSlider *s = &rt_sliders[index]; float v = rt_slider_get(s); \
+	rt_slider_label(s, v); s->opt = nitems; s->start = rt_slider_notch(s, v); \
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = s->label; m[nitems].value = s->start; \
+	m[nitems].min_value = 0; m[nitems].max_value = rt_slider_steps(s); nitems++; }
 
-	preset_changed = false;
-	opt_gr_change_preset = nitems;
-	m[nitems].type = NM_TYPE_MENU; m[nitems].text = " Use Preset"; nitems++;
-
-	// --- VSync ---
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	opt_gr_vsync = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "VSync";  m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("vsync")); nitems++;
-
-	// --- PATHTRACING ---
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Pathtracing:"; nitems++;
-
-	opt_gr_enable_pathtracing = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Enable pathtraced GI"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("enable_pathtracing")); nitems++;
-
-	opt_gr_enable_pbr = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Enable physically-based rendering"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("enable_pbr")); nitems++;
+	RT_CHECK(opt_raytracing, "Enable Pathtracing", "enable_pathtracing");
+	RT_CHECK(opt_pbr, "Enable PBR", "enable_pbr");
 
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Lighting Quality:"; nitems++;
-	opt_gr_lighting_quality = nitems;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Low"; m[nitems].value = 0; m[nitems].group = opt_gr_lighting_quality; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Medium"; m[nitems].value = 0; m[nitems].group = opt_gr_lighting_quality; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " High"; m[nitems].value = 0; m[nitems].group = opt_gr_lighting_quality; nitems++;
-	int lighting_mode = RT_GetIntFromConfig(config, RT_StringLiteral("ris"));
-	m[opt_gr_lighting_quality+lighting_mode].value = 1;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Render Mode:"; nitems++;
+	upscaling = RT_GetIntFromConfig(config, RT_StringLiteral("upscaling_aa_mode"));
+	if (upscaling < 0 || upscaling > 2)
+		upscaling = 0;
+	rt_opt_render_mode = nitems;
+	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Off"; m[nitems].value = (upscaling == 0); m[nitems].group = 1; nitems++;
+	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "TAA"; m[nitems].value = (upscaling == 1); m[nitems].group = 1; nitems++;
+	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "FSR"; m[nitems].value = (upscaling == 2); m[nitems].group = 1; nitems++;
+	fsr_mode = RT_GetIntFromConfig(config, RT_StringLiteral("amd_fsr2_mode"));
+	rt_fsr_mode_pending = 2; // Quality
+	for (k = 0; k < 6; k++)
+		if (rt_fsr_mode_values[k] == fsr_mode)
+			rt_fsr_mode_pending = k;
+	rt_fsr_mode_start = rt_fsr_mode_pending;
+	rt_fsr_sharpness = 0.0f;
+	rt_fsr_sharpness_changed = 0;
+	RT_ConfigReadFloat(config, RT_StringLiteral("amd_fsr2_sharpness"), &rt_fsr_sharpness);
+	rt_update_fsr_label();
+	rt_opt_fsr_mode = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = rt_fsr_mode_label; nitems++;
+	rt_show_fsr_mode(m, upscaling == 2);
 
-	int opt_gr_bilinear = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Smooth Textures"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("smooth_textures")); nitems++;
-
-	// --- TAA & AMD FSR 3.1 ---
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Upscaling & Anti-aliasing:"; nitems++;
-	opt_gr_upscaling_aa_mode = nitems;
+	RT_SLIDER(RT_S_BLOOM);
+	RT_SLIDER(RT_S_EXPLOSION);
+	RT_SLIDER(RT_S_WEAPON);
 
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Off"; m[nitems].value = 0; m[nitems].group = opt_gr_upscaling_aa_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " TAA"; m[nitems].value = 0; m[nitems].group = opt_gr_upscaling_aa_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " AMD FSR 3.1"; m[nitems].value = 0; m[nitems].group = opt_gr_upscaling_aa_mode; nitems++;
-	int upscaling_aa_mode = RT_GetIntFromConfig(config, RT_StringLiteral("upscaling_aa_mode"));
-	m[opt_gr_upscaling_aa_mode + upscaling_aa_mode].value = 1;
-
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "AMD FSR mode:"; nitems++;
-	opt_gr_amd_fsr2_mode = nitems;
-	const int fsr_menu_modes[6] = { 0, 5, 1, 2, 3, 4 };
-
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " No Upscaling"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " High Quality"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Quality"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Balanced"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Performance"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = " Ultra performance"; m[nitems].value = 0; m[nitems].group = opt_gr_amd_fsr2_mode; nitems++;
-	int amd_fsr2_mode = RT_GetIntFromConfig(config, RT_StringLiteral("amd_fsr2_mode"));
-	if (amd_fsr2_mode < 0 || amd_fsr2_mode > 5)
-		amd_fsr2_mode = 1;
-	for (int i = 0; i < 6; ++i)
-		if (fsr_menu_modes[i] == amd_fsr2_mode)
-			m[opt_gr_amd_fsr2_mode + i].value = 1;
-
-	// --- MOTION BLUR ---
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Motion Blur:"; nitems++;
-	
-	opt_gr_motion_blur_quality = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Use motion blur"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("motion_blur_quality")); nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Tonemap:"; nitems++;
+	RT_SLIDER(RT_S_EXPOSURE);
 
-	opt_gr_motion_blur_strength = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Motion blur strength"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("motion_blur_curve")) * 10.0); m[nitems].min_value = 0; m[nitems].max_value = 10; nitems++;
-
-	// --- BLOOM ---
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Bloom:"; nitems++;
-	
-	opt_gr_bloom_amount = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Amount"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("bloom_amount")) * 75.0f); m[nitems].min_value = 0; m[nitems].max_value = 25; nitems++;
-
-	// --- FOV ---
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Horizontal FOV (90 - 120):"; nitems++;
-
-	opt_gr_fov = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Amount"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("fov"))) - 90; m[nitems].min_value = 0; m[nitems].max_value = 30; nitems++;
-
-	// --- POST PROCESSING ---
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Post Processing:"; nitems++;
+	RT_SLIDER(RT_S_GAMMA);
+	RT_SLIDER(RT_S_SHARPEN);
+	RT_SLIDER(RT_S_VIGNETTE);
 
-	opt_gr_sharpen_amount = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Sharpen amount:"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("sharpen_amount")) * 2.f); m[nitems].min_value = 0; m[nitems].max_value = 8; nitems++;
-
-	opt_gr_gamma = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Gamma:"; m[nitems].value = (int)((1.0f - RT_GetFloatFromConfig(config, RT_StringLiteral("gamma"))) * 10.f); m[nitems].min_value = 0; m[nitems].max_value = 20; nitems++;
-
-	opt_gr_vignette_scale = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Vignette Scale:"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("vignette_scale")) * 10.f); m[nitems].min_value = 5; m[nitems].max_value = 15; nitems++;
-
-	opt_gr_vignette_strength = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Vignette Strength:"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("vignette_strength")) * 10.f); m[nitems].min_value = 0; m[nitems].max_value = 10; nitems++;
-
-	// --- OTHER ---
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Other:"; nitems++;
+	RT_SLIDER(RT_S_HEADLIGHT);
+	RT_SLIDER(RT_S_FOV);
+	RT_SLIDER(RT_S_LIGHT_BRIGHTNESS);
 
-	int headlight_brightness = (int)roundf(g_headlights.brightness * 5.0f);
-	int opt_gr_headlight_brightness = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Headlight Brightness:"; m[nitems].value = headlight_brightness; m[nitems].min_value = 0; m[nitems].max_value = 15; nitems++;
-	
-	int opt_gr_enable_parallax = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Parallax Mapping"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("enable_parallax_mapping")); nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Glow:"; nitems++;
+	{
+		float cap = 0.2f; // the renderer's Surface Glow Max: the game can't go past it
+		RT_ConfigReadFloat(config, RT_StringLiteral("surface_glow"), &cap);
+		rt_sliders[RT_S_SURFACE_GLOW].hi = cap > 0.0f ? cap : 0.01f;
+	}
+	RT_SLIDER(RT_S_SURFACE_GLOW);
+	RT_SLIDER(RT_S_LIGHT_GLOW);
+	RT_SLIDER(RT_S_EFFECT_GLOW);
 
-  int opt_gr_direct_specular_amount = nitems;
-	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Direct Specular Amount:"; m[nitems].value = (int)(RT_GetFloatFromConfig(config, RT_StringLiteral("direct_specular_amount")) * 10.f); m[nitems].min_value = 0; m[nitems].max_value = 10; nitems++;
 
-	int opt_gr_retrace_rays = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Retrace Rays"; m[nitems].value = RT_GetIntFromConfig(config, RT_StringLiteral("retrace_rays")); nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	// Flash screen multiplier (Ingame Tools > Miscellaneous): 0 = no screen flash, 1 = normal.
+	RT_ConfigReadInt(config, RT_StringLiteral("screen_flash_mul"), &flash_mul);
+	opt_flash_mul = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "Screen Flash (0 = off)"; m[nitems].value = RT_CLAMP(flash_mul, 0, 10);
+	m[nitems].min_value = 0; m[nitems].max_value = 10; nitems++;
+
+	// Same order as the renderer window's Pathtracer section.
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	RT_CHECK(opt_ignore_materials, "Override Materials", "override_materials");
+	RT_CHECK(opt_retrace_rays, "Retrace Rays", "retrace_rays");
+	RT_SLIDER(RT_S_SPECULAR);
+	RT_SLIDER(RT_S_ROUGHNESS);
+	RT_CHECK(opt_soft_transparency, "Smooth Transparency", "smooth_transparency");
+	RT_CHECK(opt_lights_shadows, "Lights Cast Shadows", "lights_cast_shadows");
+	RT_CHECK(opt_projectile_shadows, "Projectiles Cast Shadows", "projectiles_cast_shadows");
+
+	// Drops what this pilot set on this pack: back to exactly the renderer's / profile's settings.
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	rt_opt_reset = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "Reset to Renderer Settings"; nitems++;
+
+#undef RT_CHECK
+#undef RT_SLIDER
 
 	RT_ASSERT(nitems <= RT_ARRAY_COUNT(m));
+	for (k = 0; k < nitems; k++)
+		start_values[k] = m[k].value;
+	rt_menu_nitems = nitems;
 
-	newmenu_do1( NULL, "Raytracing Options", nitems, m, raytrace_config_menuset, NULL, 1 );
+	rt_reset_requested = 0;
+	newmenu_do1( NULL, "Raytracing Options", nitems, m, raytrace_config_menuset, NULL, 0 );
 
-	g_headlights.brightness = (float)m[opt_gr_headlight_brightness].value / 5.0f;
-	RT_SaveHeadLightSettings();
-
-	if (!preset_changed){
-		RT_ConfigWriteInt(config, RT_StringLiteral("vsync"), m[opt_gr_vsync].value);
-
-		RT_ConfigWriteInt(config, RT_StringLiteral("enable_pathtracing"), m[opt_gr_enable_pathtracing].value);
-		RT_ConfigWriteInt(config, RT_StringLiteral("enable_pbr"), m[opt_gr_enable_pbr].value);
-		for(int i = 0; i < 3; i++)
-		{
-			if(m[opt_gr_lighting_quality+i].value == 1)
-			{
-				lighting_mode = i;
-			}
-		}
-
-		switch(lighting_mode)
-		{
-			// LOW
-			case 0:
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_diff"), 16);
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_spec"), 16);
-			break;
-
-			// Medium
-			case 1:
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_diff"), 12);
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_spec"), 12);
-			break;
-
-			//High
-			case 2:
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_diff"), 4);
-			RT_ConfigWriteInt(config, RT_StringLiteral("svgf_max_hist_len_spec"), 4);
-			break;
-
-			default:
-			break;
-		}
-
-		RT_ConfigWriteInt(config, RT_StringLiteral("ris"), lighting_mode);
-
-		for (int i = 0; i < 3; i++)
-		{
-			if (m[opt_gr_upscaling_aa_mode + i].value == 1)
-			{
-				RT_ConfigWriteInt(config, RT_StringLiteral("upscaling_aa_mode"), i);
-			}
-		}
-		for (int i = 0; i < 6; i++)
-		{
-			if (m[opt_gr_amd_fsr2_mode + i].value == 1)
-			{
-				RT_ConfigWriteInt(config, RT_StringLiteral("amd_fsr2_mode"), fsr_menu_modes[i]);
-			}
-		}
-
-		if (m[opt_gr_bilinear].value)
-		{
-			RT_ConfigWriteInt(config, RT_StringLiteral("smooth_textures"), true);
-			RT_ConfigWriteInt(config, RT_StringLiteral("albedo_sample_linear"), 1);
-			RT_ConfigWriteInt(config, RT_StringLiteral("normal_sample_linear"), 1);
-			RT_ConfigWriteInt(config, RT_StringLiteral("metallic_roughness_sample_linear"), 1);
-		}
-		else
-		{
-			RT_ConfigWriteInt(config, RT_StringLiteral("smooth_textures"), false);
-			RT_ConfigWriteInt(config, RT_StringLiteral("albedo_sample_linear"), 0);
-			RT_ConfigWriteInt(config, RT_StringLiteral("normal_sample_linear"), 0);
-			RT_ConfigWriteInt(config, RT_StringLiteral("metallic_roughness_sample_linear"), 0);
-		}
-
-		RT_ConfigWriteInt(config, RT_StringLiteral("motion_blur_quality"), m[opt_gr_motion_blur_quality].value);
-		RT_ConfigWriteFloat(config, RT_StringLiteral("motion_blur_curve"), m[opt_gr_motion_blur_strength].value/10.0f);
-
-		RT_ConfigWriteFloat(config, RT_StringLiteral("bloom_amount"), ((float)m[opt_gr_bloom_amount].value)/75.0f);
-
-		RT_ConfigWriteFloat(config, RT_StringLiteral("fov"), ((float)m[opt_gr_fov].value + 90));
-
-		RT_ConfigWriteFloat(config, RT_StringLiteral("sharpen_amount"), ((float)m[opt_gr_sharpen_amount].value)/2.0f);
-		RT_ConfigWriteFloat(config, RT_StringLiteral("gamma"), 1.0f - ((float)m[opt_gr_gamma].value/10.0f));
-		RT_ConfigWriteFloat(config, RT_StringLiteral("vignette_scale"), ((float)m[opt_gr_vignette_scale].value)/10.0f);
-		RT_ConfigWriteFloat(config, RT_StringLiteral("vignette_strength"), ((float)m[opt_gr_vignette_strength].value)/10.0f);
-
-		RT_ConfigWriteInt(config, RT_StringLiteral("enable_parallax_mapping"), m[opt_gr_enable_parallax].value);
-    RT_ConfigWriteFloat(config, RT_StringLiteral("direct_specular_amount"), ((float)m[opt_gr_direct_specular_amount].value) / 10.0f);
-	  RT_ConfigWriteInt(config, RT_StringLiteral("retrace_rays"), m[opt_gr_retrace_rays].value);
-
-
-		RT_SerializeConfigToFile(config, RT_RENDER_SETTINGS_CONFIG_FILE); 
+	if (rt_reset_requested)
+	{
+		char path[128];
+		gr_pilot_pack_path(path, sizeof(path), gr_texture_pack_key());
+		PHYSFS_delete(path);
+		if (GameCfg.RenderProfile[0])
+			gr_apply_render_profile(GameCfg.RenderProfile); // the profile's own choices again
+		rt_pilot_neutral();
 		config->last_modified_time = RT_GetHighResTime().value;
+		raytrace_config(); // reopen showing the renderer's settings
+		return;
 	}
+	if (!rt_menu_any_changed(m))
+		return;
+	rt_menu_apply(m);
+	RT_SerializeConfigToFile(config, RT_RENDER_SETTINGS_CONFIG_FILE);
+	gr_pilot_pack_save(gr_texture_pack_key()); // remembered for this pilot on this pack
 }
 #endif
 
@@ -1648,6 +2937,13 @@ int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 	switch (event->type)
 	{
 		case EVENT_NEWMENU_CHANGED:
+#ifdef OGL
+			if (citem == opt_gr_fov) // live: label and view follow the slider
+			{
+				GameCfg.FOV = 90 + 2 * items[opt_gr_fov].value;
+				snprintf(gr_fov_label, sizeof(gr_fov_label), "FOV: %d", GameCfg.FOV);
+			}
+#endif
 			if ( citem == opt_gr_texfilt + 3
 #ifdef OGL
 				&& ogl_maxanisotropy <= 1.0
@@ -1663,6 +2959,12 @@ int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 			}
 			if ( citem == opt_gr_brightness)
 				gr_palette_set_gamma(items[citem].value);
+#ifdef RT_DX12
+			// Picking a pack (or toggling Use Custom Textures) shows that pack's profile right away.
+			if (citem == opt_gr_customtextures ||
+				(gr_opt_texpack >= 0 && citem >= gr_opt_texpack && citem < gr_opt_texpack + gr_texpack_count))
+				gr_menu_sync_profile(items);
+#endif
 			break;
 
 		case EVENT_NEWMENU_SELECTED:
@@ -1672,6 +2974,11 @@ int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 			if (citem == opt_gr_vrmenu) vr_graphics_config();
 			if (citem == opt_gr_raytracemenu)
 				raytrace_config();
+			if (citem == gr_opt_profilemenu)
+				gr_profile_menu();
+			// Enter on Use Custom Textures, a pack or Render Profile: apply now, stay in the menu.
+			if (citem >= opt_gr_customtextures && citem <= gr_opt_profilemenu)
+				gr_menu_apply(items);
 #endif
 			
 			return 1;		// stay in menu
@@ -1687,14 +2994,24 @@ int graphics_config_menuset(newmenu *menu, d_event *event, void *userdata)
 void graphics_config()
 {
 #ifdef OGL
-	newmenu_item m[16];
+	// +1 headroom for the conditional VSync item (see gr_vsync_supported).
+	newmenu_item m[23]; // +1 FOV
 	int i = 0;
 #elif RT_DX12
-	newmenu_item m[12];
+	// +2 for Use Custom Textures and a spacer, + one radio per texture pack folder.
+	newmenu_item m[17 + GR_MAX_TEXTURE_PACKS + GR_MAX_RENDER_PROFILES];
+	int k;
 #else
-	newmenu_item m[6];
+	// +1 headroom for the conditional VSync item (see gr_vsync_supported).
+	newmenu_item m[7];
 #endif
 	int nitems = 0;
+
+	// Storage for the framerate label and its value. Both must live for as long
+	// as the menu does, because the menu keeps POINTERS to them and dereferences
+	// those later, inside newmenu_do1().
+	char framerate_label[32];
+	char framerate_string[8];
 
 #ifdef OGL
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Texture Filtering:"; nitems++;
@@ -1703,6 +3020,47 @@ void graphics_config()
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Bilinear"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Trilinear"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
 	m[nitems].type = NM_TYPE_RADIO; m[nitems].text = "Anisotropic"; m[nitems].value = 0; m[nitems].group = 0; nitems++;
+	// FOV 90-120, 2 degrees per notch (live: the label and the view follow the slider).
+	snprintf(gr_fov_label, sizeof(gr_fov_label), "FOV: %d", GameCfg.FOV);
+	opt_gr_fov = nitems;
+	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = gr_fov_label; m[nitems].value = (GameCfg.FOV - 90) / 2; m[nitems].min_value = 0; m[nitems].max_value = 15; nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+#endif
+#ifdef RT_DX12
+	// Texture packs: every folder in assets\textures is a pack, layered over the Original textures.
+	// One at a time; nothing is read from a pack folder unless Use Custom Textures is on.
+	opt_gr_customtextures = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Use Custom Textures"; m[nitems].value = GameCfg.UseCustomTextures; nitems++;
+	gr_texpack_count = RT_ListTexturePacks(gr_texture_packs, GR_MAX_TEXTURE_PACKS);
+	gr_opt_texpack = -1;
+	if (gr_texpack_count)
+	{
+		int selected = 0;
+		for (k = 0; k < gr_texpack_count; k++)
+			if (!d_stricmp(gr_texture_packs[k], GameCfg.TexturePack))
+				selected = k;
+		gr_opt_texpack = nitems;
+		for (k = 0; k < gr_texpack_count; k++)
+		{
+			m[nitems].type = NM_TYPE_RADIO; m[nitems].text = gr_texture_packs[k];
+			m[nitems].value = (k == selected); m[nitems].group = 0; nitems++;
+		}
+	}
+	else
+	{
+		m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "(no pack folders in assets\\textures)"; nitems++;
+	}
+	// Render profiles (assets\render_presets), usable with any pack; a pack remembers its last one.
+	// The list opens in its own window (gr_profile_menu) so many profiles don't crowd this menu.
+	gr_set_pending_profile(GameCfg.RenderProfile);
+	gr_opt_profilemenu = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = gr_profile_item_text; nitems++;
+	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
+	snprintf(gr_applied_pack_key, sizeof(gr_applied_pack_key), "%s", gr_texture_pack_key());
+	opt_gr_vrmenu = nitems;
+	m[nitems].type=NM_TYPE_MENU;m[nitems].text="VR Graphics";nitems++;
+	opt_gr_raytracemenu = nitems;
+	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "Raytracing Options"; nitems++;
 	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = ""; nitems++;
 #endif
 	opt_gr_brightness = nitems;
@@ -1711,10 +3069,6 @@ void graphics_config()
 	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "Reticle Options"; nitems++;
 
 #ifdef RT_DX12
-	opt_gr_vrmenu = nitems;
-	m[nitems].type=NM_TYPE_MENU;m[nitems].text="VR Graphics";nitems++;
-	opt_gr_raytracemenu = nitems;
-	m[nitems].type = NM_TYPE_MENU; m[nitems].text = "Raytracing Options"; nitems++;
 	opt_gr_shieldfx = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Shield Effects"; m[nitems].value = PlayerCfg.ShieldEffects; nitems++;
 #endif // RT_DX12
@@ -1722,60 +3076,224 @@ void graphics_config()
 #ifdef OGL
 	opt_gr_alphafx = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Transparency Effects"; m[nitems].value = PlayerCfg.AlphaEffects; nitems++;
-	opt_gr_dynlightcolor = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Colored Dynamic Light"; m[nitems].value = PlayerCfg.DynLightColor; nitems++;
-	opt_gr_vsync = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="VSync"; m[nitems].value = GameCfg.VSync; nitems++;
-	opt_gr_multisample = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="4x multisampling"; m[nitems].value = GameCfg.Multisample; nitems++;
+	opt_gr_shieldfx = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "Shield Effects"; m[nitems].value = PlayerCfg.ShieldEffects; nitems++;
+	opt_gr_dynlightcolor = -1; // hidden from the menu (setting kept in the pilot file)
+// VSync option is shown ONLY when the video backend can genuinely control vsync
+// (see gr_vsync_supported()). On the current SDL 1.2 backend it stays hidden,
+// because that API layer has no way to enable, disable or even query vsync --
+// the setting used to appear unconditionally and silently overrode the Framerate
+// value instead, which is exactly the misleading control this check prevents.
+//
+// A future SDL2 backend returns non-zero and the option appears automatically,
+// wired to a real swap interval.
+	if (gr_vsync_supported())
+	{
+		opt_gr_vsync = nitems;
+		m[nitems].type = NM_TYPE_CHECK;
+		m[nitems].text="VSync";
+		m[nitems].value = GameCfg.VSync;
+		nitems++;
+	}
+	else
+	{
+		// Sentinel, so the read-back below can never index the wrong entry.
+		opt_gr_vsync = -1;
+	}
+	opt_gr_multisample = -1; // hidden from the menu (setting kept in descent.cfg)
+	opt_gr_classicdepth = -1; // hidden from the menu (setting kept in descent.cfg)
+	opt_gr_custommodels = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="3D Models"; m[nitems].value = GameCfg.UseCustomModels; nitems++;
+	opt_gr_customtextures = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="Custom Textures"; m[nitems].value = GameCfg.UseCustomTextures; nitems++;
+	// Off = damped flash everywhere, single player and multiplayer alike.
+	// On  = local choice; in a netgame the host's Advanced "reduced flash"
+	//       setting then decides for everyone (see reduced_flash_wanted()).
+	opt_gr_reducedflash = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="Reduced Flash"; m[nitems].value = GameCfg.ReducedFlash; nitems++;
 #endif
 	opt_gr_fpsindi = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="FPS Counter"; m[nitems].value = GameCfg.FPSIndicator; nitems++;
 
-	opt_gr_disablecockpit = nitems;
-	m[nitems].type = NM_TYPE_CHECK; m[nitems].text="Disable Cockpit View"; m[nitems].value = PlayerCfg.DisableCockpit; nitems++;
+	opt_gr_disablecockpit = -1; // hidden from the menu (setting kept in the pilot file)
 #ifdef OGL
 	m[opt_gr_texfilt+GameCfg.TexFilt].value=1;
 #endif
 
-	m[nitems].type = NM_TYPE_TEXT; m[nitems].text = "Framerate"; nitems++; 
+	// Label states the accepted range so the user does not have to guess. Built
+	// from the same constants the clamps below use (MIN_FRAMERATE_CAP and
+	// MAXIMUM_FPS), so the text can never drift out of step with the values that
+	// are actually accepted.
+	//
+	// NOTE: this buffer must outlive the menu, because newmenu_do1() is called
+	// further down and dereferences the stored pointer. It therefore has to sit
+	// at function scope, not inside the block below.
+	snprintf(framerate_label, sizeof(framerate_label) - 1, "Framerate (%d-%d)",
+		MIN_FRAMERATE_CAP, MAXIMUM_FPS);
 
-	char framerate_string[5];
-	snprintf(framerate_string,sizeof(char)*4,"%d",PlayerCfg.maxFps);
-	m[nitems].type = NM_TYPE_INPUT; m[nitems].text=framerate_string; m[nitems].text_len=5;  nitems++;
+	m[nitems].type = NM_TYPE_TEXT;
+	m[nitems].text = framerate_label;
+	nitems++; 
+
+	snprintf(framerate_string,sizeof(framerate_string)-1,"%d",PlayerCfg.maxFps);
+	m[nitems].type = NM_TYPE_INPUT; m[nitems].text=framerate_string; m[nitems].text_len=sizeof(framerate_string)-1;  nitems++;
 
 	newmenu_do1( NULL, "Graphics Options", nitems, m, graphics_config_menuset, NULL, 1 );
 
+	// Snapshot the settings that can invalidate the cached GL textures, so the
+	// rebuild below only runs when one of them actually changed. This function
+	// used to call ogl_cache_level_textures() unconditionally on EVERY visit to
+	// the Graphics Options menu, which tears down and re-uploads every texture
+	// and reloads every 3D model even when the player only changed, say,
+	// brightness. Opening the menu then leaving it without touching anything is
+	// now free.
+	int old_texfilt = GameCfg.TexFilt;
+	int old_multisample = GameCfg.Multisample;
+	int old_custommodels = GameCfg.UseCustomModels;
+	int old_customtextures = GameCfg.UseCustomTextures;
+
 #ifdef OGL
-	if (GameCfg.VSync != m[opt_gr_vsync].value || GameCfg.Multisample != m[opt_gr_multisample].value)
-		nm_messagebox( NULL, 1, TXT_OK, "Setting VSync or 4x Multisample\nrequires restart on some systems.");
+	// Only guarded when the backend supports vsync (the VSync item is then
+	// present); otherwise this is purely the multisample notice.
+	if (opt_gr_multisample >= 0 && GameCfg.Multisample != m[opt_gr_multisample].value)
+		nm_messagebox( NULL, 1, TXT_OK,
+			"4x multisample is best used with classical texture rendering.\n"
+			"This option may require a restart.");
 
 	for (i = 0; i <= 3; i++)
 		if (m[i+opt_gr_texfilt].value)
 			GameCfg.TexFilt = i;
 	PlayerCfg.AlphaEffects = m[opt_gr_alphafx].value;
-	PlayerCfg.DynLightColor = m[opt_gr_dynlightcolor].value;
-	GameCfg.VSync = m[opt_gr_vsync].value;
-	GameCfg.Multisample = m[opt_gr_multisample].value;
+	PlayerCfg.ShieldEffects = m[opt_gr_shieldfx].value;
+	if (opt_gr_dynlightcolor >= 0)
+		PlayerCfg.DynLightColor = m[opt_gr_dynlightcolor].value;
+	// The VSync item only exists when the backend supports vsync, so only read it
+	// back in that case. opt_gr_vsync is -1 otherwise (see graphics_config).
+	if (opt_gr_vsync >= 0)
+		GameCfg.VSync = m[opt_gr_vsync].value;
+	if (opt_gr_multisample >= 0)
+		GameCfg.Multisample = m[opt_gr_multisample].value;
+	if (opt_gr_classicdepth >= 0)
+		GameCfg.ClassicDepth = m[opt_gr_classicdepth].value;
+	if (GameCfg.UseCustomModels != m[opt_gr_custommodels].value)
+	{
+		GameCfg.UseCustomModels = m[opt_gr_custommodels].value;
+		if (GameCfg.UseCustomModels)
+			xmodel_load_all();
+		else
+			xmodel_free_all();
+	}
+	GameCfg.UseCustomTextures = m[opt_gr_customtextures].value;
+	GameCfg.ReducedFlash = m[opt_gr_reducedflash].value;
 #endif
 	GameCfg.GammaLevel = m[opt_gr_brightness].value;
 	GameCfg.FPSIndicator = m[opt_gr_fpsindi].value;
-	PlayerCfg.DisableCockpit = m[opt_gr_disablecockpit].value; 
+	if (opt_gr_disablecockpit >= 0)
+		PlayerCfg.DisableCockpit = m[opt_gr_disablecockpit].value;
 #ifdef RT_DX12
 	PlayerCfg.ShieldEffects = m[opt_gr_shieldfx].value;
+	gr_menu_apply(m); // pack + profile (Esc applies on the way out)
 #endif
+
 
 	PlayerCfg.maxFps=atoi(framerate_string);
 
-	if(PlayerCfg.maxFps < 25) {
-		PlayerCfg.maxFps = 25;
-	} else if (PlayerCfg.maxFps > 999) {
-		PlayerCfg.maxFps = 999; 
+	if(PlayerCfg.maxFps < MIN_FRAMERATE_CAP) {
+		PlayerCfg.maxFps = MIN_FRAMERATE_CAP;
+	} else if (PlayerCfg.maxFps > MAXIMUM_FPS) {
+		PlayerCfg.maxFps = MAXIMUM_FPS; 
 	}
 
 #ifdef OGL
-	gr_set_attributes();
-	gr_set_mode(Game_screen_mode);
+	// Only rebuild the texture cache when something that affects it changed.
+	// Toggling Custom Textures is the slowest case (it re-reads the custom
+	// texture override tables), so tell the player what is happening rather
+	// than leaving the screen frozen with no feedback.
+	{
+		int texfilt_dirty     = (GameCfg.TexFilt != old_texfilt);
+		int multisample_dirty = (GameCfg.Multisample != old_multisample);
+		int models_dirty      = (GameCfg.UseCustomModels != old_custommodels);
+		int ctex_dirty        = (GameCfg.UseCustomTextures != old_customtextures);
+
+		if (texfilt_dirty || multisample_dirty || models_dirty || ctex_dirty)
+		{
+			// When ONLY custom textures changed, take the cheap route: drop the
+			// PNG entries and let them reload lazily as they are drawn. That
+			// avoids re-uploading every bitmap in the game plus every 3D model,
+			// which is what made this toggle feel like a long freeze.
+			//
+			// When ONLY 3D models changed, touch nothing but the models: the
+			// ASE parse/free already happened above via xmodel_load_all() /
+			// xmodel_free_all(), and each model's own textures GL-upload lazily
+			// on first draw (see xmodel_show_at). This keeps the models toggle
+			// from re-paging GameBitmaps, which belongs to Custom Textures only.
+			//
+			// Anything else (filtering, multisample) genuinely needs the
+			// full rebuild, because those settings are baked into every texture
+			// that is already resident.
+			int only_ctex = ctex_dirty && !texfilt_dirty && !multisample_dirty && !models_dirty;
+			int only_models = models_dirty && !texfilt_dirty && !multisample_dirty && !ctex_dirty;
+
+			if (only_ctex)
+			{
+				if (GameCfg.UseCustomTextures)
+				{
+					// Re-TICK (ON): stale plain-bitmap GL handles from the OFF state
+					// would make ogl_loadbmtexture_f() early-exit ("already loaded")
+					// and never re-ask for the PNG. So invalidate ALL handles via
+					// gr_set_attributes() + gr_set_mode(), re-read the level's
+					// override tables, then walk EVERY bitmap (level + HUD, weapons,
+					// projectiles, explosions, powerups, robots) so each one checks
+					// for its "<name>.png" override again. One-time hitch, correct.
+					show_boxed_message("Applying Texture Settings...", 0);
+
+					gr_set_attributes();
+					gr_set_mode(Game_screen_mode);
+
+					if (Game_wind && Current_level_num != 0)
+					{
+						char *level_file = get_level_file(Current_level_num);
+
+						if (level_file)
+						{
+							load_custom_data(level_file);
+						}
+					}
+
+					if (Game_wind)
+						ogl_cache_level_textures();
+				}
+				else
+				{
+					// UN-TICK (OFF): plain bitmaps are already resident, so just
+					// drop the PNG entries and let them fall back lazily. Fast.
+					show_boxed_message("Applying Texture Settings...", 0);
+
+					if (Game_wind)
+						ogl_recache_custom_textures();
+				}
+			}
+			else if (only_models)
+			{
+				// Models-only change: no bitmap or full-cache work. ASE data was
+				// already loaded/freed above; GL textures self-populate on next
+				// draw via xmodel_show_at -> xmodel_load_gl. Popup names the
+				// toggle so the player gets feedback for the (usually fast) op.
+				show_boxed_message("Applying Model Settings...", 0);
+			}
+			else
+			{
+				// Draw and FLIP the message before the blocking work starts, so it
+				// is actually visible during the pause instead of appearing after.
+				show_boxed_message("Applying Texture Settings...", 0);
+
+				gr_set_attributes();
+				gr_set_mode(Game_screen_mode);
+				if (Game_wind)
+					ogl_cache_level_textures();
+			}
+		}
+	}
 #endif
 }
 
@@ -2063,7 +3581,7 @@ static int select_file_recursive(char *title, const char *orig_path, const char 
 
 #endif
 
-int opt_sm_digivol = -1, opt_sm_musicvol = -1, opt_sm_revstereo = -1, opt_sm_mtype0 = -1, opt_sm_mtype1 = -1, opt_sm_mtype2 = -1, opt_sm_mtype3 = -1, opt_sm_redbook_playorder = -1, opt_sm_mtype3_lmpath = -1, opt_sm_mtype3_lmplayorder1 = -1, opt_sm_mtype3_lmplayorder2 = -1, opt_sm_mtype3_lmplayorder3 = -1, opt_sm_cm_mtype3_file1_b = -1, opt_sm_cm_mtype3_file1 = -1, opt_sm_cm_mtype3_file2_b = -1, opt_sm_cm_mtype3_file2 = -1, opt_sm_cm_mtype3_file3_b = -1, opt_sm_cm_mtype3_file3 = -1, opt_sm_cm_mtype3_file4_b = -1, opt_sm_cm_mtype3_file4 = -1, opt_sm_cm_mtype3_file5_b = -1, opt_sm_cm_mtype3_file5 = -1;
+int opt_sm_digivol = -1, opt_sm_musicvol = -1, opt_sm_hdsounds = -1, opt_sm_revstereo = -1, opt_sm_mtype0 = -1, opt_sm_mtype1 = -1, opt_sm_mtype2 = -1, opt_sm_mtype3 = -1, opt_sm_redbook_playorder = -1, opt_sm_mtype3_lmpath = -1, opt_sm_mtype3_lmplayorder1 = -1, opt_sm_mtype3_lmplayorder2 = -1, opt_sm_mtype3_lmplayorder3 = -1, opt_sm_cm_mtype3_file1_b = -1, opt_sm_cm_mtype3_file1 = -1, opt_sm_cm_mtype3_file2_b = -1, opt_sm_cm_mtype3_file2 = -1, opt_sm_cm_mtype3_file3_b = -1, opt_sm_cm_mtype3_file3 = -1, opt_sm_cm_mtype3_file4_b = -1, opt_sm_cm_mtype3_file4 = -1, opt_sm_cm_mtype3_file5_b = -1, opt_sm_cm_mtype3_file5 = -1;
 
 void set_extmusic_volume(int volume);
 
@@ -2098,6 +3616,12 @@ int sound_menuset(newmenu *menu, d_event *event, void *userdata)
 			{
 				GameCfg.MusicVolume = items[citem].value;
 				songs_set_volume(GameCfg.MusicVolume);
+			}
+			else if (citem == opt_sm_hdsounds)
+			{
+				GameCfg.HDSounds = items[citem].value;
+				hd_sounds_set(GameCfg.HDSounds);
+				digi_play_sample_once( SOUND_LASER_FIRED, F1_0 ); // hear the difference
 			}
 			else if (citem == opt_sm_revstereo)
 			{
@@ -2221,12 +3745,12 @@ int sound_menuset(newmenu *menu, d_event *event, void *userdata)
 }
 
 #ifdef USE_SDLMIXER
-#define SOUND_MENU_NITEMS 33
+#define SOUND_MENU_NITEMS 34
 #else
 #ifdef _WIN32
-#define SOUND_MENU_NITEMS 11
+#define SOUND_MENU_NITEMS 12
 #else
-#define SOUND_MENU_NITEMS 10
+#define SOUND_MENU_NITEMS 11
 #endif
 #endif
 
@@ -2250,6 +3774,9 @@ void do_sound_menu()
 
 	opt_sm_musicvol = nitems;
 	m[nitems].type = NM_TYPE_SLIDER; m[nitems].text = "music volume"; m[nitems].value = GameCfg.MusicVolume; m[nitems].min_value = 0; m[nitems++].max_value = 8;
+
+	opt_sm_hdsounds = nitems;
+	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = "D2 Sound Occlusion"; m[nitems++].value = GameCfg.HDSounds;
 
 	opt_sm_revstereo = nitems;
 	m[nitems].type = NM_TYPE_CHECK; m[nitems].text = TXT_REVERSE_STEREO; m[nitems++].value = GameCfg.ReverseStereo;
@@ -2364,163 +3891,519 @@ void do_sound_menu()
 
 int menu_misc_options_handler ( newmenu *menu, d_event *event, void *userdata );
 
-void print_ship_color(char* color_string, int color_value) {
+void get_color_name(char* color_name, int color_name_length, int color_value, int use_alternate_colors)
+{
+	switch (color_value) {
+		case 0:  snprintf(color_name, color_name_length, "%s", "Blue"); break;
+		case 1:  snprintf(color_name, color_name_length, "%s", "Red"); break;
+		case 2:  snprintf(color_name, color_name_length, "%s", "Green"); break;
+		case 3:  snprintf(color_name, color_name_length, "%s", "Pink"); break;
+		case 4:  snprintf(color_name, color_name_length, "%s", "Orange"); break;
+		case 5:
+			if (use_alternate_colors)
+				snprintf(color_name, color_name_length, "%s", "Purple");
+			else
+				snprintf(color_name, color_name_length, "%s", "Tan");
+			break;
+		case 6:
+			if (use_alternate_colors)
+				snprintf(color_name, color_name_length, "%s", "White");
+			else
+				snprintf(color_name, color_name_length, "%s", "Mint");
+			break;
+		case 7:  snprintf(color_name, color_name_length, "%s", "Yellow"); break;
+		default: snprintf(color_name, color_name_length, "%s", "???");
+	}
+}
+
+void print_ship_color(char* color_string, int color_string_length, int color_value)
+{
 	char color[10];
-	switch(color_value) {
-		case 0:  sprintf(color, "%s", "Blue"); break;
-		case 1:  sprintf(color, "%s", "Red"); break;
-		case 2:  sprintf(color, "%s", "Green"); break;
-		case 3:  sprintf(color, "%s", "Pink"); break;
-		case 4:  sprintf(color, "%s", "Orange"); break;
-		case 5:  sprintf(color, "%s", "Purple"); break;
-		case 6:  sprintf(color, "%s", "White"); break;
-		case 7:  sprintf(color, "%s", "Yellow"); break;
-		case 8:  sprintf(color, "%s", "None"); break;
-		default: sprintf(color, "%s", "???"); 
-	}
+	if (color_value == 8)
+		snprintf(color, SDL_arraysize(color), "%s", "Default");
+	else
+		get_color_name(color, SDL_arraysize(color), color_value, 1);
 
-	sprintf( color_string, "Wing Color: %s", color);
+	snprintf(color_string, color_string_length, "Wing Color: %s", color);
 }
 
-void print_missile_color(char* color_string, int color_value) {
+void print_missile_color(char* color_string, int color_string_length, int color_value)
+{
 	char color[11];
-	switch(color_value) {
-		case 0:  sprintf(color, "%s", "Blue"); break;
-		case 1:  sprintf(color, "%s", "Red"); break;
-		case 2:  sprintf(color, "%s", "Green"); break;
-		case 3:  sprintf(color, "%s", "Pink"); break;
-		case 4:  sprintf(color, "%s", "Orange"); break;
-		case 5:  sprintf(color, "%s", "Purple"); break;
-		case 6:  sprintf(color, "%s", "White"); break;
-		case 7:  sprintf(color, "%s", "Yellow"); break;
-		case 8:  sprintf(color, "%s", "Match Ship"); break;
-		default: sprintf(color, "%s", "???"); 
-	}
+	if (color_value == 8)
+		snprintf(color, SDL_arraysize(color), "%s", "Match Ship");
+	else
+		get_color_name(color, SDL_arraysize(color), color_value, 1);
 
-	sprintf( color_string, "Missiles/Guns: %s", color);
+	snprintf(color_string, color_string_length, "Missiles/Guns: %s", color);
 }
+
+void print_my_team_color(char* color_string, int color_string_length, int color_value)
+{
+	char color[10];
+	if (color_value == 8)
+		snprintf(color, SDL_arraysize(color), "%s", "Default");
+	else
+		get_color_name(color, SDL_arraysize(color), color_value, 1);
+
+	snprintf(color_string, color_string_length, "My Team: %s", color);
+}
+
+void print_other_team_color(char* color_string, int color_string_length, int color_value)
+{
+	char color[10];
+	if (color_value == 8)
+		snprintf(color, SDL_arraysize(color), "%s", "Default");
+	else
+		get_color_name(color, SDL_arraysize(color), color_value, 1);
+
+	snprintf(color_string, color_string_length, "Other Team: %s", color);
+}
+
+struct misc_menu_data {
+	char preferred_color[30];
+	char missile_color[30];
+	char my_team_color[30];
+	char other_team_color[30];
+};
 
 void do_misc_menu()
 {
-	newmenu_item m[17];
+	newmenu_item m[40];
 	int i = 0;
+	struct misc_menu_data misc_menu_data;
 
 	do {
 		ADD_CHECK(0, "Ship auto-leveling", PlayerCfg.AutoLeveling);
 		ADD_CHECK(1, "Persistent Debris",PlayerCfg.PersistentDebris);
 		ADD_CHECK(2, "Screenshots w/o HUD",PlayerCfg.PRShot);
-		ADD_CHECK(3, "No redundant pickup messages",PlayerCfg.NoRedundancy);
-		ADD_CHECK(4, "Show Player chat only (Multi)",PlayerCfg.MultiMessages);
-		ADD_CHECK(5, "No Rankings (Multi)",PlayerCfg.NoRankings);
-		ADD_CHECK(6, "Show D2-style Prox. Bomb Gauge",PlayerCfg.BombGauge);
-		ADD_CHECK(7, "Free Flight controls in Automap",PlayerCfg.AutomapFreeFlight);
-		ADD_CHECK(8, "No Weapon Autoselect when firing",PlayerCfg.NoFireAutoselect);		
-		ADD_CHECK(9, "Autoselect after firing",PlayerCfg.SelectAfterFire);
-		ADD_CHECK(10, "Only Cycle Autoselect Weapons",PlayerCfg.CycleAutoselectOnly);		
-		ADD_CHECK(11, "Ammo Warnings",PlayerCfg.VulcanAmmoWarnings);
-		ADD_CHECK(12, "Shield Warnings",PlayerCfg.ShieldWarnings);
-		ADD_CHECK(13, "Automatically Start Demos",PlayerCfg.AutoDemo);
+
+		// IGT/RTA speedrun timer readout on the HUD. Defaults on; the clocks
+		// keep accumulating underneath either way, this only controls
+		// visibility, so toggling it off and on again does not lose the time.
+		ADD_CHECK(3, "Show IGT and RTA Speed Run Timers", PlayerCfg.ShowSpeedrunTimers);
+
+		// Velocity/rotation HUD readout. Gated on PlayerCfg.ShowVelocityMeter;
+		// the values are recorded to demos regardless, this only controls
+		// whether the readout is drawn.
+		ADD_CHECK(4, "Show Velocity and Rotation", PlayerCfg.ShowVelocityMeter);
+
+		// Blank spacer, so the toggles above do not visually merge into the
+		// "Demo Recording Indicator:" block below it.
+		m[5].type = NM_TYPE_TEXT;
+		m[5].text = "";
+
+		m[6].type = NM_TYPE_TEXT;
+		m[6].text = "Demo Recording Indicator:";
+
+		m[7].type = NM_TYPE_RADIO;
+		m[7].text = "Full Text";
+		m[7].group = 1;
+		m[7].value = (PlayerCfg.DemoRecordingIndicator == 0);
 		
-		char preferred_color[30];
-		print_ship_color(preferred_color, PlayerCfg.ShipColor); 
-		m[14].type = NM_TYPE_SLIDER; 
-		m[14].value= PlayerCfg.ShipColor; 
-		m[14].text= preferred_color; 
-		m[14].min_value=0; 
-		m[14].max_value=8; 
+		m[8].type = NM_TYPE_RADIO;
+		m[8].text = "Recording Icon";
+		m[8].group = 1;
+		m[8].value = (PlayerCfg.DemoRecordingIndicator == 1);
 
-		char missile_color[30];
-		print_missile_color(missile_color, PlayerCfg.MissileColor); 
-		m[15].type = NM_TYPE_SLIDER; 
-		m[15].value= PlayerCfg.MissileColor; 
-		m[15].text = missile_color; 
-		m[15].min_value=0; 
-		m[15].max_value=8; 		
+		m[9].type = NM_TYPE_RADIO;
+		m[9].text = "None";
+		m[9].group = 1;
+		m[9].value = (PlayerCfg.DemoRecordingIndicator == 2);
 
-		ADD_CHECK(16, "Show Custom Ship Colors", PlayerCfg.ShowCustomColors);
+		m[10].type = NM_TYPE_TEXT;
+		m[10].text = "";
 
-		i = newmenu_do1( NULL, "Misc Options", sizeof(m)/sizeof(*m), m, menu_misc_options_handler, NULL, i );
+		m[11].type = NM_TYPE_TEXT;
+		m[11].text = "Automatically Start Demos:";
+
+		ADD_CHECK(11, "Single-Player", PlayerCfg.AutoDemoSp);
+		ADD_CHECK(12, "Multiplayer", PlayerCfg.AutoDemoMp);
+		ADD_CHECK(13, "Silent (Don't Show Prompts)", PlayerCfg.AutoDemoHideUi);
+
+		// Slots 14 and 28 are never populated (upstream skips them). Initialize
+		// them as blank text rather than leaving newmenu_do1() to walk
+		// uninitialized stack for a .type and .text it will dereference.
+		m[14].type = NM_TYPE_TEXT;
+		m[14].text = "";
+
+		m[15].type = NM_TYPE_TEXT;
+		m[15].text = "";
+
+		ADD_CHECK(15, "Suppress HUD Messages (SP)",PlayerCfg.NoRedundancy);
+		ADD_CHECK(16, "Show Player chat only (Multi)",PlayerCfg.MultiMessages);
+		ADD_CHECK(17, "No Rankings (Multi)",PlayerCfg.NoRankings);
+		ADD_CHECK(18, "Show D2-style Prox. Bomb Gauge",PlayerCfg.BombGauge);
+		ADD_CHECK(19, "Free Flight controls in Automap",PlayerCfg.AutomapFreeFlight);
+		ADD_CHECK(20, "No Weapon Autoselect when firing",PlayerCfg.NoFireAutoselect);		
+		ADD_CHECK(21, "Autoselect after firing",PlayerCfg.SelectAfterFire);
+		ADD_CHECK(22, "Only Cycle Autoselect Weapons",PlayerCfg.CycleAutoselectOnly);		
+		ADD_CHECK(23, "Classic No Ammo Autoselect",PlayerCfg.ClassicAutoselectWeapon);
+		ADD_CHECK(24, "Autoselect only once", PlayerCfg.AutoselectOnlyOnce);
+		ADD_CHECK(25, "Ammo Warnings",PlayerCfg.VulcanAmmoWarnings);
+		ADD_CHECK(26, "Shield Warnings",PlayerCfg.ShieldWarnings);
+		ADD_CHECK(27, "No Player Chat Sound",PlayerCfg.NoChatSound);
+		ADD_CHECK(28, "Show Observer Messages",PlayerCfg.ShowObsMessages);
+
+		ADD_CHECK(29, "Vulcan Becomes Gauss (SP)", PlayerCfg.SPGauss); // takes effect at the next level start
+
+		m[30].type = NM_TYPE_TEXT;
+		m[30].text = "";
+
+		m[31].type = NM_TYPE_TEXT;
+		m[31].text = "My Ship Colors:";
+
+		print_ship_color(misc_menu_data.preferred_color, SDL_arraysize(misc_menu_data.preferred_color),
+			PlayerCfg.ShipColor);
+		m[32].type = NM_TYPE_SLIDER;
+		m[32].value = PlayerCfg.ShipColor;
+		m[32].text = misc_menu_data.preferred_color;
+		m[32].min_value = 0;
+		m[32].max_value = 8;
+
+		print_missile_color(misc_menu_data.missile_color, SDL_arraysize(misc_menu_data.missile_color),
+			PlayerCfg.MissileColor);
+		m[33].type = NM_TYPE_SLIDER;
+		m[33].value = PlayerCfg.MissileColor;
+		m[33].text = misc_menu_data.missile_color;
+		m[33].min_value = 0;
+		m[33].max_value = 8;
+
+		ADD_CHECK(34, "Show Custom Ship Colors", PlayerCfg.ShowCustomColors);
+
+		m[35].type = NM_TYPE_TEXT;
+		m[35].text = "";
+
+		m[36].type = NM_TYPE_TEXT;
+		m[36].text = "Team Colors:";
+
+		print_my_team_color(misc_menu_data.my_team_color, SDL_arraysize(misc_menu_data.my_team_color),
+			PlayerCfg.MyTeamColor);
+		m[37].type = NM_TYPE_SLIDER;
+		m[37].value = PlayerCfg.MyTeamColor;
+		m[37].text = misc_menu_data.my_team_color;
+		m[37].min_value = 0;
+		m[37].max_value = 8;
+
+		print_other_team_color(misc_menu_data.other_team_color, SDL_arraysize(misc_menu_data.other_team_color),
+			PlayerCfg.OtherTeamColor);
+		m[38].type = NM_TYPE_SLIDER;
+		m[38].value = PlayerCfg.OtherTeamColor;
+		m[38].text = misc_menu_data.other_team_color;
+		m[38].min_value = 0;
+		m[38].max_value = 8;
+
+		if (PlayerCfg.MyTeamColor == 8 && PlayerCfg.OtherTeamColor == 8) {
+			// If we're not setting explicit team colors, we don't override what the game host picked
+			m[39].type = NM_TYPE_TEXT;
+			m[39].text = "Ignore Per-Game Team Colors (N/A)";
+		} else {
+			m[39].type = NM_TYPE_CHECK;
+			m[39].text = "Ignore Per-Game Team Colors";
+		}
+		m[39].value = PlayerCfg.PreferMyTeamColors;
+
+		i = newmenu_do1(NULL, "Misc Options", SDL_arraysize(m), m, menu_misc_options_handler, &misc_menu_data, i);
 
 		PlayerCfg.AutoLeveling			= m[0].value;
 		PlayerCfg.PersistentDebris		= m[1].value;
 		PlayerCfg.PRShot 			= m[2].value;
-		PlayerCfg.NoRedundancy 			= m[3].value;
-		PlayerCfg.MultiMessages 		= m[4].value;
-		PlayerCfg.NoRankings 			= m[5].value;
-		PlayerCfg.BombGauge 			= m[6].value;
-		PlayerCfg.AutomapFreeFlight		= m[7].value;
-		PlayerCfg.NoFireAutoselect		= m[8].value;
-		PlayerCfg.SelectAfterFire       = m[9].value;  if(PlayerCfg.SelectAfterFire) { PlayerCfg.NoFireAutoselect = 1; }
-		PlayerCfg.CycleAutoselectOnly		= m[10].value;
-		PlayerCfg.VulcanAmmoWarnings = m[11].value; 
-		PlayerCfg.ShieldWarnings = m[12].value; 
-		PlayerCfg.AutoDemo = m[13].value;
-		PlayerCfg.ShowCustomColors = m[16].value;
-		//PlayerCfg.QuietPlasma = m[13].value; 
+		PlayerCfg.ShowSpeedrunTimers	= m[3].value;
+		PlayerCfg.ShowVelocityMeter	= m[4].value;
+		if (m[7].value) {
+			PlayerCfg.DemoRecordingIndicator = 0;
+		} else if (m[8].value) {
+			PlayerCfg.DemoRecordingIndicator = 1;
+		} else if (m[9].value) {
+			PlayerCfg.DemoRecordingIndicator = 2;
+		}
+		PlayerCfg.AutoDemoSp			= m[11].value;
+		PlayerCfg.AutoDemoMp			= m[12].value;
+		PlayerCfg.AutoDemoHideUi		= m[13].value;
+		PlayerCfg.NoRedundancy 			= m[15].value;
+		PlayerCfg.MultiMessages 		= m[16].value;
+		PlayerCfg.NoRankings 			= m[17].value;
+		PlayerCfg.BombGauge 			= m[18].value;
+		PlayerCfg.AutomapFreeFlight		= m[19].value;
+		PlayerCfg.NoFireAutoselect		= m[20].value;
+		PlayerCfg.SelectAfterFire		= m[21].value;  if(PlayerCfg.SelectAfterFire) { PlayerCfg.NoFireAutoselect = 1; }
+		PlayerCfg.CycleAutoselectOnly		= m[22].value;
+		PlayerCfg.ClassicAutoselectWeapon = m[23].value;
+		PlayerCfg.AutoselectOnlyOnce = m[24].value;
+		PlayerCfg.VulcanAmmoWarnings = m[25].value;
+		PlayerCfg.ShieldWarnings = m[26].value;
+		PlayerCfg.NoChatSound = m[27].value;
+		PlayerCfg.ShowObsMessages = m[28].value;
+		PlayerCfg.SPGauss = m[29].value;
+		PlayerCfg.ShowCustomColors = m[34].value;
+		PlayerCfg.PreferMyTeamColors = (PlayerCfg.MyTeamColor == 8 && PlayerCfg.OtherTeamColor == 8) ? 0 : m[39].value;
 
 	} while( i>-1 );
 
+	// Update team colors if they were changed during a game
+	if ((Game_mode & GM_TEAM) && (Network_status == NETSTAT_PLAYING)) {
+		for (int i = 0; i < N_players; i++)
+			if (Players[i].connected)
+				multi_reset_object_texture(&Objects[Players[i].objnum]);
+	}
 }
 
-int menu_misc_options_handler ( newmenu *menu, d_event *event, void *userdata )
+int menu_misc_options_handler(newmenu* menu, d_event* event, void* userdata)
 {
-	
 	newmenu_item *menus = newmenu_get_items(menu);
 	int citem = newmenu_get_citem(menu);
+	struct misc_menu_data* menu_data = (struct misc_menu_data*)userdata;
 	
-	if (event->type == EVENT_NEWMENU_CHANGED)
-	{
-		if (citem == 14) {
-			PlayerCfg.ShipColor = menus[14].value;
-			print_ship_color(menus[14].text, PlayerCfg.ShipColor);			
-		} else if (citem == 15) {
-			PlayerCfg.MissileColor = menus[15].value;
-			print_missile_color(menus[15].text, PlayerCfg.MissileColor);			
-		}		
+	if (event->type == EVENT_NEWMENU_CHANGED) {
+		if (citem == 32) {
+			PlayerCfg.ShipColor = menus[citem].value;
+			print_ship_color(menu_data->preferred_color, SDL_arraysize(menu_data->preferred_color),
+				PlayerCfg.ShipColor);
+		} else if (citem == 33) {
+			PlayerCfg.MissileColor = menus[citem].value;
+			print_missile_color(menu_data->missile_color, SDL_arraysize(menu_data->missile_color),
+				PlayerCfg.MissileColor);
+		} else if (citem == 37) {
+			PlayerCfg.MyTeamColor = menus[citem].value;
+			print_my_team_color(menu_data->my_team_color, SDL_arraysize(menu_data->my_team_color),
+				PlayerCfg.MyTeamColor);
+		} else if (citem == 38) {
+			PlayerCfg.OtherTeamColor = menus[citem].value;
+			print_other_team_color(menu_data->other_team_color, SDL_arraysize(menu_data->other_team_color),
+				PlayerCfg.OtherTeamColor);
+		}
+
+		if (PlayerCfg.MyTeamColor == 8 && PlayerCfg.OtherTeamColor == 8) {
+			menus[39].type = NM_TYPE_TEXT;
+			menus[39].text = "Ignore Per-Game Team Colors (N/A)";
+		} else {
+			menus[39].type = NM_TYPE_CHECK;
+			menus[39].text = "Ignore Per-Game Team Colors";
+		}
 	}
-	
+
 	return 0;
 }
 
 int menu_obs_options_handler ( newmenu *menu, d_event *event, void *userdata );
+int select_obs_game_mode_handler(listbox* lb, d_event* event, void* userdata);
 
-void do_obs_menu()
+const char* Obs_mode_names[] = { "1v1", "FFA", "Teams", "Coop" };
+struct obs_menu_data
 {
-	newmenu_item m[3];
+	newmenu* menu;
+	int mode;
+};
+#define OBS_MENU_MODE_SWITCHED -2
+#define OBS_MENU_OVERWRITE_MODES -3
+
+void do_obs_menu(void)
+{
+	newmenu_item m[33];
+	struct obs_menu_data obs_menu_data;
+	obs_menu_data.mode = is_observer() ? get_observer_game_mode() : 0;
 	int i = 0;
 
 	do {
-		ADD_CHECK(0, "Fly Fast",          PlayerCfg.ObsTurbo);
-		ADD_CHECK(1, "Show Player Names", PlayerCfg.ObsShowNames);
-		ADD_CHECK(2, "List observers",    PlayerCfg.ObsShowObs);
+		int cmode = obs_menu_data.mode;
 
-		i = newmenu_do1( NULL, "JinX Mode Options", sizeof(m)/sizeof(*m), m, menu_obs_options_handler, NULL, i );
+		char mode_text[80];
+		snprintf(mode_text, SDL_arraysize(mode_text), "Currently configuring: %s",
+			PlayerCfg.ObsShareSettings ? "All" : Obs_mode_names[cmode]);
+		m[0].type = NM_TYPE_TEXT;
+		m[0].text = mode_text;
 
-		PlayerCfg.ObsTurbo			= m[0].value;
-		PlayerCfg.ObsShowNames		= m[1].value;
-		PlayerCfg.ObsShowObs 		= m[2].value;
+		if (PlayerCfg.ObsShareSettings) {
+			m[1].type = NM_TYPE_TEXT;
+			m[1].text = "Switch Game Mode (N/A)";
+		} else {
+			m[1].type = NM_TYPE_MENU;
+			m[1].text = "Switch Game Mode";
+		}
 
-	} while( i>-1 );
+		ADD_CHECK(2, "Share Settings Across Modes", PlayerCfg.ObsShareSettings);
 
+		m[3].type = NM_TYPE_TEXT;
+		m[3].text = "";
+
+		ADD_CHECK(4, "Fly Fast", PlayerCfg.ObsTurbo[cmode]);
+		ADD_CHECK(5, "Show Cockpit in First Person", PlayerCfg.ObsShowCockpit[cmode]);
+
+		m[6].type = NM_TYPE_TEXT;
+		m[6].text = "";
+
+		m[7].type = NM_TYPE_TEXT;
+		m[7].text = "Show on Scoreboard:";
+
+		ADD_CHECK(8, "Shield Text", PlayerCfg.ObsShowScoreboardShieldText[cmode]);
+		ADD_CHECK(9, "Shield Bar", PlayerCfg.ObsShowScoreboardShieldBar[cmode]);
+		ADD_CHECK(10, "Energy and Ammo Bars", PlayerCfg.ObsShowAmmoBars[cmode]);
+		ADD_CHECK(11, "Primary Weapon", PlayerCfg.ObsShowPrimary[cmode]);
+		ADD_CHECK(12, "Secondary Weapon", PlayerCfg.ObsShowSecondary[cmode]);
+
+		m[13].type = NM_TYPE_TEXT;
+		m[13].text = "";
+
+		m[14].type = NM_TYPE_TEXT;
+		m[14].text = "Show on Player:";
+
+		ADD_CHECK(15, "Player Names", PlayerCfg.ObsShowNames[cmode]);
+		ADD_CHECK(16, "Damage Text", PlayerCfg.ObsShowDamage[cmode]);
+		ADD_CHECK(17, "Shield Text", PlayerCfg.ObsShowShieldText[cmode]);
+		ADD_CHECK(18, "Shield Bar", PlayerCfg.ObsShowShieldBar[cmode]);
+
+		m[19].type = NM_TYPE_TEXT;
+		m[19].text = "";
+
+		m[20].type = NM_TYPE_TEXT;
+		m[20].text = "Show Information:";
+
+		ADD_CHECK(21, "Kill Feed", PlayerCfg.ObsShowKillFeed[cmode]);
+		ADD_CHECK(22, "Death Summary", PlayerCfg.ObsShowDeathSummary[cmode]);
+		ADD_CHECK(23, "Streaks and Runs", PlayerCfg.ObsShowStreaks[cmode]);
+		ADD_CHECK(24, "Kills over Time Graph", PlayerCfg.ObsShowKillGraph[cmode]);
+		ADD_CHECK(25, "Damage Breakdown", PlayerCfg.ObsShowBreakdown[cmode]);
+		ADD_CHECK(26, "List of Observers", PlayerCfg.ObsShowObs[cmode]);
+		
+		// Fixed: Reindexed rows 27-32 from your source code to resolve configuration value offset drift
+		ADD_CHECK(27, "Observer Chat", PlayerCfg.ObsChat[cmode]);
+		ADD_CHECK(28, "Player Chat", PlayerCfg.ObsPlayerChat[cmode]);
+		ADD_CHECK(29, "Bomb/Mine Countdowns", PlayerCfg.ObsShowBombTimes[cmode]);
+		ADD_CHECK(30, "Transparent third person ship", PlayerCfg.ObsTransparentThirdPerson[cmode]);
+		ADD_CHECK(31, "Increase third person distance", PlayerCfg.ObsIncreaseThirdPersonDist[cmode]);
+		ADD_CHECK(32, "Hide energy weapon muzzle", PlayerCfg.ObsHideEnergyWeaponMuzzle[cmode]);
+
+		i = newmenu_do1(NULL, "JinX Mode Options", SDL_arraysize(m), m, menu_obs_options_handler, &obs_menu_data, i);
+
+		PlayerCfg.ObsShareSettings = m[2].value;
+		PlayerCfg.ObsTurbo[cmode] = m[4].value;
+		PlayerCfg.ObsShowCockpit[cmode] = m[5].value;
+		PlayerCfg.ObsShowScoreboardShieldText[cmode] = m[8].value;
+		PlayerCfg.ObsShowScoreboardShieldBar[cmode] = m[9].value;
+		PlayerCfg.ObsShowAmmoBars[cmode] = m[10].value;
+		PlayerCfg.ObsShowPrimary[cmode] = m[11].value;
+		PlayerCfg.ObsShowSecondary[cmode] = m[12].value;
+		PlayerCfg.ObsShowNames[cmode] = m[15].value;
+		PlayerCfg.ObsShowDamage[cmode] = m[16].value;
+		PlayerCfg.ObsShowShieldText[cmode] = m[17].value;
+		PlayerCfg.ObsShowShieldBar[cmode] = m[18].value;
+		PlayerCfg.ObsShowKillFeed[cmode] = m[21].value;
+		PlayerCfg.ObsShowDeathSummary[cmode] = m[22].value;
+		PlayerCfg.ObsShowStreaks[cmode] = m[23].value;
+		PlayerCfg.ObsShowKillGraph[cmode] = m[24].value;
+		PlayerCfg.ObsShowBreakdown[cmode] = m[25].value;
+		PlayerCfg.ObsShowObs[cmode] = m[26].value;
+		PlayerCfg.ObsChat[cmode] = m[27].value;
+		PlayerCfg.ObsPlayerChat[cmode] = m[28].value;
+		PlayerCfg.ObsShowBombTimes[cmode] = m[29].value;
+		PlayerCfg.ObsTransparentThirdPerson[cmode] = m[30].value;
+		PlayerCfg.ObsIncreaseThirdPersonDist[cmode] = m[31].value;
+		PlayerCfg.ObsHideEnergyWeaponMuzzle[cmode] = m[32].value;
+
+		if (i == OBS_MENU_OVERWRITE_MODES || PlayerCfg.ObsShareSettings)
+		{
+			for (int j = 0; j < SDL_arraysize(Obs_mode_names); j++)
+			{
+				if (j == cmode)
+					continue;
+
+				PlayerCfg.ObsTurbo[j] = PlayerCfg.ObsTurbo[cmode];
+				PlayerCfg.ObsShowCockpit[j] = PlayerCfg.ObsShowCockpit[cmode];
+				PlayerCfg.ObsShowScoreboardShieldText[j] = PlayerCfg.ObsShowScoreboardShieldText[cmode];
+				PlayerCfg.ObsShowScoreboardShieldBar[j] = PlayerCfg.ObsShowScoreboardShieldBar[cmode];
+				PlayerCfg.ObsShowAmmoBars[j] = PlayerCfg.ObsShowAmmoBars[cmode];
+				PlayerCfg.ObsShowPrimary[j] = PlayerCfg.ObsShowPrimary[cmode];
+				PlayerCfg.ObsShowSecondary[j] = PlayerCfg.ObsShowSecondary[cmode];
+				PlayerCfg.ObsShowNames[j] = PlayerCfg.ObsShowNames[cmode];
+				PlayerCfg.ObsShowDamage[j] = PlayerCfg.ObsShowDamage[cmode];
+				PlayerCfg.ObsShowShieldText[j] = PlayerCfg.ObsShowShieldText[cmode];
+				PlayerCfg.ObsShowShieldBar[j] = PlayerCfg.ObsShowShieldBar[cmode];
+				PlayerCfg.ObsShowKillFeed[j] = PlayerCfg.ObsShowKillFeed[cmode];
+				PlayerCfg.ObsShowDeathSummary[j] = PlayerCfg.ObsShowDeathSummary[cmode];
+				PlayerCfg.ObsShowStreaks[j] = PlayerCfg.ObsShowStreaks[cmode];
+				PlayerCfg.ObsShowKillGraph[j] = PlayerCfg.ObsShowKillGraph[cmode];
+				PlayerCfg.ObsShowBreakdown[j] = PlayerCfg.ObsShowBreakdown[cmode];
+				PlayerCfg.ObsShowObs[j] = PlayerCfg.ObsShowObs[cmode];
+				PlayerCfg.ObsChat[j] = PlayerCfg.ObsChat[cmode];
+				PlayerCfg.ObsPlayerChat[j] = PlayerCfg.ObsPlayerChat[cmode];
+				PlayerCfg.ObsShowBombTimes[j] = PlayerCfg.ObsShowBombTimes[cmode];
+				PlayerCfg.ObsTransparentThirdPerson[j] = PlayerCfg.ObsTransparentThirdPerson[cmode];
+				PlayerCfg.ObsIncreaseThirdPersonDist[j] = PlayerCfg.ObsIncreaseThirdPersonDist[cmode];
+				PlayerCfg.ObsHideEnergyWeaponMuzzle[j] = PlayerCfg.ObsHideEnergyWeaponMuzzle[cmode];
+			}
+		}
+	} while (i == OBS_MENU_MODE_SWITCHED || i == OBS_MENU_OVERWRITE_MODES);
 }
+
 
 int menu_obs_options_handler ( newmenu *menu, d_event *event, void *userdata )
 {
-	/*
-	newmenu_item *menus = newmenu_get_items(menu);
 	int citem = newmenu_get_citem(menu);
-	
-	if (event->type == EVENT_NEWMENU_CHANGED)
+	struct obs_menu_data* obs_menu_data = (struct obs_menu_data*)userdata;
+	obs_menu_data->menu = menu;
+	int cmode = obs_menu_data->mode;
+
+	switch (event->type)
 	{
-		if (citem == 14) {
-			PlayerCfg.ShipColor = menus[14].value;
-			print_ship_color(menus[14].text, PlayerCfg.ShipColor);			
-		} else if (citem == 15) {
-			PlayerCfg.MissileColor = menus[15].value;
-			print_missile_color(menus[15].text, PlayerCfg.MissileColor);			
-		}		
+		case EVENT_NEWMENU_CHANGED:
+			if (citem == 2) {
+				newmenu_item* item = &newmenu_get_items(obs_menu_data->menu)[citem];
+				if (item->value == 1) {
+					// The user enabled sharing settings. Double-check that this is what they want
+					int overwrite = nm_messagebox(NULL, 2, "No", "Yes",
+						"Are you sure you want to\nreplace settings for\n"
+						"all game modes with the\ncurrent settings?");
+					if (overwrite == 1) {
+						newmenu_set_rval(obs_menu_data->menu, OBS_MENU_OVERWRITE_MODES);
+						window_close(newmenu_get_window(obs_menu_data->menu));
+						return 1;
+					} else {
+						// No? Then we switch the checkbox back off again
+						item->value = 0;
+					}
+				} else {
+					// We actually need to run an overwrite here too; if the user changed other
+					// settings before flipping this checkbox, it's going to be confusing if only
+					// the first game mode gets those changes.
+					newmenu_set_rval(obs_menu_data->menu, OBS_MENU_OVERWRITE_MODES);
+					window_close(newmenu_get_window(obs_menu_data->menu));
+					return 1;
+				}
+			}
+			break;
+
+		case EVENT_NEWMENU_SELECTED:
+			if (citem == 1) {
+				newmenu_listbox1("Select Game Mode", SDL_arraysize(Obs_mode_names), (char **)Obs_mode_names,
+					1, cmode, select_obs_game_mode_handler, obs_menu_data);
+				return 1;
+			}
+			break;
+
+		default:
+			break;
 	}
-	*/ 
+
+	return 0;
+}
+
+int select_obs_game_mode_handler(listbox* lb, d_event* event, void* userdata)
+{
+	int citem = listbox_get_citem(lb);
+	struct obs_menu_data* obs_menu_data = (struct obs_menu_data*)userdata;
+
+	switch (event->type)
+	{
+	case EVENT_NEWMENU_SELECTED:
+		obs_menu_data->mode = citem;
+		newmenu_set_rval(obs_menu_data->menu, OBS_MENU_MODE_SWITCHED);
+		window_close(newmenu_get_window(obs_menu_data->menu));
+		break;
+
+	default:
+		break;
+	}
+
 	return 0;
 }
 

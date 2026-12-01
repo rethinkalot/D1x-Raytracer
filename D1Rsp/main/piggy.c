@@ -44,8 +44,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "text.h"
 #include "newmenu.h"
 #include "custom.h"
-#include "robot.h"
-#include "logger.h"
 
 int piggy_is_substitutable_bitmap( char * name, char * subst_name );
 
@@ -89,7 +87,7 @@ ushort GameBitmapXlat[MAX_BITMAP_FILES];
 
 #define DEFAULT_PIGFILE_REGISTERED      "descent.pig"
 
-#define PIGGY_BUFFER_SIZE (4096*1024)
+#define PIGGY_BUFFER_SIZE (2048*1024)
 #define PIGGY_SMALL_BUFFER_SIZE (1400*1024)		// size of buffer when GameArg.SysLowMem is set
 
 int piggy_page_flushed = 0;
@@ -153,12 +151,6 @@ void swap_0_255(grs_bitmap *bmp)
 void piggy_get_bitmap_name( int i, char * name )
 {
 	strncpy( name, AllBitmaps[i].name, 12 );
-	name[12] = 0;
-}
-
-void piggy_get_sound_name( int i, char * name )
-{
-	strncpy( name, AllSounds[i].name, 12 );
 	name[12] = 0;
 }
 
@@ -277,7 +269,6 @@ extern void bm_write_all(PHYSFS_file * fp);
 int properties_init()
 {
 	int sbytes = 0;
-	int sbytescompressed = 0;
 	char temp_name_read[16];
 	char temp_name[16];
 	grs_bitmap temp_bitmap;
@@ -345,7 +336,7 @@ int properties_init()
 	if (Piggy_fp==NULL)
 	{
 		if (!PHYSFSX_exists("BITMAPS.TBL",1) && !PHYSFSX_exists("BITMAPS.BIN",1))
-			RT_LOGF(RT_LOGSERVERITY_HIGH, "Cannot find " DEFAULT_PIGFILE_REGISTERED " or BITMAPS.TBL");
+			Error("Cannot find " DEFAULT_PIGFILE_REGISTERED " or BITMAPS.TBL");
 		return 1;	// need to run gamedata_read_tbl
 	}
 
@@ -464,20 +455,18 @@ int properties_init()
 		memcpy( temp_name_read, sndh.name, 8 );
 		temp_name_read[8] = 0;
 		piggy_register_sound( &temp_sound, temp_name_read, 1 );
-        sbytes += sndh.length;
-		sbytescompressed += sndh.data_length;
+                sbytes += sndh.length;
 	}
 
 	if (!MacPig)
 	{
 		SoundBits = d_malloc( sbytes + 16 );
 		if ( SoundBits == NULL )
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Not enough memory to load DESCENT.PIG sounds\n");
+			Error( "Not enough memory to load DESCENT.PIG sounds\n");
 	}
 
 #if 1	//def EDITOR
-	int sbytesoffset = PCSharePig ? sbytescompressed : sbytes;
-	Piggy_bitmap_cache_size = size - header_size - sbytesoffset + 16 + (MacPig ? N_bitmaps * 16 : 0);
+	Piggy_bitmap_cache_size	= size - header_size - sbytes + 16;
 	Assert( Piggy_bitmap_cache_size > 0 );
 #else
 	Piggy_bitmap_cache_size = PIGGY_BUFFER_SIZE;
@@ -486,7 +475,7 @@ int properties_init()
 #endif
 	BitmapBits = d_malloc( Piggy_bitmap_cache_size );
 	if ( BitmapBits == NULL )
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Not enough memory to load DESCENT.PIG bitmaps\n" );
+		Error( "Not enough memory to load DESCENT.PIG bitmaps\n" );
 	Piggy_bitmap_cache_data = BitmapBits;
 	Piggy_bitmap_cache_next = 0;
 
@@ -522,14 +511,14 @@ void piggy_read_sounds(int pc_shareware)
 
 		if (!array && (PHYSFSX_fsize(DEFAULT_PIGFILE_REGISTERED) == D1_MAC_SHARE_PIGSIZE))
 		{
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Warning: Missing Sounds/sounds.array for Mac data files");
+			con_printf(CON_URGENT,"Warning: Missing Sounds/sounds.array for Mac data files");
 			return;
 		}
 		else if (array)
 		{
 			if (PHYSFS_read(array, Sounds, MAX_SOUNDS, 1) != 1)	// make the 'Sounds' index array match with the sounds we're about to read in
 			{
-				RT_LOGF(RT_LOGSERVERITY_HIGH, "Warning: Can't read Sounds/sounds.array: %s", PHYSFS_getLastError());
+				con_printf(CON_URGENT,"Warning: Can't read Sounds/sounds.array: %s", PHYSFS_getLastError());
 				PHYSFS_close(array);
 				return;
 			}
@@ -548,16 +537,6 @@ void piggy_read_sounds(int pc_shareware)
 
 	ptr = SoundBits;
 	sbytes = 0;
-
-	ubyte is_robot_sound[MAX_SOUND_FILES];
-	memset(is_robot_sound, 0, sizeof(is_robot_sound));
-	for (i=0; i<N_robot_types; i++ ) {
-		is_robot_sound[Sounds[Robot_info[i].see_sound]] = 1;
-		is_robot_sound[Sounds[Robot_info[i].attack_sound]] = 1;
-		if (Robot_info[1].attack_type == 1)
-			is_robot_sound[Sounds[Robot_info[i].claw_sound]] = 1;
-	}
-
 
 	for (i=0; i<Num_sound_files; i++ )
 	{
@@ -594,10 +573,6 @@ void piggy_read_sounds(int pc_shareware)
 #else
 					PHYSFS_read( Piggy_fp, snd->data, snd->length, 1 );
 #endif
-				if (!is_robot_sound[i]) {
-					extern void mixdigi_convert_sound(int i);
-					mixdigi_convert_sound(i);
-				}
 			}
 		}
 	}
@@ -826,8 +801,7 @@ void piggy_dump_all()
 
 	piggy_close_file();
 
-	// TODO watch
-	filename = "descent.pig";
+	filename = SHAREPATH "descent.pig";
 
 	fp = PHYSFSX_openWriteBuffered( filename );
 	Assert( fp!=NULL );
@@ -1089,4 +1063,15 @@ int bitmap_index_read_n(bitmap_index *bi, int n, PHYSFS_file *fp)
 	for (i = 0; i < n; i++)
 		bi[i].index = PHYSFSX_readShort(fp);
 	return i;
+}
+
+char* piggy_game_bitmap_name(grs_bitmap *bmp)
+{
+	if (bmp >= GameBitmaps && bmp < &GameBitmaps[MAX_BITMAP_FILES])
+	{
+		int i = bmp-GameBitmaps; // i = (bmp - GameBitmaps) / sizeof(grs_bitmap);
+		Assert (bmp == &GameBitmaps[i] && i >= 0 && i < MAX_BITMAP_FILES);
+		return AllBitmaps[i].name;
+	}
+	return NULL;
 }

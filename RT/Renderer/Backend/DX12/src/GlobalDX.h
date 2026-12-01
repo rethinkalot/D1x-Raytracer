@@ -37,8 +37,8 @@ namespace RT
 	class CommandQueue;
 
 	constexpr bool     GPU_VALIDATION_ENABLED   = false;
-	constexpr uint32_t BACK_BUFFER_COUNT		= 2;
-    constexpr uint32_t BACK_BUFFER_COUNT_SWAP=BACK_BUFFER_COUNT;
+	constexpr uint32_t BACK_BUFFER_COUNT		= 4;
+	constexpr uint32_t BACK_BUFFER_COUNT_SWAP   = 2;
 	constexpr uint32_t MAX_INSTANCES			= 1000;
 	constexpr uint32_t MAX_BOTTOM_LEVELS		= 1000;
 	constexpr uint32_t HALTON_SAMPLE_COUNT      = 128;
@@ -95,17 +95,11 @@ namespace RT
 		uint32_t primitive_idx;
 		RT_Vec2 barycentrics;
 		float hit_distance;
-#if RT_DISPATCH_RAYS
-		uint32_t a, b;
-#endif
 	};
 
 	struct OcclusionRayPayload
 	{
 		uint32_t visible;
-#if RT_DISPATCH_RAYS
-		uint32_t b, c, d;
-#endif
 	};
 
 	struct ShaderRecord
@@ -274,6 +268,14 @@ namespace RT
 		D3D12GlobalDescriptors_SRV_RT_START = D3D12GlobalDescriptors_SRV_color,
 	};
 
+	struct D3D12RenderTargets
+	{
+#define RT_RENDER_TARGETS_DECLARE_RESOURCES(name, reg, scale_x, scale_y, output_res, type, format) \
+					ID3D12Resource *name;
+
+		RT_RENDER_TARGETS(RT_RENDER_TARGETS_DECLARE_RESOURCES)
+	};
+
 	struct D3D12State
 	{
 		HWND hWnd;
@@ -296,9 +298,6 @@ namespace RT
 		TextureResource  *black_texture;
 		RT_ResourceHandle black_texture_handle;
 
-		TextureResource* gray_texture;
-		RT_ResourceHandle gray_texture_handle;
-
 		TextureResource *default_normal_texture;
 		RT_ResourceHandle pink_checkerboard_texture;
 
@@ -315,6 +314,7 @@ namespace RT
 		DescriptorArena dsv;
 		DescriptorArenaFreelist cbv_srv_uav;
 		DescriptorArena cbv_srv_uav_staging;
+		DescriptorArena cbv_srv_uav_mips;
 
 		IDXGISwapChain4* dxgi_swapchain4;
         uint32_t window_width,window_height;
@@ -448,20 +448,20 @@ namespace RT
 
 		union
 		{
-			struct
-			{
-				#define RT_RENDER_TARGETS_DECLARE_RESOURCES(name, reg, scale_x, scale_y, output_res, type, format) \
-					ID3D12Resource *name;
-
-				RT_RENDER_TARGETS(RT_RENDER_TARGETS_DECLARE_RESOURCES)
-			} rt;
-
+			struct D3D12RenderTargets rt;
 			ID3D12Resource *render_targets[RenderTarget_COUNT];
 		};
+
+		union
+		{
+			struct D3D12RenderTargets rt_blit;
+			ID3D12Resource *render_targets_blit[RenderTarget_COUNT];
+		};
+
 		DXGI_FORMAT render_target_formats[RenderTarget_COUNT];
 
-		DescriptorAllocation color_final_rtv;
-		DescriptorAllocation screenshot_rtv;
+        DescriptorAllocation color_final_rtv;
+        DescriptorAllocation screenshot_rtv;
 		ID3D12Resource *blue_noise_textures[BLUE_NOISE_TEX_COUNT];
         ID3D12Resource* blue_noise_atlas;
 
@@ -487,9 +487,8 @@ namespace RT
 			int freezeframe;
 			
 			bool render_blit;
-
 			int32_t render_segment;
-			bool external;			//are we outside the mine
+			bool external;
 		} scene;
 
 		RingBuffer resource_upload_ring_buffer;
@@ -499,7 +498,6 @@ namespace RT
 	};
 
 	extern D3D12State g_d3d;
-    using D3D12RenderTargets=decltype(g_d3d.rt);
 
 	struct D3D12RasterState
 	{
@@ -512,7 +510,6 @@ namespace RT
 
 		// UI quad rendering
 		ID3D12PipelineState* tri_state;
-		ID3D12PipelineState* hud_state_vr;
 		ID3D12PipelineState* tri_state_srgb;
 		ID3D12RootSignature* tri_root_sig;
 
@@ -540,9 +537,19 @@ namespace RT
 		size_t debug_line_count;
 		RT_RasterLineVertex* debug_line_vertex_buf_ptr;
 
+
 		ID3D12PipelineState* blit_state;
-        ID3D12PipelineState* blit_state_vr;
 		ID3D12RootSignature* blit_root_sig;
+
+		// debug: last blit placement and size (dst coords and scaled draw rect)
+		uint32_t blit_debug_dst_x;
+		uint32_t blit_debug_dst_y;
+		uint32_t blit_debug_dst_w;
+		uint32_t blit_debug_dst_h;
+		float    blit_debug_draw_w;
+		float    blit_debug_draw_h;
+		float    blit_debug_offset_x;
+		float    blit_debug_offset_y;
 	};
 
 	extern D3D12RasterState g_d3d_raster;
@@ -550,23 +557,28 @@ namespace RT
 	// ------------------------------------------------------------------
 	// Helper functions (TODO: refactor and such)
 
-#ifdef D2_ENABLE_OPENVR
+	// Set while recording a VR eye or a cockpit camera view, each of which has
+	// its own scene data. Other passes use the per-swap-slot frame data.
 	extern FrameData* g_vr_frame_override;
-#endif
+	// Set with g_vr_frame_override for a cockpit camera view, so its motion
+	// vectors use that same view's previous frame.
+	extern FrameData* g_vr_prev_frame_override;
 	inline FrameData *CurrentFrameData() 
 	{
-#ifdef D2_ENABLE_OPENVR
 		if (g_vr_frame_override) return g_vr_frame_override;
-#endif
-		return &g_d3d.frame_data[g_d3d.current_back_buffer_index];
+		return &g_d3d.frame_data[g_d3d.current_back_buffer_index + (g_d3d.scene.render_blit ? 2 : 0 )];
 	}
 
 	inline FrameData *PrevFrameData() 
 	{
-		return &g_d3d.frame_data[g_d3d.prev_back_buffer_index];
+		if (g_vr_prev_frame_override) return g_vr_prev_frame_override;
+		return &g_d3d.frame_data[g_d3d.prev_back_buffer_index + (g_d3d.scene.render_blit ? 2 : 0 )];
 	}
 
 	BufferAllocation AllocateFromUploadBuffer(FrameData *frame, size_t size, size_t align = 256);
+	// Creates an independent frame data set with the same buffer layout as
+	// source (VR eyes, cockpit camera views). extra = headroom for per-pass uploads.
+	void AllocateFrameDataLike(FrameData* frame, const FrameData& source, const wchar_t* name, size_t extra);
 
 	template <typename T>
 	inline BufferAllocation CopyIntoUploadBuffer(FrameData *frame, const T *data, size_t count, size_t align = alignof(T))

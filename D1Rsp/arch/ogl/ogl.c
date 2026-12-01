@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <stddef.h>
 #endif
+#include <GL/glew.h>
 #if defined(__APPLE__) && defined(__MACH__)
 #include <OpenGL/gl.h>
 #include <OpenGL/glu.h>
@@ -28,6 +29,7 @@
 #include "3d.h"
 #include "piggy.h"
 #include "../../3d/globvars.h"
+#include "dxxerror.h"
 #include "texmap.h"
 #include "palette.h"
 #include "rle.h"
@@ -42,6 +44,7 @@
 #include "texmerge.h"
 #include "effects.h"
 #include "weapon.h"
+#include "gauss.h"
 #include "powerup.h"
 #include "laser.h"
 #include "player.h"
@@ -52,11 +55,14 @@
 #include "gauges.h"
 #include "playsave.h"
 #include "args.h"
-#include "logger.h"
+#include "xmodel.h"
+#include "cockpit3d.h"
+#include "vr.h"
+#include "oglprog.h"
 
 //change to 1 for lots of spew.
 #if 0
-#define glmprintf(0, a) RT_LOG(RT_LOGSERVERITY_INFO, a)
+#define glmprintf(0,a) con_printf(CON_DEBUG, a)
 #else
 #define glmprintf(a)
 #endif
@@ -70,9 +76,15 @@
 #define sinf(a) sin(a)
 #endif
 
+#define MAX_VERTS 128
+
 unsigned char *ogl_pal=gr_palette;
 
 int last_width=-1,last_height=-1;
+
+// VR eye passes: off-centre frustum (left, right, bottom, top at near = 1).
+int ogl_vr_frustum_active = 0;
+float ogl_vr_frustum[4];
 int GL_TEXTURE_2D_enabled=-1;
 int GL_texclamp_enabled=-1;
 GLfloat ogl_maxanisotropy = 0;
@@ -96,6 +108,8 @@ extern int linedotscale;
 
 ogl_texture ogl_texture_list[OGL_TEXTURE_LIST_SIZE];
 int ogl_texture_list_cur;
+
+static inline float minf(float x, float y) { return x < y ? x : y; }
 
 /* some function prototypes */
 
@@ -190,6 +204,7 @@ void ogl_init_texture(ogl_texture* t, int w, int h, int flags)
 	t->lw = t->w = w;
 	t->h = h;
 	ogl_init_texture_stats(t);
+	t->is_png = 0;
 }
 
 void ogl_reset_texture(ogl_texture* t)
@@ -243,6 +258,43 @@ void ogl_smash_texture_list_internal(void){
 		}
 		ogl_texture_list[i].wrapstate = -1;
 	}
+
+	xmodel_free_gl_all();
+	cockpit3d_free_gl();
+	vrsys_free_gl();
+
+#ifdef OGL_MERGE
+	ogl_done_prog();
+#endif
+}
+
+int ogl_allow_png(void){
+	return GameCfg.UseCustomTextures && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures);
+}
+
+void ogl_smash_png_textures(void){
+	int i;
+	for (i=0;i<OGL_TEXTURE_LIST_SIZE;i++){
+		if (ogl_texture_list[i].handle>0 && ogl_texture_list[i].is_png){
+			glDeleteTextures( 1, &ogl_texture_list[i].handle );
+			ogl_texture_list[i].handle=0;
+		}
+	}
+}
+
+// Cheap path for toggling Custom Textures from the Graphics Options menu.
+//
+// ogl_cache_level_textures() eagerly walks EVERY bitmap and re-uploads it, then
+// reloads every 3D model. That is correct but very slow mid-game, and for a
+// pure custom-texture toggle it is mostly wasted work: only the PNG-backed
+// entries can differ, because the plain bitmap data in GameBitmaps is untouched.
+//
+// So drop just the PNG textures and let ogl_bindbmtex() repopulate them lazily
+// as they are actually drawn (see ogl_bindbmtex, which reloads any bitmap whose
+// gltexture handle is 0). Textures in view therefore appear within a frame or
+// two, and we never pay to rebuild ones the player is not looking at.
+void ogl_recache_custom_textures(void){
+	ogl_smash_png_textures();
 }
 
 ogl_texture* ogl_get_free_texture(void){
@@ -253,7 +305,7 @@ ogl_texture* ogl_get_free_texture(void){
 		if (++ogl_texture_list_cur>=OGL_TEXTURE_LIST_SIZE)
 			ogl_texture_list_cur=0;
 	}
-	RT_LOG(RT_LOGSERVERITY_HIGH, "OGL: texture list full!\n");
+	Error("OGL: texture list full!\n");
 }
 
 void ogl_texture_stats(void)
@@ -333,174 +385,21 @@ void ogl_texwrap(ogl_texture *gltexture,int state)
 	}
 }
 
-//crude texture precaching
-//handles: powerups, walls, weapons, polymodels, etc.
-//it is done with the horrid do_special_effects kludge so that sides that have to be texmerged and have animated textures will be correctly cached.
-//similarly, with the objects(esp weapons), we could just go through and cache em all instead, but that would get ones that might not even be on the level
-//TODO: doors
-
-int filter_blueship_wing = 0;
-void ogl_cache_polymodel_textures(int model_num)
-{
-	polymodel *po;
-	int i;
-
-	if (model_num < 0)
-		return;
-	po = &Polygon_models[model_num];
-	for (i=0;i<po->n_textures;i++)  {
-		if(model_num == 43 && i == 5) { // wings
-			filter_blueship_wing = 1;
-		} else {
-			filter_blueship_wing = 0;
-		}
-		ogl_loadbmtexture(&GameBitmaps[ObjBitmaps[ObjBitmapPtrs[po->first_texture+i]].index]);
-	}
-}
-
-void ogl_cache_vclip_textures(vclip *vc){
-	int i;
-	for (i=0;i<vc->num_frames;i++){
-		PIGGY_PAGE_IN(vc->frames[i]);
-		ogl_loadbmtexture(&GameBitmaps[vc->frames[i].index]);
-	}
-}
-
-void ogl_cache_vclipn_textures(int i)
-{
-	if (i >= 0 && i < VCLIP_MAXNUM)
-		ogl_cache_vclip_textures(&Vclip[i]);
-}
-
-void ogl_cache_weapon_textures(int weapon_type)
-{
-	weapon_info *w;
-
-	if (weapon_type < 0)
-		return;
-	w = &Weapon_info[weapon_type];
-	ogl_cache_vclipn_textures(w->flash_vclip);
-	ogl_cache_vclipn_textures(w->robot_hit_vclip);
-	ogl_cache_vclipn_textures(w->wall_hit_vclip);
-	if (w->render_type==WEAPON_RENDER_VCLIP)
-		ogl_cache_vclipn_textures(w->weapon_vclip);
-	else if (w->render_type == WEAPON_RENDER_POLYMODEL)
-	{
-		ogl_cache_polymodel_textures(w->model_num);
-		ogl_cache_polymodel_textures(w->model_num_inner);
-	}
-}
-
 void ogl_cache_level_textures(void)
 {
-	int seg,side,i;
-	eclip *ec;
-	short tmap1,tmap2;
-	grs_bitmap *bm,*bm2;
-	struct side *sidep;
-	int max_efx=0,ef;
+	int i;
 	
 	ogl_reset_texture_stats_internal();//loading a new lev should reset textures
-	
-	for (i=0,ec=Effects;i<Num_effects;i++,ec++) {
-		ogl_cache_vclipn_textures(Effects[i].dest_vclip);
-		if ((Effects[i].changing_wall_texture == -1) && (Effects[i].changing_object_texture==-1) )
-			continue;
-		if (ec->vc.num_frames>max_efx)
-			max_efx=ec->vc.num_frames;
-	}
-	glmprintf((0,"max_efx:%i\n",max_efx));
-	for (ef=0;ef<max_efx;ef++){
-		for (i=0,ec=Effects;i<Num_effects;i++,ec++) {
-			if ((Effects[i].changing_wall_texture == -1) && (Effects[i].changing_object_texture==-1) )
-				continue;
-			ec->time_left=-1;
-		}
-		do_special_effects();
 
-		for (seg=0;seg<Num_segments;seg++){
-			for (side=0;side<MAX_SIDES_PER_SEGMENT;side++){
-				sidep=&Segments[seg].sides[side];
-				tmap1=sidep->tmap_num;
-				tmap2=sidep->tmap_num2;
-				if (tmap1<0 || tmap1>=NumTextures){
-					glmprintf((0,"ogl_cache_level_textures %i %i %i %i\n",seg,side,tmap1,NumTextures));
-					//				tmap1=0;
-					continue;
-				}
-				PIGGY_PAGE_IN(Textures[tmap1]);
-				bm = &GameBitmaps[Textures[tmap1].index];
-				if (tmap2 != 0){
-					PIGGY_PAGE_IN(Textures[tmap2&0x3FFF]);
-					bm2 = &GameBitmaps[Textures[tmap2&0x3FFF].index];
-					if (GameArg.DbgAltTexMerge == 0 || (bm2->bm_flags & BM_FLAG_SUPER_TRANSPARENT))
-						bm = texmerge_get_cached_bitmap( tmap1, tmap2 );
-					else {
-						ogl_loadbmtexture(bm2);
-					}
-				}
-				ogl_loadbmtexture(bm);
-			}
-		}
-		glmprintf((0,"finished ef:%i\n",ef));
-	}
-	reset_special_effects();
-	init_special_effects();
-	{
-		// always have lasers, concs, flares.  Always shows player appearance, and at least concs are always available to disappear.
-		ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[LASER_INDEX]);
-		ogl_cache_weapon_textures(Secondary_weapon_to_weapon_info[CONCUSSION_INDEX]);
-		ogl_cache_weapon_textures(FLARE_ID);
-		ogl_cache_vclipn_textures(VCLIP_PLAYER_APPEARANCE);
-		ogl_cache_vclipn_textures(VCLIP_POWERUP_DISAPPEARANCE);
-		ogl_cache_polymodel_textures(Player_ship->model_num);
-		ogl_cache_vclipn_textures(Player_ship->expl_vclip_num);
+	if (!ogl_allow_png())
+		ogl_smash_png_textures();
 
-		for (i=0;i<=Highest_object_index;i++){
-			if(Objects[i].render_type==RT_POWERUP){
-				ogl_cache_vclipn_textures(Objects[i].rtype.vclip_info.vclip_num);
-				switch (Objects[i].id){
-					case POW_VULCAN_WEAPON:
-						ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[VULCAN_INDEX]);
-						break;
-					case POW_SPREADFIRE_WEAPON:
-						ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[SPREADFIRE_INDEX]);
-						break;
-					case POW_PLASMA_WEAPON:
-						ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[PLASMA_INDEX]);
-						break;
-					case POW_FUSION_WEAPON:
-						ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[FUSION_INDEX]);
-						break;
-					case POW_PROXIMITY_WEAPON:
-						ogl_cache_weapon_textures(Secondary_weapon_to_weapon_info[PROXIMITY_INDEX]);
-						break;
-					case POW_HOMING_AMMO_1:
-					case POW_HOMING_AMMO_4:
-						ogl_cache_weapon_textures(Primary_weapon_to_weapon_info[HOMING_INDEX]);
-						break;
-					case POW_SMARTBOMB_WEAPON:
-						ogl_cache_weapon_textures(Secondary_weapon_to_weapon_info[SMART_INDEX]);
-						break;
-					case POW_MEGA_WEAPON:
-						ogl_cache_weapon_textures(Secondary_weapon_to_weapon_info[MEGA_INDEX]);
-						break;
-				}
-			}
-			else if(Objects[i].render_type==RT_POLYOBJ){
-				if (Objects[i].type == OBJ_ROBOT)
-				{
-					ogl_cache_vclipn_textures(Robot_info[Objects[i].id].exp1_vclip_num);
-					ogl_cache_vclipn_textures(Robot_info[Objects[i].id].exp2_vclip_num);
-					ogl_cache_weapon_textures(Robot_info[Objects[i].id].weapon_type);
-				}
-				if (Objects[i].rtype.pobj_info.tmap_override != -1)
-					ogl_loadbmtexture(&GameBitmaps[Textures[Objects[i].rtype.pobj_info.tmap_override].index]);
-				else
-					ogl_cache_polymodel_textures(Objects[i].rtype.pobj_info.model_num);
-			}
-		}
+	for (i = 0; i < Num_bitmap_files; i++) {
+		if (!(GameBitmaps[i].bm_flags & BM_FLAG_PAGED_OUT))
+			ogl_loadbmtexture(&GameBitmaps[i]);
 	}
+
+	xmodel_load_gl_all();
 	glmprintf((0,"finished caching\n"));
 	r_cachedtexcount = r_texcount;
 }
@@ -825,10 +724,10 @@ bool g3_draw_poly(int nv,g3s_point **pointlist)
 {
 	int c, index3, index4;
 	float color_r, color_g, color_b, color_a;
-	GLfloat *vertex_array, *color_array;
+	GLfloat vertex_array[MAX_VERTS * 3], color_array[MAX_VERTS * 4];
 
-	MALLOC(vertex_array, GLfloat, nv*3);
-	MALLOC(color_array, GLfloat, nv*4);
+	if (nv > MAX_VERTS)
+		Error("Too many vertices %d", nv);
 
 	r_polyc++;
 	glEnableClientState(GL_VERTEX_ARRAY);
@@ -862,9 +761,6 @@ bool g3_draw_poly(int nv,g3s_point **pointlist)
 	glDisableClientState(GL_VERTEX_ARRAY);
 	glDisableClientState(GL_COLOR_ARRAY);
 
-	d_free(vertex_array);
-	d_free(color_array);
-
 	return 0;
 }
 
@@ -878,13 +774,18 @@ void draw_tmap_flat(grs_bitmap *bm,int nv,g3s_point **vertlist){
 
 extern void (*tmap_drawer_ptr)(grs_bitmap *bm,int nv,g3s_point **vertlist);
 
+
 /*
  * Everything texturemapped (walls, robots, ship)
  */ 
 bool g3_draw_tmap(int nv,g3s_point **pointlist,g3s_uvl *uvl_list,g3s_lrgb *light_rgb,grs_bitmap *bm)
 {
 	int c, index2, index3, index4;
-	GLfloat *vertex_array, *color_array, *texcoord_array, color_alpha = 1.0;
+	GLfloat vertex_array[MAX_VERTS * 3], color_array[MAX_VERTS * 4], texcoord_array[MAX_VERTS * 2];
+	GLfloat color_alpha = 1.0;
+
+	if (nv > MAX_VERTS)
+		Error("Too many vertices: %d", nv);
 
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
@@ -904,10 +805,6 @@ bool g3_draw_tmap(int nv,g3s_point **pointlist,g3s_uvl *uvl_list,g3s_lrgb *light
 		glmprintf((0,"g3_draw_tmap: unhandled tmap_drawer %p\n",tmap_drawer_ptr));
 		return 0;
 	}
-
-	MALLOC(vertex_array, GLfloat, nv*3);
-	MALLOC(color_array, GLfloat, nv*4);
-	MALLOC(texcoord_array, GLfloat, nv*2);
 
 	for (c=0; c<nv; c++) {
 		index2 = c * 2;
@@ -945,63 +842,83 @@ bool g3_draw_tmap(int nv,g3s_point **pointlist,g3s_uvl *uvl_list,g3s_lrgb *light
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
-	d_free(vertex_array);
-	d_free(color_array);
-	d_free(texcoord_array);
-
 	return 0;
 }
 
 /*
  * Everything texturemapped with secondary texture (walls with secondary texture)
  */
-bool g3_draw_tmap_2(int nv, g3s_point **pointlist, g3s_uvl *uvl_list, g3s_lrgb *light_rgb, grs_bitmap *bmbot, grs_bitmap *bm, int orient)
+bool g3_draw_tmap_2(int nv, g3s_point **pointlist, g3s_uvl *uvl_list, g3s_lrgb *light_rgb, grs_bitmap *bmbot, grs_bitmap *bmovl, int orient)
 {
 	int c, index2, index3, index4;
-	GLfloat *vertex_array, *color_array, *texcoord_array;
+	GLfloat vertex_array[MAX_VERTS * 3], color_array[MAX_VERTS * 4], texcoordovl_array[MAX_VERTS * 2];
+#ifdef OGL_MERGE
+	GLfloat texcoordbot_array[MAX_VERTS * 2];
+	int super = bmovl->bm_flags & BM_FLAG_SUPER_TRANSPARENT;
+#endif
 
-	MALLOC(vertex_array, GLfloat, nv*3);
-	MALLOC(color_array, GLfloat, nv*4);
-	MALLOC(texcoord_array, GLfloat, nv*2);
+	if (nv > MAX_VERTS)
+		Error("Too many vertices: %d", nv);
 
+#ifndef OGL_MERGE
 	g3_draw_tmap(nv,pointlist,uvl_list,light_rgb,bmbot);//draw the bottom texture first.. could be optimized with multitexturing..
 	
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 	
-	r_tpolyc++;
 	OGL_ENABLE(TEXTURE_2D);
-	ogl_bindbmtex(bm);
-	ogl_texwrap(bm->gltexture,GL_REPEAT);
+	ogl_bindbmtex(bmovl);
+	ogl_texwrap(bmovl->gltexture,GL_REPEAT);
+#else
+	ogl_bindbmtex(bmbot);
+	ogl_texwrap(bmbot->gltexture,GL_REPEAT);
+
+	glActiveTexture(GL_TEXTURE1);
+	ogl_bindbmtex(bmovl);
+	ogl_texwrap(bmovl->gltexture,GL_REPEAT);
+
+	if (super) {
+		glActiveTexture(GL_TEXTURE2);
+		OGL_BINDTEXTURE(bmovl->gltexture_mask->handle);
+		ogl_texwrap(bmovl->gltexture_mask,GL_REPEAT);
+	}
+
+	glActiveTexture(GL_TEXTURE0);
+#endif
 	
 	for (c=0; c<nv; c++) {
 		index2 = c * 2;
 		index3 = c * 3;
 		index4 = c * 4;
 		
+#ifdef OGL_MERGE
+		texcoordbot_array[index2]   = f2glf(uvl_list[c].u);
+		texcoordbot_array[index2+1] = f2glf(uvl_list[c].v);
+#endif
+
 		switch(orient){
 			case 1:
-				texcoord_array[index2]   = 1.0-f2glf(uvl_list[c].v);
-				texcoord_array[index2+1] = f2glf(uvl_list[c].u);
+				texcoordovl_array[index2]   = 1.0-f2glf(uvl_list[c].v);
+				texcoordovl_array[index2+1] = f2glf(uvl_list[c].u);
 				break;
 			case 2:
-				texcoord_array[index2]   = 1.0-f2glf(uvl_list[c].u);
-				texcoord_array[index2+1] = 1.0-f2glf(uvl_list[c].v);
+				texcoordovl_array[index2]   = 1.0-f2glf(uvl_list[c].u);
+				texcoordovl_array[index2+1] = 1.0-f2glf(uvl_list[c].v);
 				break;
 			case 3:
-				texcoord_array[index2]   = f2glf(uvl_list[c].v);
-				texcoord_array[index2+1] = 1.0-f2glf(uvl_list[c].u);
+				texcoordovl_array[index2]   = f2glf(uvl_list[c].v);
+				texcoordovl_array[index2+1] = 1.0-f2glf(uvl_list[c].u);
 				break;
 			default:
-				texcoord_array[index2]   = f2glf(uvl_list[c].u);
-				texcoord_array[index2+1] = f2glf(uvl_list[c].v);
+				texcoordovl_array[index2]   = f2glf(uvl_list[c].u);
+				texcoordovl_array[index2+1] = f2glf(uvl_list[c].v);
 				break;
 		}
 		
-		color_array[index4]      = bm->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : f2glf(light_rgb[c].r);
-		color_array[index4+1]    = bm->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : f2glf(light_rgb[c].g);
-		color_array[index4+2]    = bm->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : f2glf(light_rgb[c].b);
+		color_array[index4]      = bmbot->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : minf(1.0, f2glf(light_rgb[c].r));
+		color_array[index4+1]    = bmbot->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : minf(1.0, f2glf(light_rgb[c].g));
+		color_array[index4+2]    = bmbot->bm_flags & BM_FLAG_NO_LIGHTING ? 1.0 : minf(1.0, f2glf(light_rgb[c].b));
 		color_array[index4+3]    = (grd_curcanv->cv_fade_level >= GR_FADE_OFF)?1.0:(1.0 - (float)grd_curcanv->cv_fade_level / ((float)GR_FADE_LEVELS - 1.0));
 		
 		vertex_array[index3]     = f2glf(pointlist[c]->p3_vec.x);
@@ -1009,17 +926,35 @@ bool g3_draw_tmap_2(int nv, g3s_point **pointlist, g3s_uvl *uvl_list, g3s_lrgb *
 		vertex_array[index3+2]   = -f2glf(pointlist[c]->p3_vec.z);
 	}
 	
+#ifndef OGL_MERGE
 	glVertexPointer(3, GL_FLOAT, 0, vertex_array);
 	glColorPointer(4, GL_FLOAT, 0, color_array);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoord_array);  
+	glTexCoordPointer(2, GL_FLOAT, 0, texcoordovl_array);
 	glDrawArrays(GL_TRIANGLE_FAN, 0, nv);
 	glDisableClientState(GL_VERTEX_ARRAY);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+#else
+	glUseProgram(super ? ogl_prog_tex2m : ogl_prog_tex2);
 
-	d_free(vertex_array);
-	d_free(color_array);
-	d_free(texcoord_array);
+	glVertexAttribPointer(OGL_APOS, 3, GL_FLOAT, GL_FALSE, 0, vertex_array);
+	glEnableVertexAttribArray(OGL_APOS);
+	glVertexAttribPointer(OGL_ACOLOR, 4, GL_FLOAT, GL_FALSE, 0, color_array);
+	glEnableVertexAttribArray(OGL_ACOLOR);
+	glVertexAttribPointer(OGL_ATEXCOORD, 2, GL_FLOAT, GL_FALSE, 0, texcoordbot_array);
+	glEnableVertexAttribArray(OGL_ATEXCOORD);
+	glVertexAttribPointer(OGL_ATEXCOORD2, 2, GL_FLOAT, GL_FALSE, 0, texcoordovl_array);
+	glEnableVertexAttribArray(OGL_ATEXCOORD2);
+
+	glDrawArrays(GL_TRIANGLE_FAN, 0, nv);
+
+	glDisableVertexAttribArray(OGL_APOS);
+	glDisableVertexAttribArray(OGL_ACOLOR);
+	glDisableVertexAttribArray(OGL_ATEXCOORD);
+	glDisableVertexAttribArray(OGL_ATEXCOORD2);
+	glUseProgram(0);
+#endif
+	r_tpolyc++;
 
 	return 0;
 }
@@ -1215,6 +1150,10 @@ void ogl_set_blending()
 GLubyte *pixels = NULL;
 
 void ogl_start_frame(void){
+	#ifdef OGL_MERGE
+	GLfloat mat[16];
+	#endif
+
 	r_polyc=0;r_tpolyc=0;r_bitmapc=0;r_ubitbltc=0;r_upixelc=0;
 
 	OGL_VIEWPORT(grd_curcanv->cv_bitmap.bm_x,grd_curcanv->cv_bitmap.bm_y,Canvas_width,Canvas_height);
@@ -1226,12 +1165,15 @@ void ogl_start_frame(void){
 
 	glEnable(GL_ALPHA_TEST);
 	glAlphaFunc(GL_GEQUAL,0.02);
-	glEnable(GL_DEPTH_TEST);
+
+	if (!GameCfg.ClassicDepth || (Game_mode & GM_MULTI))
+		glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LEQUAL);
 
 	glClear(GL_DEPTH_BUFFER_BIT);
+
 	glEnable(GL_CULL_FACE);
-	glCullFace(GL_FRONT);
+	glFrontFace(GL_CW);
 
 	glShadeModel(GL_SMOOTH);
 	glMatrixMode(GL_PROJECTION);
@@ -1239,10 +1181,18 @@ void ogl_start_frame(void){
 #ifdef OGLES
 	perspective(90.0,1.0,0.1,5000.0);   
 #else
-	gluPerspective(90.0,1.0,0.1,5000.0);
+	if (ogl_vr_frustum_active)
+		glFrustum(0.1*ogl_vr_frustum[0], 0.1*ogl_vr_frustum[1], 0.1*ogl_vr_frustum[2], 0.1*ogl_vr_frustum[3], 0.1, 5000.0);
+	else
+		gluPerspective(90.0,1.0,0.1,5000.0);
 #endif
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();//clear matrix
+
+#ifdef OGL_MERGE
+	glGetFloatv(GL_PROJECTION_MATRIX, mat);
+	ogl_prog_set_matrix(mat);
+#endif
 }
 
 void ogl_end_frame(void){
@@ -1258,6 +1208,10 @@ void ogl_end_frame(void){
 	glLoadIdentity();//clear matrix
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_DEPTH_TEST);
+
+#ifdef OGL_MERGE
+	ogl_prog_set_matrix(ogl_mat_ortho);
+#endif
 }
 
 void gr_flip(void)
@@ -1302,6 +1256,7 @@ int pow2ize(int x){
 }
 
 GLubyte *texbuf = NULL;
+static int texbuf_w = 0, texbuf_h = 0; // texbuf size in texels, checked by ogl_filltexbuf
 
 // Allocate the pixel buffers 'pixels' and 'texbuf' based on current screen resolution
 void ogl_init_pixel_buffers(int w, int h)
@@ -1315,10 +1270,14 @@ void ogl_init_pixel_buffers(int w, int h)
 
 	if (texbuf)
 		d_free(texbuf);
-	texbuf = d_malloc(max(w, 1024)*max(h, 256)*4);	// must also fit big font texture
+	// At least 4096x2048 (32 MB), so HD menu art up to 2560x1440 fits at any resolution;
+	// this also fits the big font texture
+	texbuf_w = max(w, 4096);
+	texbuf_h = max(h, 2048);
+	texbuf = d_malloc(texbuf_w*texbuf_h*4);
 
 	if ((pixels == NULL) || (texbuf == NULL))
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Not enough memory for current resolution");
+		Error("Not enough memory for current resolution");
 }
 
 void ogl_close_pixel_buffers(void)
@@ -1331,8 +1290,39 @@ void ogl_filltexbuf(unsigned char *data, GLubyte *texp, int truewidth, int width
 {
 	int x,y,c,i;
 
-	if ((width > max(grd_curscreen->sc_w, 1024)) || (height > max(grd_curscreen->sc_h, 256)))
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Texture is too big: %ix%i", width, height);
+	if (pow2ize(width) > texbuf_w || pow2ize(height) > texbuf_h)
+		Error("Texture is too big: %ix%i", width, height);
+
+	if (data_format) { // true color bitmap?
+		if (width == truewidth && width == twidth) {
+			memcpy(texp, data, data_format * width * height);
+		} else {
+			for (y = 0; y < height; y++) {
+				memcpy(texp + twidth * y * data_format,
+					data + truewidth * y * data_format,
+					width * data_format);
+				if (width < twidth) { // repeat last pixel, clear rest
+					memcpy(texp + (y * twidth + width) * data_format,
+						data + (y * truewidth + width - 1) * data_format,
+						data_format);
+					if (width + 1 < twidth)
+						memset(texp + (y * twidth + width + 1) * data_format,
+							0, (twidth - width - 1) * data_format);
+				}
+			}
+		}
+		if (height < theight) { // repeat last row, clear rest
+			memcpy(texp + height * twidth * data_format,
+				data + (height - 1) * truewidth * data_format,
+				width * data_format);
+			memset(texp + (height * twidth + width) * data_format,
+				0, (twidth - width) * data_format);
+			if (height + 1 < theight)
+				memset(texp + (height + 1) * twidth * data_format,
+					0, (theight - height - 1) * twidth * data_format);
+		}
+		return;
+	}
 
 	i=0;
 	for (y=0;y<theight;y++)
@@ -1342,19 +1332,7 @@ void ogl_filltexbuf(unsigned char *data, GLubyte *texp, int truewidth, int width
 		{
 			if (x<width && y<height)
 			{
-				if (data_format)
-				{
-					int j;
-
-					for (j = 0; j < data_format; ++j)
-						(*(texp++)) = data[i * data_format + j];
-					i++;
-					continue;
-				}
-				else
-				{
-					c = data[i++];
-				}
+				c = data[i++];
 			}
 			else if (x == width && y < height) // end of bitmap reached - fill this pixel with last color to make a clean border when filtering this texture
 			{
@@ -1389,7 +1367,7 @@ void ogl_filltexbuf(unsigned char *data, GLubyte *texp, int truewidth, int width
 						break;
 #endif
 					default:
-						RT_LOG(RT_LOGSERVERITY_HIGH, "ogl_filltexbuf unhandled super-transparent texformat\n");
+						Error("ogl_filltexbuf unhandled super-transparent texformat\n");
 						break;
 				}
 			}
@@ -1421,7 +1399,7 @@ void ogl_filltexbuf(unsigned char *data, GLubyte *texp, int truewidth, int width
 						break;
 #endif
 					default:
-						RT_LOG(RT_LOGSERVERITY_HIGH, "ogl_filltexbuf unknown texformat\n");
+						Error("ogl_filltexbuf unknown texformat\n");
 						break;
 				}
 			}
@@ -1453,7 +1431,7 @@ void ogl_filltexbuf(unsigned char *data, GLubyte *texp, int truewidth, int width
 						break;
 #endif
 					default:
-						RT_LOG(RT_LOGSERVERITY_HIGH, "ogl_filltexbuf unknown texformat\n");
+						Error("ogl_filltexbuf unknown texformat\n");
 						break;
 				}
 			}
@@ -1556,7 +1534,7 @@ void tex_set_size(ogl_texture *tex){
 			break;
 #endif
 		default:
-			RT_LOG(RT_LOGSERVERITY_HIGH, "tex_set_size unknown texformat\n");
+			Error("tex_set_size unknown texformat\n");
 			break;
 	}
 	tex_set_size1(tex,bi,a,w,h);
@@ -1660,19 +1638,52 @@ int ogl_loadtexture (unsigned char *data, int dxo, int dyo, ogl_texture *tex, in
 
 unsigned char decodebuf[1024*1024];
 
-// An unbelievably horrible awful wretched hack
-unsigned char blackpyro_tex1[8] = {60, 59, 31, 31, 31, 31, 23, 60}; 
-unsigned char blackpyro_tex2[8] = {255, 168, 255, 168, 226, 168, 224, 255 }; 
+#ifdef OGL_MERGE
+void ogl_loadpngmask(png_data *pdata, grs_bitmap *bm, int texfilt)
+{
+	unsigned char *mask;
+	int size = pdata->width * pdata->height;
+	unsigned char *buf = pdata->data;
 
-unsigned char whitepyro_tex1[8] = {60, 59, 27, 27, 27, 27, 23, 60}; 
-unsigned char whitepyro_tex2[8] = {255, 144, 255, 144, 226, 144, 224, 255};
+	if (bm->gltexture_mask == NULL)
+		bm->gltexture_mask = ogl_get_free_texture();
+	if (bm->gltexture_mask->handle > 0 &&
+	    (bm->gltexture_mask->w != pdata->width || bm->gltexture_mask->h != pdata->height || !bm->gltexture_mask->is_png))
+		ogl_freetexture(bm->gltexture_mask);
+	if (bm->gltexture_mask->handle <= 0 || bm->gltexture_mask->w != pdata->width ||
+	    bm->gltexture_mask->h != pdata->height || !bm->gltexture_mask->is_png)
+		ogl_init_texture(bm->gltexture_mask, pdata->width, pdata->height, OGL_FLAG_ALPHA);
 
-void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
+	MALLOC(mask, unsigned char, size);
+	if (pdata->paletted)
+		for (int i = 0; i < size; i++)
+			mask[i] = buf[i] == 254 ? 255 : 0;
+	else if (pdata->channels == 4) // d2x-xl hack: #785880 is supertransparency
+		for (int i = 0; i < size; i++)
+			mask[i] = buf[i * 4] == 120 && buf[i * 4 + 1] == 88 && buf[i * 4 + 2] == 128 ? 255 : 0;
+	else
+		for (int i = 0; i < size; i++)
+			mask[i] = buf[i * 3] == 120 && buf[i * 3 + 1] == 88 && buf[i * 3 + 2] == 128 ? 255 : 0;
+	ogl_loadtexture(mask, 0, 0, bm->gltexture_mask, BM_FLAG_TRANSPARENT, 0, texfilt);
+	bm->gltexture_mask->is_png = 1;
+	d_free(mask);
+}
+#endif
+
+void ogl_loadrgbtexture(grs_bitmap *bm, unsigned char *rgb, int texfilt)
+{
+	if (bm->gltexture == NULL)
+		bm->gltexture = ogl_get_free_texture();
+	ogl_init_texture(bm->gltexture, bm->bm_w, bm->bm_h, 0);
+	ogl_loadtexture(rgb, 0, 0, bm->gltexture, bm->bm_flags, 3, texfilt);
+}
+
+void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt, const char *bitmapname)
 {
 	unsigned char *buf;
-#ifdef HAVE_LIBPNG
-	char *bitmapname;
-#endif
+
+	if (!bitmapname)
+		bitmapname = piggy_game_bitmap_name(bm);
 
 	while (bm->bm_parent)
 		bm=bm->bm_parent;
@@ -1680,28 +1691,44 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 		return;
 	buf=bm->bm_data;
 #ifdef HAVE_LIBPNG
-	if ((bitmapname = piggy_game_bitmap_name(bm)))
+	if ((ogl_allow_png() || gauss_png_always(bitmapname)) && bitmapname) // the Gauss art has no PIG fallback
 	{
 		char filename[64];
 		png_data pdata;
 
-		sprintf(filename, "textures/%s.png", bitmapname);
+		sprintf(filename, /*"textures/"*/ "%s.png", bitmapname);
 		if (read_png(filename, &pdata))
 		{
-			RT_LOGF(RT_LOGSERVERITY_INFO, "%s: %ux%ux%i p=%i(%i) c=%i a=%i chans=%i\n", filename, pdata.width, pdata.height, pdata.depth, pdata.paletted, pdata.num_palette, pdata.color, pdata.alpha, pdata.channels);
+			/* con_printf(CON_DEBUG,"%s: %ux%ux%i p=%i(%i) c=%i a=%i chans=%i\n", filename, pdata.width, pdata.height, pdata.depth, pdata.paletted, pdata.num_palette, pdata.color, pdata.alpha, pdata.channels); */
 			if (pdata.depth == 8 && pdata.color)
 			{
 				if (bm->gltexture == NULL)
-					ogl_init_texture(bm->gltexture = ogl_get_free_texture(), pdata.width, pdata.height, flags | ((pdata.alpha || bm->bm_flags & BM_FLAG_TRANSPARENT) ? OGL_FLAG_ALPHA : 0));
-				ogl_loadtexture(pdata.data, 0, 0, bm->gltexture, bm->bm_flags, pdata.paletted ? 0 : pdata.channels, texfilt);
+					bm->gltexture = ogl_get_free_texture();
+				if (bm->gltexture->w != pdata.width || bm->gltexture->h != pdata.height || !bm->gltexture->is_png)
+					ogl_init_texture(bm->gltexture, pdata.width, pdata.height, ((pdata.alpha || bm->bm_flags & BM_FLAG_TRANSPARENT) ? OGL_FLAG_ALPHA : 0));
+				#ifdef OGL_MERGE
+				if (bm->bm_flags & BM_FLAG_SUPER_TRANSPARENT)
+					ogl_loadpngmask(&pdata, bm, texfilt);
+				#endif
+				unsigned char *data = pdata.data;
+				if (pdata.palette) {
+					int size = pdata.width * pdata.height;
+					data = malloc(size * 3);
+					for (int i = 0; i < size; i++)
+						memcpy(&data[i * 3], &pdata.palette[pdata.data[i] * 3], 3);
+					free(pdata.data);
+					pdata.data = data;
+				}
+				ogl_loadtexture(pdata.data, 0, 0, bm->gltexture, bm->bm_flags, pdata.paletted ? 3 : pdata.channels, texfilt);
 				free(pdata.data);
 				if (pdata.palette)
 					free(pdata.palette);
+				bm->gltexture->is_png = 1;
 				return;
 			}
 			else
 			{
-				RT_LOGF(RT_LOGSERVERITY_INFO, "%s: unsupported texture format: must be rgb, rgba, or paletted, and depth 8\n", filename);
+				con_printf(CON_DEBUG,"%s: unsupported texture format: must be rgb, rgba, or paletted, and depth 8\n", filename);
 				free(pdata.data);
 				if (pdata.palette)
 					free(pdata.palette);
@@ -1715,11 +1742,8 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 	else {
 		if (bm->gltexture->handle>0)
 			return;
-		if (bm->gltexture->w==0){
-			bm->gltexture->lw=bm->bm_w;
-			bm->gltexture->w=bm->bm_w;
-			bm->gltexture->h=bm->bm_h;
-		}
+		if (bm->gltexture->w != bm->bm_w || bm->gltexture->h != bm->bm_h || bm->gltexture->is_png)
+			ogl_init_texture(bm->gltexture, bm->bm_w, bm->bm_h, ((bm->bm_flags & (BM_FLAG_TRANSPARENT | BM_FLAG_SUPER_TRANSPARENT))? OGL_FLAG_ALPHA : 0));
 	}
 
 	if (bm->bm_flags & BM_FLAG_RLE){
@@ -1735,7 +1759,7 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 		dbits = decodebuf;
 
 		for (i=0; i < bm->bm_h; i++ )    {
-			// RT_LOGF(RT_LOGSERVERITY_MEDIUM, "RLE decoding bitmap %d\n", bm->bm_handle);
+			//con_printf(CON_NORMAL, "RLE decoding bitmap %d\n", bm->bm_handle); 
 			gr_rle_decode(sbits,dbits);
 			if ( bm->bm_flags & BM_FLAG_RLE_BIG )
 				sbits += (int)INTEL_SHORT(*((short *)&(bm->bm_data[4+(i*data_offset)])));
@@ -1746,23 +1770,10 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 		buf=decodebuf;
 
 		if(Game_mode & GM_MULTI && Netgame.BlackAndWhitePyros) {
-			char is_black_tex1 = 1; 
-			char is_black_tex2 = 1; 
-			for(i = 0; i < 8; i++) {
-				if(bm->bm_data[4+i] != blackpyro_tex1[i]) {
-					is_black_tex1=0;
-					break;
-				}
-			}
+			char is_purple_tex1 = bitmapname && !strcmp(bitmapname, "ship6-4");
+			char is_purple_tex2 = bitmapname && !strcmp(bitmapname, "ship6-5");
 
-			for(i = 0; i < 8; i++) {
-				if(bm->bm_data[4+64+i] != blackpyro_tex2[i]) {
-					is_black_tex2=0;
-					break;
-				}
-			}
-
-			if(is_black_tex1 || is_black_tex2) {
+			if(is_purple_tex1 || is_purple_tex2) {
 				for(i=0; i < bm->bm_h * bm->bm_w; i++) {
 					ubyte r = gr_current_pal[buf[i]*3];
 					ubyte g = gr_current_pal[buf[i]*3+1];
@@ -1773,27 +1784,14 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 					if(b > max) { max = b; }
 
 					if(r > g && g > b) {
-						int replace = gr_find_closest_color(max/4,max/10,max/3); 
-						buf[i] = replace; 
+						int replace = gr_find_closest_color(max/4,max/10,max/3);
+						buf[i] = replace;
 					}
-				}			
-			}
-			
-			char is_white_tex1 = 1; 
-			char is_white_tex2 = 1; 
-			for(i = 0; i < 8; i++) {
-				if(bm->bm_data[4+i] != whitepyro_tex1[i]) {
-					is_white_tex1=0;
-					break;
 				}
 			}
 
-			for(i = 0; i < 8; i++) {
-				if(bm->bm_data[4+64+i] != whitepyro_tex2[i]) {
-					is_white_tex2=0;
-					break;
-				}
-			}
+			char is_white_tex1 = bitmapname && !strcmp(bitmapname, "ship7-4");
+			char is_white_tex2 = bitmapname && !strcmp(bitmapname, "ship7-5");
 
 			if(is_white_tex1 || is_white_tex2) {
 				for(i=0; i < bm->bm_h * bm->bm_w; i++) {
@@ -1806,17 +1804,16 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 					if(b > max) { max = b; }
 
 					if(g > r && g > b) {
-						int replace = gr_find_closest_color(max,max,max); 
-						buf[i] = replace; 
+						int replace = gr_find_closest_color(max,max,max);
+						buf[i] = replace;
 					}
+				}
+			}
 
-					
-				}			
-			} 
-
-			int lower_bound[24]   = {28,27,26,25,24,23,22,21,20,19,19,18,17,16,15,14,13,13,12,11,10,9,8}; //bos
-			int upper_bound[24]   = {57,55,54,52,50,49,48,47,45,44,42,41,39,38,36,35,33,32,30,29,27,25,23}; // fos
-			if(filter_blueship_wing && bm->bm_h == 64 && bm->bm_w == 64) {
+			char is_blue_tex2 = bitmapname && !strcmp(bitmapname, "ship1-5");
+			if(is_blue_tex2) {
+				static const int lower_bound[24]   = {28,27,26,25,24,23,22,21,20,19,19,18,17,16,15,14,13,13,12,11,10,9,8}; //bos
+				static const int upper_bound[24]   = {57,55,54,52,50,49,48,47,45,44,42,41,39,38,36,35,33,32,30,29,27,25,23}; // fos
 				for(i=0; i < bm->bm_h * bm->bm_w; i++) {
 					int r = i / bm->bm_w;
 					int c = i % bm->bm_w; 
@@ -1846,17 +1843,38 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt)
 						buf[i] = replace; 
 					}					
 				}
-				filter_blueship_wing = 0;
 			}			
 		}
 
 	}
 	ogl_loadtexture(buf, 0, 0, bm->gltexture, bm->bm_flags, 0, texfilt);
+
+#ifdef OGL_MERGE
+	if (bm->bm_flags & BM_FLAG_SUPER_TRANSPARENT) {
+		unsigned char *mask;
+		int size = bm->bm_w * bm->bm_h;
+
+		if (bm->gltexture_mask == NULL)
+			bm->gltexture_mask = ogl_get_free_texture();
+		if (bm->gltexture_mask->handle > 0 &&
+		    (bm->gltexture_mask->w != bm->bm_w || bm->gltexture_mask->h != bm->bm_h || bm->gltexture_mask->is_png))
+			ogl_freetexture(bm->gltexture_mask);
+		if (bm->gltexture_mask->handle <= 0 || bm->gltexture_mask->w != bm->bm_w ||
+		    bm->gltexture_mask->h != bm->bm_h || bm->gltexture_mask->is_png)
+			ogl_init_texture(bm->gltexture_mask, bm->bm_w, bm->bm_h, OGL_FLAG_ALPHA);
+
+		MALLOC(mask, unsigned char, size);
+		for (int i = 0; i < size; i++)
+			mask[i] = buf[i] == 254 ? 255 : 0;
+		ogl_loadtexture(mask, 0, 0, bm->gltexture_mask, BM_FLAG_TRANSPARENT, 0, texfilt);
+		d_free(mask);
+	}
+#endif
 }
 
 void ogl_loadbmtexture(grs_bitmap *bm)
 {
-	ogl_loadbmtexture_f(bm, GameCfg.TexFilt);
+	ogl_loadbmtexture_f(bm, GameCfg.TexFilt, NULL);
 }
 
 void ogl_freetexture(ogl_texture *gltexture)
@@ -1874,11 +1892,22 @@ void ogl_freebmtexture(grs_bitmap *bm){
 		ogl_freetexture(bm->gltexture);
 		bm->gltexture=NULL;
 	}
+	if (bm->gltexture_mask){
+		ogl_freetexture(bm->gltexture_mask);
+		bm->gltexture_mask=NULL;
+	}
 }
 
 /*
  * Menu / gauges 
  */
+// Optional colour + alpha for the next ogl_ubitmapm_cs draws (shield gauge pulse); a < 0 = off.
+static GLfloat ogl_bitmap_tint[4] = { 1.0f, 1.0f, 1.0f, -1.0f };
+void ogl_set_bitmap_tint(float r, float g, float b, float a)
+{
+	ogl_bitmap_tint[0] = r; ogl_bitmap_tint[1] = g; ogl_bitmap_tint[2] = b; ogl_bitmap_tint[3] = a;
+}
+
 bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scale) // to scale bitmaps
 {
 	GLfloat xo,yo,xf,yf,u1,u2,v1,v2,color_r,color_g,color_b,h;
@@ -1919,7 +1948,7 @@ bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scal
 	
 	if (bm->bm_x==0){
 		u1=0;
-		if (bm->bm_w==bm->gltexture->w)
+		if (bm->bm_w==bm->gltexture->w || !bm->bm_parent)
 			u2=bm->gltexture->u;
 		else
 			u2=(bm->bm_w+bm->bm_x)/(float)bm->gltexture->tw;
@@ -1929,7 +1958,7 @@ bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scal
 	}
 	if (bm->bm_y==0){
 		v1=0;
-		if (bm->bm_h==bm->gltexture->h)
+		if (bm->bm_h==bm->gltexture->h || !bm->bm_parent)
 			v2=bm->gltexture->v;
 		else
 			v2=(bm->bm_h+bm->bm_y)/(float)bm->gltexture->th;
@@ -1948,10 +1977,15 @@ bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scal
 		color_b = CPAL2Tb(c);
 	}  
 
+	if (ogl_bitmap_tint[3] >= 0.0f) {
+		color_r = ogl_bitmap_tint[0];
+		color_g = ogl_bitmap_tint[1];
+		color_b = ogl_bitmap_tint[2];
+	}
 	color_array[0] = color_array[4] = color_array[8] = color_array[12] = color_r;
 	color_array[1] = color_array[5] = color_array[9] = color_array[13] = color_g;
 	color_array[2] = color_array[6] = color_array[10] = color_array[14] = color_b;
-	color_array[3] = color_array[7] = color_array[11] = color_array[15] = 1.0;
+	color_array[3] = color_array[7] = color_array[11] = color_array[15] = ogl_bitmap_tint[3] >= 0.0f ? ogl_bitmap_tint[3] : 1.0;
 
 	vertex_array[0] = xo;
 	vertex_array[1] = yo;
@@ -1980,4 +2014,21 @@ bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scal
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	
 	return 0;
+}
+
+void ogl_update_window_clip()
+{
+	extern int Window_clip_left, Window_clip_top, Window_clip_right, Window_clip_bot;
+	int cw = grd_curcanv->cv_bitmap.bm_w, ch = grd_curcanv->cv_bitmap.bm_h;
+
+	if (!Window_clip_left && !Window_clip_top &&
+		Window_clip_right == cw - 1 && Window_clip_bot == ch - 1) {
+		glDisable(GL_SCISSOR_TEST);
+	} else {
+		glScissor(Window_clip_left + grd_curcanv->cv_bitmap.bm_x,
+			grd_curscreen->sc_h - grd_curcanv->cv_bitmap.bm_y - Window_clip_bot - 1,
+			Window_clip_right - Window_clip_left + 1,
+			Window_clip_bot - Window_clip_top + 1);
+		glEnable(GL_SCISSOR_TEST);
+	}
 }

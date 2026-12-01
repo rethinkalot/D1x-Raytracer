@@ -84,15 +84,12 @@ static const float PI = 3.14159265359;
 
 #define RT_RAY_T_MIN 0.001
 #define RT_RAY_T_MAX 10000
-
-// @Volatile: Must match Renderer.h
 #define RT_RENDER_MASK_LEVELGEOMETRY 1
 #define RT_RENDER_MASK_PORTALS 2
 #define RT_RENDER_MASK_TERRAIN 4
 #define RT_RENDER_MASK_OBJECTS 8
 #define RT_RENDER_MASK_COCKPIT 16
-
-#define RT_NUM_PORTAL_HITS 16
+#define RT_RENDER_MASK_PROJECTILES 32
 
 // @Volatile: Must match RT_Triangle in Renderer.h
 struct RT_Triangle
@@ -116,13 +113,10 @@ struct RT_Triangle
 	uint color;
 	uint material_edge_index;
 
-	// level geometry
-	bool portal;				// is this triangle a portal to another segment
-	int segment;			// what segment does this triangle belong too (if world geo)
-	int segment_adjacent;	// if this is a portal what segment does it lead to
-
-	// terrain
-	bool terrain;				// is this triangle a terrain triangle
+	bool portal;
+	int segment;
+	int segment_adjacent;
+	bool terrain;
     uint baked_lighting; // Matches Renderer.h, packed 10 bits per vertex.
 };
 
@@ -131,7 +125,8 @@ struct RT_Triangle
 #define RT_MaterialFlag_NoCastingShadow   (0x2) // some materials/meshes we do not want to cast shadows (like the 3D cockpit)
 #define RT_MaterialFlag_Light             (0x4)
 #define RT_MaterialFlag_Fsr2ReactiveMask  (0x8)
-#define RT_MaterialFlag_OriginalBitmap (0x10)
+#define RT_MaterialFlag_GameBitmap (0x10)
+#define RT_MaterialFlag_Flicker    (0x40)
 
 // @Volatile: Must match RT_LightKind in ApiTypes.h
 #define RT_LightKind_Area_Sphere (0)
@@ -149,14 +144,6 @@ struct RT_Light
 	uint     spot_vignette : 8;
 	uint     emission;
 	float3x4 transform;
-};
-
-// Common Structs
-struct PortalHit
-{
-	int segment;
-	int segment_adjacent;
-	float hit_distance;
 };
 
 // ------------------------------------------------------------------
@@ -606,17 +593,18 @@ uint GetMaterialIndex(uint material_edge)
 	return result;
 }
 
-void GetMaterialEdges(uint material_edge_index, out uint mat1, out uint mat2, out uint orient)
+void GetMaterialEdges(uint material_edge_index, out uint mat1, out uint mat2, out uint orient, out float2 uv)
 {
-	uint byte_offset = 4 * material_edge_index; // 4 bytes per RT_MaterialEdge
+	uint byte_offset = 12 * material_edge_index; // 4 bytes per RT_MaterialEdge
 	uint material_edge = g_material_edges.Load(byte_offset);
 
 	mat1 = (material_edge >> 0) & 0xFFFF;
 	mat2 = (material_edge >> 16) & 0x3FFF;
 	orient = (material_edge >> 30) & 3;
+	uv = float2(asfloat(g_material_edges.Load(byte_offset + 4)), asfloat(g_material_edges.Load(byte_offset + 8)));
 }
 
-void GetMaterialIndicesAndOrient(uint material_edge_index, out uint material_index, out uint material_index2, out uint orient, uint material_override)
+void GetMaterialIndicesAndOrient(uint material_edge_index, out uint material_index, out uint material_index2, out uint orient, uint material_override, out float2 uvofs)
 {
 	//if (material_edge_index == RT_TRIANGLE_MATERIAL_INSTANCE_OVERRIDE)
 	if (material_override)
@@ -636,7 +624,7 @@ void GetMaterialIndicesAndOrient(uint material_edge_index, out uint material_ind
 		else
 		{
 			uint mat1, mat2;
-			GetMaterialEdges(material_edge_index, mat1, mat2, orient);
+			GetMaterialEdges(material_edge_index, mat1, mat2, orient, uvofs);
 
 			material_index = GetMaterialIndex(mat1);
 			if (mat2 != 0)
@@ -698,14 +686,23 @@ float2 GetRotatedUVs(uint orient, float2 uv)
 	}
 }
 
-void GetHitMaterialAndUVs(InstanceData instance_data, RT_Triangle hit_triangle, uint instance_index, int2 pixel_pos, float2 barycentrics, inout uint material_index, inout float2 uv, inout float3 normal, inout float3 tangent)
+// Wall overlays with soft alpha (a shot Z monitor's sparks and broken glass, decal edges): the
+// overlay's material is picked for every pixel it covers at all, so faint pixels came out as solid
+// blocks. GetHitMaterialAndUVs leaves the wall texture and the overlay's alpha here, and the
+// shading (primary_ray.hlsli) blends the overlay over the wall by that alpha.
+static uint   g_hit_base_material = 0xFFFFFFFF;
+static float2 g_hit_base_uv = float2(0, 0);
+static float  g_hit_overlay_alpha = 1.0;
+
+void GetHitMaterialAndUVs(InstanceData instance_data, RT_Triangle hit_triangle, float2 barycentrics, inout uint material_index, inout float2 uv, inout float3 normal, inout float3 tangent)
 {
 	// Figure out the materials and apply potential debug material override
 	uint material_edge_index = hit_triangle.material_edge_index;
 
 	uint orient = 0;
 	uint material_index2 = 0xFFFFFFFF;
-	GetMaterialIndicesAndOrient(material_edge_index, material_index, material_index2, orient, instance_data.material_override);
+	float2 uvofs = float2(0, 0);
+	GetMaterialIndicesAndOrient(material_edge_index, material_index, material_index2, orient, instance_data.material_override, uvofs);
 
 	// -------------------------------------------------------------------------------------
 	// Calculate UV coordinates
@@ -716,9 +713,12 @@ void GetHitMaterialAndUVs(InstanceData instance_data, RT_Triangle hit_triangle, 
 		hit_triangle.uv2,
 	};
 
-	uv = GetHitAttribute(uvs, barycentrics);
+	uv = GetHitAttribute(uvs, barycentrics) + uvofs;
 	float2 uv_rotated = GetRotatedUVs(orient, uv);
-	
+	g_hit_base_material = material_index;
+	g_hit_base_uv = uv;
+	g_hit_overlay_alpha = 1.0;
+
 	// -------------------------------------------------------------------------------------
 	// Calculate Normal
 	
@@ -747,33 +747,37 @@ void GetHitMaterialAndUVs(InstanceData instance_data, RT_Triangle hit_triangle, 
 		Material material2 = g_materials[material_index2];
 		Texture2D tex_albedo_material2 = GetTextureFromIndex(material2.albedo_index);
 		float4 albedo2 = tex_albedo_material2.SampleLevel(g_sampler_point_wrap, uv_rotated, 0);
-		float  dither = RandomSample(pixel_pos, instance_index) * 0.99;
 
-		if (albedo2.a > dither)
+		if (albedo2.a > 0.0)
 		{
 			material_index = material_index2;
-			if (orient != 0)
+			g_hit_overlay_alpha = albedo2.a;
+			if(orient != 0)
 			{
 				uv = uv_rotated;
-
-				// Calculate UV direction vectors
-				float2 uvEdge1 = hit_triangle.uv1 - hit_triangle.uv0;
-				float2 uvEdge2 = hit_triangle.uv2 - hit_triangle.uv0;
-
-				// Compute the determinant
-				float det = uvEdge1.x * uvEdge2.y - uvEdge1.y * uvEdge2.x;
-
-				if (det < 0.0 && orient % 2 == 1)
-				{
-					// if the uv coords are mirrored and the orientation is 1 or 3 (90 and 270 degress) add 180 degress
-					// this is because 90 and 270 need to be swapped when uvs are mirrored and its easier to just add 180 degress.
-					orient += 2;
-				}
-
 				tangent = GetRotatedTangent(orient, normal, tangent);
 			}
 		}
 	}
+}
+
+// Glowing (blackbody) materials that cast no shadow: explosions, sparks, muzzle flashes, weapon blobs.
+bool IsEnergyEffect(Material material)
+{
+	return (material.flags & RT_MaterialFlag_BlackbodyRadiator) && (material.flags & RT_MaterialFlag_NoCastingShadow);
+}
+
+// Glow sliders: effects, the faint self-glow of glow-mapped surfaces (authored at 0.2 or less),
+// and everything meant to glow (lights, panels, signs, lava). tweak.surface_glow is already the
+// multiplier here (RenderBackend turns the strength into one when it uploads the tweak vars).
+float GlowScale(Material material)
+{
+	if (IsEnergyEffect(material))
+		return tweak.effect_glow;
+	if (material.flags & RT_MaterialFlag_BlackbodyRadiator)
+		return tweak.light_glow;
+	float3 e = UnpackRGBE(material.emissive_factor);
+	return max(e.r, max(e.g, e.b)) <= 0.2001 ? tweak.surface_glow : tweak.light_glow;
 }
 
 bool IsHitTransparent(uint instance_idx, uint primitive_idx, float2 barycentrics, int2 pixel_pos, inout Material material)
@@ -786,6 +790,7 @@ bool IsHitTransparent(uint instance_idx, uint primitive_idx, float2 barycentrics
 	uint orient = 0;
 	uint material_index = 0;
 	uint material_index2 = 0xFFFFFFFF;
+	float2 uvofs = float2(0, 0);
 
 	if (instance_data.material_override)
 	{
@@ -804,7 +809,12 @@ bool IsHitTransparent(uint instance_idx, uint primitive_idx, float2 barycentrics
 		else
 		{
 			uint mat1, mat2;
-			GetMaterialEdges(material_edge_index, mat1, mat2, orient);
+			GetMaterialEdges(material_edge_index, mat1, mat2, orient, uvofs);
+
+			if (mat1 == 32767)
+			{
+				return true;
+			}
 
 			material_index = GetMaterialIndex(mat1);
 			if (mat2 != 0)
@@ -833,19 +843,16 @@ bool IsHitTransparent(uint instance_idx, uint primitive_idx, float2 barycentrics
 		hit_triangle.uv1,
 		hit_triangle.uv2,
 	};
-	float2 uv = GetHitAttribute(uvs, barycentrics);
+	float2 uv = GetHitAttribute(uvs, barycentrics) + uvofs;
 	float2 uv_rotated = GetRotatedUVs(orient, uv);
-	float4 color = UnpackRGBA(instance_data.material_color);
-	float4 tri_color = UnpackRGBA(hit_triangle.color);
-	float base_alpha = color.a * tri_color.a;
-	float  dither = RandomSample(pixel_pos, instance_idx) * 0.99;  // NOTE: dither is multiplied by .99 because dither should never be 1.0 (You end up with single pixel holes in geometry)
 
 	// TODO(daniel): Clean this messy silly code up!
+	float4 albedo2 = float4(0, 0, 0, 0);
 	if (material_index2 != 0xFFFFFFFF)
 	{
 		Material material2 = g_materials[material_index2];
 		Texture2D tex_albedo_material2 = GetTextureFromIndex(material2.albedo_index);
-		float4 albedo2 = tex_albedo_material2.SampleLevel(g_sampler_point_wrap, uv_rotated, 0);
+		albedo2 = tex_albedo_material2.SampleLevel(g_sampler_point_wrap, uv_rotated, 0);
 
 		// Check for supertransparency pixel
 		// The reason the xyz check is 0.95 and not 1.0 like original game is to handle compressed textures slightly shifting colors 
@@ -853,19 +860,36 @@ bool IsHitTransparent(uint instance_idx, uint primitive_idx, float2 barycentrics
 		{
 			return true;
 		}
-
-		if ( dither < albedo2.a )
-		{
-			material = g_materials[material_index2];
-			return dither >= base_alpha;
-		}
 	}
 
 	material = g_materials[material_index];
 	Texture2D tex_albedo = GetTextureFromIndex(material.albedo_index);
 	float4 albedo = tex_albedo.SampleLevel(g_sampler_point_wrap, uv, 0);
 
-	return dither >= albedo.a * base_alpha;
+	albedo.a += albedo2.a - albedo.a * albedo2.a;  // same as 1 - (1 - albedo.a) * (1 - albedo2.a)
+
+	if (albedo.a == 0.0)
+	{
+		return true;
+	}
+	else
+	{
+		float4 color = UnpackRGBA(instance_data.material_color);
+		//float4 tri_color = UnpackRGBA(hit_triangle.color);
+		float dither = RandomSample(pixel_pos, instance_idx) / 2 + 0.5f;
+		// Smooth Transparency: texture alpha is a clean cutout at 50% instead of random per-pixel dither
+		// (the dither is what makes soft-edged sprites and grates look grainy). Fades such as cloaking
+		// still dither, or they would pop in and out.
+		if (tweak.smooth_transparency)
+		{
+			// Energy effects (sparks, explosions, weapon blobs) are added as soft glow along the view
+			// ray instead (AccumulateEnergyGlow in primary_ray_inline.hlsl), so they never block anything.
+			if (IsEnergyEffect(material))
+				return true;
+			return albedo.a < 0.5 || (color.a < 1.0 && dither > color.a);
+		}
+		return dither > color.a * albedo.a;
+	}
 }
 
 // -----------------------------------------------------------
@@ -1027,30 +1051,35 @@ RayDesc GetRayDesc(uint2 dispatch_idx, uint2 dispatch_dim)
 	return ray_desc;
 }
 
+// Build a camera ray using a fixed vertical field of view while retaining the
+// current camera position/orientation, viewport offset, aspect ratio and TAA
+// jitter. This is used for foreground cockpit geometry so changing the world
+// FOV does not resize or distort the cockpit.
 RayDesc GetFixedFovRayDesc(uint2 dispatch_idx, uint2 dispatch_dim, float vertical_fov_degrees)
 {
 	float2 dispatch_uv = (dispatch_idx + 0.5) / dispatch_dim;
 	dispatch_uv.y = 1.0f - dispatch_uv.y;
 	dispatch_uv.y -= g_global_cb.viewport_offset_y;
+
 	if (tweak.upscaling_aa_mode != 0)
+	{
 		dispatch_uv += GetTAAJitter(dispatch_idx);
+	}
 
 	float2 ndc = 2.0f * dispatch_uv - 1.0f;
 	float aspect = (float)dispatch_dim.x / (float)dispatch_dim.y;
 	float tan_half_fov = tan(radians(vertical_fov_degrees) * 0.5f);
-	// Match GetRayDesc's non-normalized view ray. D1's ray-cone texture LOD
-	// calculation depends on this length; normalizing here makes the foreground
-	// cockpit select softer mip levels and loses its fine panel detail.
-	float3 view_d = float3(ndc.x * aspect * tan_half_fov, ndc.y * tan_half_fov, 1.0f);
-	float3 world_d = mul(g_global_cb.view_inv, float4(view_d, 0)).xyz;
-	float3 world_p = mul(g_global_cb.view_inv, float4(0, 0, 0, 1)).xyz;
+	float3 curr_view_d = normalize(float3(ndc.x * aspect * tan_half_fov,
+		ndc.y * tan_half_fov, 1.0f));
+	float3 curr_world_d = mul(g_global_cb.view_inv, float4(curr_view_d, 0)).xyz;
+	float3 curr_world_p = mul(g_global_cb.view_inv, float4(0, 0, 0, 1)).xyz;
 
-	RayDesc result = (RayDesc)0;
-	result.Origin = world_p;
-	result.Direction = world_d;
-	result.TMin = RT_RAY_T_MIN;
-	result.TMax = RT_RAY_T_MAX;
-	return result;
+	RayDesc ray_desc = (RayDesc)0;
+	ray_desc.Origin = curr_world_p;
+	ray_desc.Direction = curr_world_d;
+	ray_desc.TMin = RT_RAY_T_MIN;
+	ray_desc.TMax = RT_RAY_T_MAX;
+	return ray_desc;
 }
 
 // Paper: https://jcgt.org/published/0010/01/01/
@@ -1107,6 +1136,5 @@ float4 SampleTextureAnisotropic(Texture2D tex, SamplerState samp, float2 tex_gra
 
 	return tex.SampleGrad(samp, uv, tex_gradient1, tex_gradient2);
 }
-
 
 #endif /* COMMON_HLSL */

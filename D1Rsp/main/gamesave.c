@@ -57,7 +57,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "textures.h"
 #include "multi.h"
 #include "makesig.h"
-#include "logger.h"
 
 #ifndef NDEBUG
 void dump_mine_info(void);
@@ -784,9 +783,11 @@ int load_game_data(PHYSFS_file *LoadFile)
 
 	if (game_top_fileinfo_version >= 19) {	//load pof names
 		N_save_pof_names = PHYSFSX_readShort(LoadFile);
-		if (N_save_pof_names != 0x614d && N_save_pof_names != 0x5547) { // "Ma"de w/DMB beta/"GU"ILE
-			Assert(N_save_pof_names < MAX_POLYGON_MODELS);
-			PHYSFS_read(LoadFile,Save_pof_names,N_save_pof_names,FILENAME_LEN);
+		if (N_save_pof_names != 0x614d && N_save_pof_names != 0x5547 && N_save_pof_names != 0x5053) { // "Ma"de w/DMB beta/"GU"ILE/"SP"IKE
+			if (N_save_pof_names >= 0 && N_save_pof_names < MAX_POLYGON_MODELS_NEW)
+				PHYSFS_read(LoadFile,Save_pof_names,FILENAME_LEN,N_save_pof_names);
+			else
+				con_printf(CON_NORMAL, "Invalid number of pof names %x\n", N_save_pof_names);
 		}
 	}
 
@@ -800,7 +801,7 @@ int load_game_data(PHYSFS_file *LoadFile)
 
 	if (object_offset > -1) {
 		if (PHYSFSX_fseek( LoadFile, object_offset, SEEK_SET ))
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Error seeking to object_offset in gamesave.c" );
+			Error( "Error seeking to object_offset in gamesave.c" );
 
 		for (i = 0; i < gs_num_objects; i++) {
 
@@ -913,7 +914,7 @@ int load_game_data(PHYSFS_file *LoadFile)
 					Triggers[i].flags = TRIGGER_ILLUSION_ON;
 					break;
 				default:
-					RT_LOGF(RT_LOGSERVERITY_HIGH, "Warning: unsupported trigger type %d (%d)\n", type, i);
+					con_printf(CON_URGENT,"Warning: unsupported trigger type %d (%d)\n", type, i);
 			}
 			if (PHYSFSX_readByte(LoadFile) & 2)	// one shot
 				Triggers[i].flags |= TRIGGER_ONE_SHOT;
@@ -1148,7 +1149,7 @@ int load_level(const char * filename_passed)
 		#ifdef EDITOR
 			return 1;
 		#else
-			RT_LOGF(RT_LOGSERVERITY_HIGH, "Can't open file <%s>\n",filename);
+			Error("Can't open file <%s>\n",filename);
 		#endif
 	}
 

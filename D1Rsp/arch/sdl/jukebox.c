@@ -13,9 +13,9 @@
 #include "hudmsg.h"
 #include "songs.h"
 #include "jukebox.h"
+#include "dxxerror.h"
 #include "console.h"
 #include "config.h"
-#include "logger.h"
 
 #define MUSIC_HUDMSG_MAXLEN 40
 #define JUKEBOX_HUDMSG_PLAYING "Now playing:"
@@ -154,21 +154,20 @@ void jukebox_load()
 	jukebox_unload();
 
 	// Check if it's an M3U file
-	if (!d_stricmp(&GameCfg.CMLevelMusicPath[strlen(GameCfg.CMLevelMusicPath) - 4], ".m3u"))
+	int path_len = strlen(GameCfg.CMLevelMusicPath);
+	if (path_len > 4 && !d_stricmp(&GameCfg.CMLevelMusicPath[path_len - 4], ".m3u"))
 		read_m3u();
 	else	// a directory
 	{
 		int new_path = 0;
-		char *p;
 		const char *sep = PHYSFS_getDirSeparator();
 		int i;
 
 		// stick a separator on the end if necessary.
-		if (strlen(GameCfg.CMLevelMusicPath) >= strlen(sep))
+		if (path_len >= strlen(sep))
 		{
-			p = GameCfg.CMLevelMusicPath + strlen(GameCfg.CMLevelMusicPath) - strlen(sep);
-			if (strcmp(p, sep))
-				strncat(GameCfg.CMLevelMusicPath, sep, PATH_MAX - 1 - strlen(GameCfg.CMLevelMusicPath));
+			if (strcmp(GameCfg.CMLevelMusicPath + path_len - strlen(sep), sep))
+				strncat(GameCfg.CMLevelMusicPath, sep, PATH_MAX - 1 - path_len);
 		}
 
 		// Read directory using PhysicsFS
@@ -199,7 +198,7 @@ void jukebox_load()
 
 	if (JukeboxSongs.num_songs)
 	{
-		RT_LOGF(RT_LOGSERVERITY_INFO, "Jukebox: %d music file(s) found in %s\n", JukeboxSongs.num_songs, GameCfg.CMLevelMusicPath);
+		con_printf(CON_DEBUG,"Jukebox: %d music file(s) found in %s\n", JukeboxSongs.num_songs, GameCfg.CMLevelMusicPath);
 		if (GameCfg.CMLevelMusicTrack[1] != JukeboxSongs.num_songs)
 		{
 			GameCfg.CMLevelMusicTrack[1] = JukeboxSongs.num_songs;
@@ -210,7 +209,7 @@ void jukebox_load()
 	{
 		GameCfg.CMLevelMusicTrack[0] = -1;
 		GameCfg.CMLevelMusicTrack[1] = -1;
-		RT_LOG(RT_LOGSERVERITY_INFO, "Jukebox music could not be found!\n");
+		con_printf(CON_DEBUG,"Jukebox music could not be found!\n");
 	}
 }
 
@@ -248,7 +247,8 @@ int jukebox_play()
 	size_full_filename = strlen(GameCfg.CMLevelMusicPath)+strlen(music_filename)+1;
 	MALLOC(full_filename, char, size_full_filename);
 	memset(full_filename, '\0', size_full_filename);
-	if (!d_stricmp(&GameCfg.CMLevelMusicPath[strlen(GameCfg.CMLevelMusicPath) - 4], ".m3u"))	// if it's from an M3U playlist
+	int path_len = strlen(GameCfg.CMLevelMusicPath);
+	if (path_len > 4 && !d_stricmp(&GameCfg.CMLevelMusicPath[path_len - 4], ".m3u"))	// if it's from an M3U playlist
 		strcpy(full_filename, music_filename);
 	else											// if it's from a specified path
 		snprintf(full_filename, size_full_filename, "%s%s", GameCfg.CMLevelMusicPath, music_filename);
@@ -287,10 +287,10 @@ void jukebox_list() {
 	int i;
 	if (!JukeboxSongs.list) return;
 	if (!(*JukeboxSongs.list)) {
-		RT_LOG(RT_LOGSERVERITY_INFO, "* No songs have been found\n");
+		con_printf(CON_DEBUG,"* No songs have been found\n");
 	}
 	else {
 		for (i = 0; i < GameCfg.CMLevelMusicTrack[1]; i++)
-			RT_LOGF(RT_LOGSERVERITY_INFO, "* %s\n", JukeboxSongs.list[i]);
+			con_printf(CON_DEBUG,"* %s\n", JukeboxSongs.list[i]);
 	}
 }

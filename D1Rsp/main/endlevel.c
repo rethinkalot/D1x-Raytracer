@@ -57,12 +57,13 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "digi.h"
 #include "songs.h"
 #include "titles.h"
-#include "logger.h"
 #ifdef OGL
 #include "ogl_init.h"
 #endif
+#include "vr.h"
 
 #ifdef RT_DX12
+#include "logger.h"
 #include "dx12.h"
 #include "RTutil.h"
 #include "Core/Arena.h"
@@ -219,6 +220,9 @@ void start_endlevel_sequence()
 #endif
 	int exit_side,tunnel_length;
 
+	if (Player_is_dead || ConsoleObject->flags&OF_SHOULD_BE_DEAD)
+		return;				//don't start if dead!
+
 	reset_rear_view(); //turn off rear view if set - NOTE: make sure this happens before we pause demo recording!!
 
 	if (Newdemo_state == ND_STATE_RECORDING)		// stop demo recording
@@ -226,9 +230,6 @@ void start_endlevel_sequence()
 
 	if (Newdemo_state == ND_STATE_PLAYBACK)		// don't do this if in playback mode
 		return;
-
-	if (Player_is_dead || ConsoleObject->flags&OF_SHOULD_BE_DEAD)
-		return;				//don't start if dead!
 
 	Players[Player_num].homing_object_dist = -F1_0; // Turn off homing sound.
 
@@ -300,6 +301,7 @@ void start_endlevel_sequence()
 	songs_play_song( SONG_ENDLEVEL, 0 );
 	#endif
 
+	speedrun_transition_start();
 	Endlevel_sequence = EL_FLYTHROUGH;
 
 	ConsoleObject->movement_type = MT_NONE;			//movement handled by flythrough
@@ -407,7 +409,7 @@ void stop_endlevel_sequence()
 {
 	Interpolation_method = 0;
 
-	select_cockpit(PlayerCfg.CockpitMode[0]);
+	select_cockpit(PlayerCfg.PreferredCockpitMode);
 
 	Endlevel_sequence = EL_OFF;
 
@@ -577,6 +579,7 @@ void do_endlevel_frame()
 
 			if (ConsoleObject->segnum == transition_segnum) {
 					int objnum;
+
 					Endlevel_sequence = EL_LOOKBACK;
 
 					objnum = obj_create(OBJ_CAMERA, 0,
@@ -584,7 +587,7 @@ void do_endlevel_frame()
 					                    CT_NONE,MT_NONE,RT_NONE);
 
 					if (objnum == -1) { //can't get object, so abort
-						RT_LOG(RT_LOGSERVERITY_INFO, "Can't get object for endlevel sequence.  Aborting endlevel sequence.\n");
+					con_printf(CON_DEBUG, "Can't get object for endlevel sequence.  Aborting endlevel sequence.\n");
 						stop_endlevel_sequence();
 						return;
 					}
@@ -859,6 +862,20 @@ fix satellite_size = i2f(400);
 #define SATELLITE_WIDTH		satellite_size
 #define SATELLITE_HEIGHT	((satellite_size*9)/4)		//((satellite_size*5)/2)
 
+// -OpenVR: the exit sequence is drawn here, not in render_frame(), so it
+// needs the head pose too. Without it the eyes kept the camera's fixed view
+// and turning your head moved the picture the wrong way.
+static void endlevel_set_view(vms_vector *pos, vms_matrix *orient)
+{
+	if (VR_eye_pass) {
+		vms_matrix vr_view;
+		vr_apply_eye(orient, pos, &vr_view, &Viewer_eye);
+		g3_set_view_matrix(&Viewer_eye, &vr_view, Render_zoom);
+	}
+	else
+		g3_set_view_matrix(pos, orient, Render_zoom);
+}
+
 void render_external_scene(fix eye_offset)
 {
 #ifdef OGL
@@ -871,11 +888,11 @@ void render_external_scene(fix eye_offset)
 	if (eye_offset)
 		vm_vec_scale_add2(&Viewer_eye,&Viewer->orient.rvec,eye_offset);
 
-	g3_set_view_matrix(&Viewer->pos,&Viewer->orient,Render_zoom);
+	endlevel_set_view(&Viewer->pos,&Viewer->orient);
 
 	//g3_draw_horizon(BM_XRGB(0,0,0),BM_XRGB(16,16,16));		//,-1);
 #ifndef RT_DX12
-    gr_clear_canvas(BM_XRGB(0,0,0));
+	gr_clear_canvas(BM_XRGB(0,0,0));
 #endif
 
 	g3_start_instance_matrix(&vmd_zero_vector,&surface_orient);
@@ -900,11 +917,12 @@ void render_external_scene(fix eye_offset)
 				Interpolation_method = 0;
 				//gr_bitmapm(f2i(p.p3_sx)-32,f2i(p.p3_sy)-32,satellite_bitmap);
 #ifdef RT_DX12
-				RT_Vec3 bot = RT_Vec3Fromvms_vector(&p.p3_vec);
-				RT_Vec3 top = RT_Vec3Fromvms_vector(&top_pnt.p3_vec);
-				RT_Vec3 mid = RT_Vec3Muls(RT_Vec3Add(bot, top), 0.5f);
-				//RT_RaytraceRod(RT_MATERIAL_SATELLITE, bot, top, f2fl(SATELLITE_WIDTH));
-				RT_RaytraceBillboard(RT_MATERIAL_SATELLITE, (RT_Vec2){ f2fl(SATELLITE_WIDTH), f2fl(SATELLITE_HEIGHT) }, mid, mid, RT_RENDER_MASK_OBJECTS);
+				{
+					RT_Vec3 bot = RT_Vec3Fromvms_vector(&p.p3_vec);
+					RT_Vec3 top = RT_Vec3Fromvms_vector(&top_pnt.p3_vec);
+					RT_Vec3 mid = RT_Vec3Muls(RT_Vec3Add(bot, top), 0.5f);
+					RT_RaytraceBillboard(RT_MATERIAL_SATELLITE, (RT_Vec2){ f2fl(SATELLITE_WIDTH), f2fl(SATELLITE_HEIGHT) }, mid, mid);
+				}
 #endif
 				g3_draw_rod_tmap(satellite_bitmap,&p,SATELLITE_WIDTH,&top_pnt,SATELLITE_WIDTH,lrgb);
 				Interpolation_method = save_im;
@@ -912,22 +930,27 @@ void render_external_scene(fix eye_offset)
 		}
 	}
 
-#ifdef STATION_ENABLED
-	draw_polygon_model(&station_pos,&vmd_identity_matrix,NULL,station_modelnum,0,lrgb,NULL,NULL, OBJ_NONE);
-#endif
+	#ifdef STATION_ENABLED
+	draw_polygon_model(_RT_DRAW_POLY_SEND_NULL &station_pos,&vmd_identity_matrix,NULL,station_modelnum,0,lrgb,NULL,NULL);
+	#endif
 
 #ifdef OGL
-	ogl_toggle_depth_test(0);
-	Render_depth = (200-(vm_vec_dist_quick(&mine_ground_exit_point, &Viewer_eye)/F1_0))/36;
+	if (!GameCfg.ClassicDepth || (Game_mode & GM_MULTI)) {
+		ogl_toggle_depth_test(0);
+		Render_depth = (200-(vm_vec_dist_quick(&mine_ground_exit_point, &Viewer_eye)/F1_0))/36;
+	}
 #endif
+#ifdef RT_DX12
 	// only render level if retracing rays are enabled, otherwise whole level will appear on terrain and not just what should be seen through tunnel exit
 	if (RT_GetRetraceRays())
 		RT_RenderLevel(RT_Vec3Fromvms_vector(&Viewer->pos));
-
+#endif
 	render_terrain(&mine_ground_exit_point,exit_point_bmx,exit_point_bmy);
 #ifdef OGL
-	Render_depth = orig_Render_depth;
-	ogl_toggle_depth_test(1);
+	if (!GameCfg.ClassicDepth || (Game_mode & GM_MULTI)) {
+		Render_depth = orig_Render_depth;
+		ogl_toggle_depth_test(1);
+	}
 #endif
 
 	draw_exit_model();
@@ -1048,15 +1071,17 @@ void endlevel_render_mine(fix eye_offset)
 
 		vm_angles_2_matrix(&headm,&angles);
 		vm_matrix_x_matrix(&viewm,&Viewer->orient,&headm);
-		g3_set_view_matrix(&Viewer_eye,&viewm,Render_zoom);
+		endlevel_set_view(&Viewer_eye,&viewm);
 	}
 	else
-		g3_set_view_matrix(&Viewer_eye,&Viewer->orient,Render_zoom);
+		endlevel_set_view(&Viewer_eye,&Viewer->orient);
 
-	render_mine(start_seg_num, eye_offset);
+	render_mine(start_seg_num,eye_offset);
 #ifdef RT_DX12
-    RT_Vec3 player_pos = RT_Vec3Fromvms_vector(&Viewer->pos);
-    RT_RenderLevel(player_pos);
+	{
+		RT_Vec3 player_pos = RT_Vec3Fromvms_vector(&Viewer->pos);
+		RT_RenderLevel(player_pos);
+	}
 #endif
 }
 
@@ -1076,18 +1101,9 @@ void render_endlevel_frame(fix eye_offset)
 		.near_plane = 0.1f,
 		.far_plane = 10000.0f
 	};
-	
-	bool not_outside = Endlevel_sequence < EL_OUTSIDE;
-	int32_t render_segment;
 
-	if (not_outside)
-	{
-		render_segment = Viewer->segnum;
-	}
-	else
-	{
-		render_segment = exit_segnum;
-	}
+	bool not_outside = Endlevel_sequence < EL_OUTSIDE;
+	int32_t render_segment = not_outside ? Viewer->segnum : exit_segnum;
 
 	RT_SceneSettings frame_settings =
 	{
@@ -1096,13 +1112,12 @@ void render_endlevel_frame(fix eye_offset)
 		.render_width_override = 0,
 		.render_segment = render_segment,
 		.external = !not_outside,
-		
 	};
 	RT_BeginScene(&frame_settings);
 	RT_RaytraceSetSkyColors(RT_Vec3Make(0.5, 0.5, 0.5), RT_Vec3Make(0.5, 0.5, 0.5));
 #endif
 
-	if (not_outside)
+	if (Endlevel_sequence < EL_OUTSIDE)
 		endlevel_render_mine(eye_offset);
 	else
 		render_external_scene(eye_offset);
@@ -1427,7 +1442,7 @@ try_again:
                  {
 			if (level_num==1) {
 				return;		//abort
-				//RT_LOGF(RT_LOGSERVERITY_HIGH, "Cannot load file text of binary version of <%s>",filename);
+				//Error("Cannot load file text of binary version of <%s>",filename);
 			}
 			else {
 				level_num = 1;
@@ -1466,34 +1481,32 @@ try_again:
 
 				iff_error = iff_read_bitmap(p,&terrain_bm_instance,BM_LINEAR,pal);
 				if (iff_error != IFF_NO_ERROR) {
-				RT_LOGF(RT_LOGSERVERITY_INFO, "Can't load exit terrain from file %s: IFF error: %s\n",
-					   p, iff_errormsg(iff_error));
-				endlevel_data_loaded = 0; // won't be able to play endlevel sequence
-				PHYSFS_close(ifile);
-				return;
+					con_printf(CON_DEBUG, "Can't load exit terrain from file %s: IFF error: %s\n",
+                                                p, iff_errormsg(iff_error));
+					endlevel_data_loaded = 0; // won't be able to play endlevel sequence
+					PHYSFS_close(ifile);
+					return;
 				}
 
 				terrain_bitmap = &terrain_bm_instance;
 				gr_remap_bitmap_good( terrain_bitmap, pal, iff_transparent_color, -1);
 #ifdef RT_DX12
-                // todo(lily): maybe make this compatible with external game textures instead of hardcoding?
-                // todo(lily): does this leak memory?
-                RT_ArenaMemoryScope(&g_thread_arena) {
+				RT_ArenaMemoryScope(&g_thread_arena) {
 					// Load terrain bitmap
-                    const uint32_t* pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, terrain_bitmap);
-                    const RT_UploadTextureParams terrain_tex_params = {
-                        .image.format = RT_TextureFormat_RGBA8,
-                        .image.height = terrain_bitmap->bm_h,
-                        .image.width  = terrain_bitmap->bm_w,
-                        .image.pixels = pixels,
-                        .name = "terrain texture",
-                    };
-                    const RT_Material material_definition = (RT_Material){
-                        .albedo_texture = RT_UploadTexture(&terrain_tex_params),
-                        .roughness = 1.0f,
-                    };
-                    RT_UpdateMaterial(RT_MATERIAL_ENDLEVEL_TERRAIN, &material_definition);
-                }
+					const uint32_t* pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, terrain_bitmap);
+					const RT_UploadTextureParams terrain_tex_params = {
+						.image.format = RT_TextureFormat_RGBA8,
+						.image.height = terrain_bitmap->bm_h,
+						.image.width  = terrain_bitmap->bm_w,
+						.image.pixels = pixels,
+						.name = "terrain texture",
+					};
+					const RT_Material material_definition = (RT_Material){
+						.albedo_texture = RT_UploadTexture(&terrain_tex_params),
+						.roughness = 1.0f,
+					};
+					RT_UpdateMaterial(RT_MATERIAL_ENDLEVEL_TERRAIN, &material_definition);
+				}
 #endif
 
 				break;
@@ -1523,8 +1536,8 @@ try_again:
 
 				iff_error = iff_read_bitmap(p,&satellite_bm_instance,BM_LINEAR,pal);
 				if (iff_error != IFF_NO_ERROR) {
-					RT_LOGF(RT_LOGSERVERITY_INFO, "Can't load exit satellite from file %s: IFF error: %s\n",
-						p, iff_errormsg(iff_error));
+					con_printf(CON_DEBUG, "Can't load exit satellite from file %s: IFF error: %s\n",
+                                                p, iff_errormsg(iff_error));
 					endlevel_data_loaded = 0; // won't be able to play endlevel sequence
 					PHYSFS_close(ifile);
 					return;
@@ -1532,22 +1545,19 @@ try_again:
 
 				satellite_bitmap = &satellite_bm_instance;
 				gr_remap_bitmap_good( satellite_bitmap, pal, iff_transparent_color, -1);
-
 #ifdef RT_DX12
-				// todo(lily): maybe make this compatible with external game textures instead of hardcoding?
-				// todo(lily): does this leak memory?
 				RT_ArenaMemoryScope(&g_thread_arena) {
 					// Load satellite bitmap
 					const uint32_t* pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, satellite_bitmap);
-					const RT_UploadTextureParams terrain_tex_params = {
+					const RT_UploadTextureParams satellite_tex_params = {
 						.image.format = RT_TextureFormat_RGBA8,
-						.image.height = terrain_bitmap->bm_h,
-						.image.width = terrain_bitmap->bm_w,
+						.image.height = satellite_bitmap->bm_h,
+						.image.width = satellite_bitmap->bm_w,
 						.image.pixels = pixels,
 						.name = "satellite texture",
 					};
 					const RT_Material material_definition = (RT_Material){
-						.albedo_texture = RT_UploadTexture(&terrain_tex_params),
+						.albedo_texture = RT_UploadTexture(&satellite_tex_params),
 						.roughness = 1.0f,
 						.metalness = 0.0f,
 						.flags = RT_MaterialFlag_BlackbodyRadiator
@@ -1555,6 +1565,7 @@ try_again:
 					RT_UpdateMaterial(RT_MATERIAL_SATELLITE, &material_definition);
 				}
 #endif
+
 				break;
 			}
 

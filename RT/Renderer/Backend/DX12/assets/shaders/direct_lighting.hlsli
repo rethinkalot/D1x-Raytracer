@@ -4,7 +4,6 @@
 #include "primary_ray.hlsli"
 #include "occlusion.hlsl"
 #include "brdf.hlsl"
-#include "portal_retrace_ray.hlsl"
 
 struct Reservoir
 {
@@ -64,7 +63,7 @@ void EvaluateLight(in RT_Light l, float3 world_p, float2 r, float3 sphere_sample
 		case RT_LightKind_Area_Sphere:
 		{
 
-			// Shared spherical mapping is computed once per shaded surface.
+			// sphere_sample is shared by every candidate at this surface.
 			float3 sphere_sample_local = (x*sphere_sample.x +
 										  y*sphere_sample.y +
 										  z*sphere_sample.z);
@@ -134,7 +133,7 @@ void EvaluateLight(in RT_Light l, float3 world_p, float2 r, float3 sphere_sample
 	result.e      = e;
 }
 
-// Compatibility overload for single-candidate callers.
+// Compatibility overload for callers that evaluate only one candidate.
 void EvaluateLight(in RT_Light l, float3 world_p, float2 r, out LightSample result)
 {
     EvaluateLight(l, world_p, r, SampleUnitSphere(r), result);
@@ -183,7 +182,8 @@ void CalculateDirectLightingAtSurface(in HitGeometry IN, inout DirectLightingOut
 				rand.y = RandomSample(pixel_pos, Random_DirectJitterY);
 			}
 
-			// Jitter and view-dependent terms are identical for every candidate.
+			// The jitter is constant for every light at this surface. Compute its
+            // spherical mapping once, keeping all sample IDs and weights intact.
             float3 sphere_sample = SampleUnitSphere(rand);
             BRDFSurface brdf_surface = PrepareBRDFSurface(-IN.view_dir, unpacked_normal, material_desc);
 
@@ -261,11 +261,12 @@ void CalculateDirectLightingAtSurface(in HitGeometry IN, inout DirectLightingOut
 
 				OcclusionRayPayload occlusion_payload;
 				occlusion_payload.visible = false;
+				occlusion_payload.hit_distance = RT_RAY_T_MAX;
 				occlusion_payload.hit_segment = -1;
 				occlusion_payload.start_segment = IN.hit_triangle.segment;
-	
+
 				TraceOcclusionRay(occlusion_ray, occlusion_payload, pixel_pos);
-				
+
 				float3 c = occlusion_payload.visible * ndotl * s.e * W;
 
 				float3 brdf_diffuse, brdf_specular;

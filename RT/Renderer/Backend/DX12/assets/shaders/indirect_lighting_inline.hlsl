@@ -5,16 +5,9 @@
 #include "primary_ray.hlsli"
 #include "direct_lighting.hlsli"
 
-// Camera-facing sprites (explosions, pickups, blobs) get their own instance
-// mask bit so VR can keep them out of shadow and bounce rays. Mirrors
-// RT_RENDER_MASK_SPRITES in Renderer.h.
-#ifndef RT_RENDER_MASK_SPRITES
-#define RT_RENDER_MASK_SPRITES 32
-#endif
-
 void IndirectLightingAtPixel(int2 pixel_pos)
 {
-    if (any(pixel_pos >= g_global_cb.render_dim)) return;
+	if (any(pixel_pos >= g_global_cb.render_dim)) return;
 	// ----------------------------------------------------------------------------
 	// Fetch geometry data from G-buffers
 
@@ -167,28 +160,24 @@ void IndirectLightingAtPixel(int2 pixel_pos)
 				bounce_direction = L;
 			}
 
+			// A rejected GGX sample (bounce below the surface) leaves both
+			// throughputs at zero; its ray could only add zero, so skip tracing it.
+			if (all(specular_throughput == 0) && all(diffuse_throughput == 0))
+				return;
+
 			float3 gbuf_world_p = ReconstructWorldPosFromGBuffer(pixel_pos);
 
 			// Set up geometry input for primary ray trace
 			PrimaryRayPayload ray_payload = (PrimaryRayPayload)0;
 			ray_payload.start_segment = hit_triangle.segment;
-			ray_payload.hit_segment = -1;
-
 			RayDesc ray   = (RayDesc)0;
 			ray.Origin    = gbuf_world_p + 0.01f * gbuf_normal;
 			ray.Direction = bounce_direction;
 			ray.TMin      = RT_RAY_T_MIN;
 			ray.TMax      = RT_RAY_T_MAX;
 
-			// Trace the primary ray. In VR, bounce rays skip sprites: their
-			// glow already reaches walls through the explosion's real light,
-			// and alpha-testing every sprite per bounce is what made
-			// explosions spike GPU time.
-			uint bounce_mask = ~(RT_RENDER_MASK_PORTALS | RT_RENDER_MASK_COCKPIT);
-			if (g_global_cb.debug_flags & 0x80000000u)
-				bounce_mask &= ~(uint)RT_RENDER_MASK_SPRITES;
-			TracePrimaryRay(ray, ray_payload, pixel_pos, bounce_mask);
-			
+			// Trace the primary ray
+			TracePrimaryRay(ray, ray_payload, pixel_pos, ~(RT_RENDER_MASK_PORTALS | RT_RENDER_MASK_COCKPIT));
 
 			// Set up geometry output from primary ray trace and set non-zero defaults where necessary
 			HitGeometry geo = (HitGeometry)0;
@@ -196,7 +185,7 @@ void IndirectLightingAtPixel(int2 pixel_pos)
 			// Get geometry data from primary ray trace
 			GetHitGeometryFromRay(ray,
 				ray_payload.instance_idx, ray_payload.primitive_idx, ray_payload.barycentrics, ray_payload.hit_distance,
-				0, pixel_pos, g_global_cb.render_dim, geo, false
+				0, pixel_pos, g_global_cb.render_dim, geo
 			);
 			geo.world_p = gbuf_world_p + ray_payload.hit_distance*bounce_direction;
 
@@ -252,9 +241,18 @@ void IndirectLightingAtPixel(int2 pixel_pos)
 	}
 }
 
+// Both entry points share all shading and random sampling. The reference is
+// retained for reproducible A/B timing and image checks on different GPUs.
 [numthreads(INDIRECT_GROUP_X, INDIRECT_GROUP_Y, 1)]
-void IndirectLightingInline(COMPUTE_ARGS) { IndirectLightingAtPixel(pixel_pos); }
+void IndirectLightingInline(COMPUTE_ARGS)
+{
+    IndirectLightingAtPixel(pixel_pos);
+}
+
 [numthreads(GROUP_X, GROUP_Y, 1)]
-void IndirectLightingInlineReference(COMPUTE_ARGS) { IndirectLightingAtPixel(pixel_pos); }
+void IndirectLightingInlineReference(COMPUTE_ARGS)
+{
+    IndirectLightingAtPixel(pixel_pos);
+}
 
 #endif /* INDIRECT_LIGHTING_INLINE_HLSL */

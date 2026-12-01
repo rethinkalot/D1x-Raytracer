@@ -5,9 +5,12 @@
 #include "segment.h"
 #include "textures.h"
 #include "gameseq.h"
+#include "game.h"
+#include <math.h>
 #include "wall.h"
 #include "automap.h"
 #include "render.h"
+#include "RTtexload.h"
 
 // ------------------------------------------------------------------
 // RT includes
@@ -37,6 +40,26 @@ short m_lights_relevance_score[1024] = { 0.0f };
 short m_lights_to_sort[1024];
 int m_lights_found = 0;
 
+// Per-segment light lists, built once per level. The light search walks
+// every reachable segment each frame and used to scan all level lights for
+// each one (segments x lights per frame).
+static short m_seg_first_light[MAX_SEGMENTS];
+static short m_next_light_in_seg[1024];
+
+static void RT_BuildSegmentLightLists(void)
+{
+	for (int s = 0; s < MAX_SEGMENTS; ++s)
+		m_seg_first_light[s] = -1;
+	for (int j = m_light_count - 1; j >= 0; --j) {
+		const short seg = m_lights_seg_ids[j];
+		m_next_light_in_seg[j] = -1;
+		if (seg < 0 || seg >= MAX_SEGMENTS)
+			continue;
+		m_next_light_in_seg[j] = m_seg_first_light[seg];
+		m_seg_first_light[seg] = (short)j;
+	}
+}
+
 RT_Triangle RT_TriangleFromIndices(RT_Vertex* verts, int vert_offset, int v0, int v1, int v2, int tmap, bool portal, int segment, int segment_adjacent)
 {
 	RT_Triangle triangle = { 0 };
@@ -62,7 +85,7 @@ RT_Triangle RT_TriangleFromIndices(RT_Vertex* verts, int vert_offset, int v0, in
 	triangle.uv1 = verts[vert_offset + v1].uv;
 	triangle.uv2 = verts[vert_offset + v2].uv;
 	triangle.color = 0xFFFFFFFF;
-    // Preserve the mine's authored light gradients for the low-cost stock VR fill.
+    // Preserve the mine's authored base illumination for the low-cost VR fill.
     const side* authored_side=&Segments[segment].sides[tmap % MAX_SIDES_PER_SEGMENT];
     const int corners[3]={v0,v1,v2};
     for(int vertex=0;vertex<3;++vertex) {
@@ -75,6 +98,7 @@ RT_Triangle RT_TriangleFromIndices(RT_Vertex* verts, int vert_offset, int v0, in
 	triangle.portal = portal;
 	triangle.segment = segment;
 	triangle.segment_adjacent = segment_adjacent;
+	triangle.terrain = false;
 
 	return triangle;
 }
@@ -109,10 +133,10 @@ void RT_ExtractLightsFromSide(side* side, RT_Vertex* vertices, RT_Vec3 normal, i
 			int num_x = max((int)(uv.x / light_size.x),1);
 			int num_y = max((int)(uv.y / light_size.y),1);
 
-			RT_LOGF(RT_LOGSERVERITY_INFO, "Creating lights in the following directions. {X: %i, Y: %i}", num_x, num_y);
+			con_printf(CON_DEBUG, "Creating lights in the following directions. {X: %i, Y: %i}", num_x, num_y);
 			if(num_x > 1 && num_y > 1)
 			{
-				RT_LOGF(RT_LOGSERVERITY_INFO, "Multiple lights created!");
+				con_printf(CON_DEBUG, "Multiple lights created!");
 				multiple_lights = true;
 			}
 		}
@@ -134,13 +158,15 @@ void RT_ExtractLightsFromSide(side* side, RT_Vertex* vertices, RT_Vec3 normal, i
 
 bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* portals_handle)
 {
+	// This level's bitmaps (including custom mission replacements) are loaded now.
+	RT_CacheLightBitmaps();
 
 	// set all textures next/future state to not loaded
 	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
 	{
 		RT_Material* def = &g_rt_materials[bm_index];
-		if (!def->always_load_texture)
-			def->texture_load_state_next = RT_MaterialTextureLoadState_Unloaded;
+		//if (!def->always_load_texture)
+			def->texture_load_state_next = GameBitmaps[bm_index].bm_flags & BM_FLAG_PAGED_OUT ? RT_MaterialTextureLoadState_Unloaded : RT_MaterialTextureLoadState_Loaded;
 	}
 
 	RT_ArenaMemoryScope(&g_thread_arena)
@@ -164,12 +190,21 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 		{
 			segment *seg = &Segments[seg_id];
 
+			bool has_children = false;
+			for (int side_index = 0; side_index < MAX_SIDES_PER_SEGMENT; side_index++)
+				if (seg->children[side_index] != -1) {
+					has_children = true;
+					break;
+				}
+			if (!has_children) // bogus unconnected segment, for example in front of D2L5 prison (seg 141)
+				continue;
+
 			for (int side_index = 0; side_index < MAX_SIDES_PER_SEGMENT; side_index++)
 			{
 				const int vertex_offset = num_verts;
 				const int indices_offset = num_indices;
 
-				side* s = &seg->sides[side_index];
+				side *s = &seg->sides[side_index];
 				int vertnum_list[4];
 				get_side_verts(&vertnum_list, seg_id, side_index);
 
@@ -199,8 +234,8 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 					//assert(vert.uv.x >= -10.0 && vert.uv.x <= 10.0);
 				}
 
-
-				// Mark invisible walls as portals
+				// Open connections become a separate portal topology mesh. Walls are
+				// present in both meshes so retrace traversal stops at closed doors.
 				bool is_portal = true;
 				bool is_wall = false;
 				if (seg->children[side_index] == -1)
@@ -209,62 +244,45 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 				}
 				else if (s->wall_num != -1)
 				{
-					wall* w = &Walls[s->wall_num];
-					// TODO(daniel): What about blastable wallls?
+					wall *w = &Walls[s->wall_num];
 					if (w->type != WALL_OPEN)
-					{
 						is_wall = true;
-					}
-				}
-				else if (seg->children[side_index] == -2)
-				{
-					is_portal = true;
 				}
 
-				int absolute_side_index = MAX_SIDES_PER_SEGMENT * seg_id + side_index;
+				int absolute_side_index = MAX_SIDES_PER_SEGMENT*seg_id + side_index;
 
-				// Create two different meshes, one for visible level geo and one for portals (including walls) for retracing rays
-
-				// if not a portal surface or is a wall add to regular level geometry
 				if (!is_portal || is_wall)
 				{
 					switch (s->type)
 					{
-					case SIDE_IS_TRI_13:
-						triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
-						triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 1, 2, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
-						break;
-
-					case SIDE_IS_QUAD:
-					case SIDE_IS_TRI_02:
-					default:
-						triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 2, absolute_side_index, false, seg_id, seg->children[side_index]);
-						triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 2, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
-						break;
+						case SIDE_IS_TRI_13:
+							triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
+							triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 1, 2, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
+							break;
+						default:
+							triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 2, absolute_side_index, false, seg_id, seg->children[side_index]);
+							triangles[num_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 2, 3, absolute_side_index, false, seg_id, seg->children[side_index]);
+							break;
 					}
+					RT_ExtractLightsFromSide(s, &verts[vertex_offset], triangles[num_triangles - 1].normal0, seg_id);
 				}
-				
-				if (is_portal || is_wall) // portals and walls to portals mesh
+
+				if (is_portal || is_wall)
 				{
 					switch (s->type)
 					{
-					case SIDE_IS_TRI_13:
-						portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
-						portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 1, 2, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
-						break;
-
-					case SIDE_IS_QUAD:
-					case SIDE_IS_TRI_02:
-					default:
-						portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 2, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
-						portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 2, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
-						break;
+						case SIDE_IS_TRI_13:
+							portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
+							portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 1, 2, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
+							break;
+						default:
+							portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 1, 2, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
+							portal_triangles[num_portal_triangles++] = RT_TriangleFromIndices(verts, vertex_offset, 0, 2, 3, absolute_side_index, is_portal, seg_id, seg->children[side_index]);
+							break;
 					}
 				}
-				
-				
-				RT_ExtractLightsFromSide(s, &verts[vertex_offset], triangles[num_triangles - 1].normal0, seg_id);
 
+				#if 0
 				// Set tmaps next/future state to loaded so they will be loaded into memory
 				for (char topbottom = 0; topbottom < 2; topbottom++)
 				{
@@ -309,8 +327,10 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 							frame_index = piggy_find_bitmap(animation_frame_name);
 
 							RT_Material* def = &g_rt_materials[frame_index.index];
-							if (frame_index.index != 0 && !def->always_load_texture)
+							if (frame_index.index != 0 && !def->always_load_texture) {
+								assert(def->texture_load_state_next == RT_MaterialTextureLoadState_Loaded);
 								def->texture_load_state_next = RT_MaterialTextureLoadState_Loaded;
+							}
 
 							frame_num++;
 
@@ -320,11 +340,13 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 					{
 						// set this material to load
 						RT_Material* def = &g_rt_materials[bm_index];
-						if (!def->always_load_texture)
+						if (!def->always_load_texture) {
+							assert(def->texture_load_state_next == RT_MaterialTextureLoadState_Loaded);
 							def->texture_load_state_next = RT_MaterialTextureLoadState_Loaded;
+						}
 					}
 				}
-				
+				#endif
 			}
 		}
 
@@ -339,25 +361,26 @@ bool RT_UploadLevelGeometry(RT_ResourceHandle* level_handle, RT_ResourceHandle* 
 			.triangles      = triangles,
 		};
 
-		RT_LOGF(RT_LOGSERVERITY_INFO, "UPLOADING MESH >>\n");
+		con_printf(CON_DEBUG, "UPLOADING MESH >>\n");
 		*level_handle = RT_UploadMesh(&params);
-		RT_LOGF(RT_LOGSERVERITY_INFO, "UPLOADING MESH OK\n");
+		con_printf(CON_DEBUG, "UPLOADING MESH OK\n");
 
-		RT_UploadMeshParams params_portals =
+		RT_UploadMeshParams portal_params =
 		{
 			.triangle_count = num_portal_triangles,
 			.triangles = portal_triangles,
 		};
+		*portals_handle = RT_UploadMesh(&portal_params);
 
-		RT_LOGF(RT_LOGSERVERITY_INFO, "UPLOADING MESH >>\n");
-		*portals_handle = RT_UploadMesh(&params_portals);
-		RT_LOGF(RT_LOGSERVERITY_INFO, "UPLOADING MESH OK\n");
-
-		// load and unload materials based on if they are needed for this level.
-		RT_SyncMaterialStates();
+		RT_BuildSegmentLightLists();
 	}
 
-	return true;
+	// load and unload materials based on if they are needed for this level.
+	g_rt_texload_show_progress = true;  // "Loading textures... N/M" while this level's textures load
+	RT_SyncMaterialStates();
+	g_rt_texload_show_progress = false;
+
+	return level_handle->index != 0 && portals_handle->index != 0;
 }
 
 bool RT_UnloadLevel()
@@ -371,17 +394,14 @@ bool RT_UnloadLevel()
 		m_light_count = 0;
 		memset(m_lights, 0, sizeof(RT_Light) * 1024);
 
-		return true;
 	}
-
-	// now unload the version with portals
 	if (RT_RESOURCE_HANDLE_VALID(g_level_with_portals_resource))
 	{
 		RT_ReleaseMesh(g_level_with_portals_resource);
 		g_level_with_portals_resource = RT_RESOURCE_HANDLE_NULL;
-
-		return true;
 	}
+	if (!RT_RESOURCE_HANDLE_VALID(g_level_resource) && !RT_RESOURCE_HANDLE_VALID(g_level_with_portals_resource))
+		return true;
 
 	return false;
 }
@@ -412,11 +432,9 @@ void RT_RenderLevel(RT_Vec3 player_pos)
 	RT_FindAndSubmitNearbyLights(player_pos);
 
 	RT_Mat4 mat = RT_Mat4Identity();
-	
-	// render each mesh on the proper render mask
-	RT_RaytraceMesh(g_level_resource, &mat, &mat, RT_RENDER_MASK_LEVELGEOMETRY);
-	if(RT_GetRetraceRays())
-		RT_RaytraceMesh(g_level_with_portals_resource, &mat, &mat, RT_RENDER_MASK_PORTALS);
+	RT_RaytraceMeshMasked(g_level_resource, &mat, &mat, RT_RENDER_MASK_LEVELGEOMETRY);
+	if (RT_GetRetraceRays())
+		RT_RaytraceMeshMasked(g_level_with_portals_resource, &mat, &mat, RT_RENDER_MASK_PORTALS);
 }
 
 void TraverseSegmentsForLights(short seg_num, uint8_t* visit_list, uint8_t* lights_added, int curr_rec_depth, RT_Vec3 curr_seg_entry_pos, float curr_segment_distance) {
@@ -430,6 +448,38 @@ void TraverseSegmentsForLights(short seg_num, uint8_t* visit_list, uint8_t* ligh
 
 	// Mark this segment as visited
 	visit_list[seg_num] = 1;
+
+	// Include the segment itself, even when all connecting doors are shut.
+	// Upload all the lights in this segment
+	for (int j = m_seg_first_light[seg_num]; j >= 0 && j < m_light_count; j = m_next_light_in_seg[j]) {
+		// Lights destroyed since load have their segment cleared
+		if (m_lights_seg_ids[j] != seg_num) 
+			continue;
+
+		// Filter out lights that have already been added - this should fix the issue with lights being added twice
+		if (lights_added[j] != 0)
+			continue;
+
+		// Filter out lights that are too far away from the camera - direct path
+		const float distance_from_player = RT_Vec3Length(RT_Vec3Sub(RT_Vec3Fromvms_vector(&Viewer->pos), RT_TranslationFromMat34(m_lights[j].transform)));
+		if (distance_from_player > max_distance)
+			continue;
+
+		// Filter out lights that are too far away from the camera - segment distance - this is broken, don't use it
+		//const float distance_from_seg_entry_pos = RT_Vec3Length(RT_Vec3Sub(curr_seg_entry_pos, RT_TranslationFromMat34(m_lights[j].transform)));
+		//if (distance_from_seg_entry_pos > max_seg_distance)
+		//	continue;
+
+		// Mark this light as added
+		lights_added[j] = 1;
+
+		// The lower the value, the more relevant the light is
+		m_lights_relevance_score[m_lights_found] = (float)curr_rec_depth;
+		m_lights_to_sort[m_lights_found] = j;
+		++m_lights_found;
+		
+	}
+
 
 	// For the current segment, go over all the sides
 	segment* seg = &Segments[seg_num];
@@ -446,41 +496,9 @@ void TraverseSegmentsForLights(short seg_num, uint8_t* visit_list, uint8_t* ligh
 		if (seg_num_child < 0)
 			continue;
 
-		// Upload all the lights in this segment
-		for (int j = 0; j < m_light_count; ++j) {
-			// Filter out lights that aren't in this segment
-			if (m_lights_seg_ids[j] == -1)
-				continue;
-			if (m_lights_seg_ids[j] != seg_num_child) 
-				continue;
-
-			// Filter out lights that have already been added - this should fix the issue with lights being added twice
-			if (lights_added[j] != 0)
-				continue;
-
-			// Filter out lights that are too far away from the camera - direct path
-			const float distance_from_player = RT_Vec3Length(RT_Vec3Sub(RT_Vec3Fromvms_vector(&Viewer->pos), RT_TranslationFromMat34(m_lights[j].transform)));
-			if (distance_from_player > max_distance)
-				continue;
-
-			// Filter out lights that are too far away from the camera - segment distance - this is broken, don't use it
-			//const float distance_from_seg_entry_pos = RT_Vec3Length(RT_Vec3Sub(curr_seg_entry_pos, RT_TranslationFromMat34(m_lights[j].transform)));
-			//if (distance_from_seg_entry_pos > max_seg_distance)
-			//	continue;
-
-			// Mark this light as added
-			lights_added[j] = 1;
-
-			// The lower the value, the more relevant the light is
-			m_lights_relevance_score[m_lights_found] = (float)curr_rec_depth;
-			m_lights_to_sort[m_lights_found] = j;
-			++m_lights_found;
-			
-		}
-
 		// Find the current segment's side's vertices
 		RT_Vec3 verts[4];
-		for (size_t j = 0; j < _countof(Side_to_verts_int[j]); ++j) {
+		for (size_t j = 0; j < _countof(Side_to_verts_int[i]); ++j) {
 			// Get one of the vertices of the side
 			verts[j] = RT_Vec3Fromvms_vector(&Vertices[Segments[seg_num_child].verts[Side_to_verts_int[i][j]]]);
 		}
@@ -529,6 +547,26 @@ void RT_UpdateLight(int index)
 	
 }
 
+// Monitor signs (misc060) flash low green with the odd white flicker, like a live screen.
+// The light goes out with the sign (RT_BlowUpLight); the definition's emission sets the level.
+static void RT_FlashSignLights(void)
+{
+	const float t = (float)((double)GameTime64 / 65536.0);
+	for (int i = 0; i < m_light_count; i++)
+	{
+		const RT_LightDefinition *def = &g_light_definitions[m_lights_definitions[i]];
+		if (strncmp(def->name, "misc060", 7) != 0)
+			continue;
+		const float phase = (float)i * 1.7f;
+		const float pulse = 0.55f + 0.45f * (0.5f + 0.5f * sinf(t * 7.3f + phase));
+		const float white = powf(0.5f + 0.5f * sinf(t * 2.1f + phase * 0.6f), 8.0f);
+		const float spark = fmodf(t * 9.0f + phase, 4.0f) < 0.18f ? 1.6f : 1.0f;
+		const float level = (def->emission.x + def->emission.y + def->emission.z) / 3.0f;
+		RT_Vec3 c = RT_Vec3Add(RT_Vec3Muls(def->emission, 1.0f - white), RT_Vec3FromScalar(level * 1.2f * white));
+		m_lights[i].emission = RT_PackRGBE(RT_Vec3Muls(c, pulse * spark * g_light_multiplier));
+	}
+}
+
 void RT_FindAndSubmitNearbyLights(RT_Vec3 player_pos)
 {
 	int total = 0;
@@ -545,6 +583,7 @@ void RT_FindAndSubmitNearbyLights(RT_Vec3 player_pos)
 			RT_VisualizeLight(&m_lights[i]);
 		}
 	}
+	RT_FlashSignLights();
 
 	if (light_culling_heuristic == 0){
 		for (int i = 0; i < m_light_count; i++) 
@@ -570,22 +609,22 @@ void RT_FindAndSubmitNearbyLights(RT_Vec3 player_pos)
 
 		// If the number of lights exceeds the max number of lights, we need to pick the best ones
 		if (m_lights_found > max_lights) {
-			// Bubble sort them based on segment distance. We want the ones with the lowest number to appear first in the list
-			for (int end = m_lights_found - 1; end > 0; --end) {
-				for (int i = 0; i < end; ++i) {
-					if (m_lights_relevance_score[i + 0] > m_lights_relevance_score[i + 1]) {
-						// Swap the scores
-						const short temp1 = m_lights_relevance_score[i + 0];
-						m_lights_relevance_score[i + 0] = m_lights_relevance_score[i + 1];
-						m_lights_relevance_score[i + 1] = temp1;
-
-						// Swap the indices in the list
-						const short temp2 = m_lights_to_sort[i + 0];
-						m_lights_to_sort[i + 0] = m_lights_to_sort[i + 1];
-						m_lights_to_sort[i + 1] = temp2;
-					}
-				}
+			// Order by segment distance, nearest first. Scores are small integers
+			// (traversal depth), so a stable counting sort gives exactly the order the
+			// previous bubble sort produced, in linear rather than quadratic time.
+			int bucket_start[257] = { 0 };
+			short sorted[_countof(m_lights_to_sort)];
+			for (int i = 0; i < m_lights_found; ++i) {
+				const int depth = RT_CLAMP(m_lights_relevance_score[i], 0, 255);
+				bucket_start[depth + 1]++;
 			}
+			for (int d = 0; d < 256; ++d)
+				bucket_start[d + 1] += bucket_start[d];
+			for (int i = 0; i < m_lights_found; ++i) {
+				const int depth = RT_CLAMP(m_lights_relevance_score[i], 0, 255);
+				sorted[bucket_start[depth]++] = m_lights_to_sort[i];
+			}
+			memcpy(m_lights_to_sort, sorted, sizeof(short) * m_lights_found);
 
 			// We only want to upload the best ones
 			m_lights_found = max_lights;
@@ -601,4 +640,11 @@ void RT_FindAndSubmitNearbyLights(RT_Vec3 player_pos)
 
 	g_pending_light_update = false;
 	g_active_lights = total;
+}
+
+void RT_BlowUpLight(side *sd)
+{
+	for (int i = 0; i < m_light_count; ++i)
+		if (m_extracted_light_sides[i] == sd)
+			m_lights_seg_ids[i] = -1;
 }

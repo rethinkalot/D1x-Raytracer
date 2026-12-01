@@ -1,4 +1,4 @@
-#Cmake for all the third_party libraries, they will be compiled or collected here.
+﻿#Cmake for all the third_party libraries, they will be compiled or collected here.
 cmake_minimum_required (VERSION 3.8)
 
 add_library(DX12_ShaderCompiler INTERFACE

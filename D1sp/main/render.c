@@ -27,6 +27,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "bm.h"
 #include "texmap.h"
 #include "render.h"
+#include "config.h"
 #include "game.h"
 #include "object.h"
 #include "laser.h"
@@ -51,6 +52,12 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "timer.h"
 #include "effects.h"
 #include "playsave.h"
+#include "cockpit3d.h"
+#include "vr.h"
+#include "shieldfx.h"
+#ifdef OGL
+#include "shieldfx_gl.h"
+#endif
 #ifdef OGL
 #include "ogl_init.h"
 #endif
@@ -91,6 +98,24 @@ vms_vector Viewer_eye;  //valid during render
 int	N_render_segs;
 
 fix Render_zoom = 0x9000;					//the player's zoom factor
+
+// FOV slider: single player and co-op only. Every other multiplayer mode is standard 90.
+int game_fov(void)
+{
+	return (!(Game_mode & GM_MULTI) || (Game_mode & GM_MULTI_COOP)) ? GameCfg.FOV : 90;
+}
+
+// Horizontal FOV (Graphics menu) -> zoom, the same math as D2 and the raytracer: vertical FOV from
+// the horizontal one and the screen's shape, zoom = tan(vertical / 2). 90 at 16:9 = stock 0x9000.
+static fix render_fov_zoom(void)
+{
+	float aspect = 16.0f / 9.0f, h, v;
+	if (grd_curscreen && grd_curscreen->sc_w > 0 && grd_curscreen->sc_h > 0)
+		aspect = (float)grd_curscreen->sc_w / (float)grd_curscreen->sc_h;
+	h = (float)game_fov() * 3.14159265f / 180.0f;
+	v = 2.0f * atanf(tanf(h * 0.5f) / aspect);
+	return fl2f(tanf(v * 0.5f));
+}
 
 #ifndef NDEBUG
 ubyte object_rendered[MAX_OBJECTS];
@@ -1365,13 +1390,15 @@ fix Zoom_factor=F1_0;
 void render_frame(fix eye_offset)
 {
 	int start_seg_num;
+	vms_matrix vr_view;
+	int use_vr_view = 0;
 
 	if (Endlevel_sequence) {
 		render_endlevel_frame(eye_offset);
 		return;
 	}
 
-	if ( Newdemo_state == ND_STATE_RECORDING )	{
+	if ( Newdemo_state == ND_STATE_RECORDING && !VR_eye_pass )	{
 		if (eye_offset >= 0 )	{
 			newdemo_record_start_frame(FrameTime );
 			newdemo_record_viewer_object(Viewer);
@@ -1396,12 +1423,31 @@ void render_frame(fix eye_offset)
 		Viewer_eye = Viewer->pos;
 	#endif
 
+	// VR eye: the ship's view (rear view included) with the head pose on top.
+	if (VR_eye_pass) {
+		vms_matrix vr_base = Viewer->orient;
+		if (Rear_view && (Viewer==ConsoleObject)) {
+			vms_matrix headm;
+			vms_angvec back;
+			back.p = back.b = 0;
+			back.h = 0x7fff;
+			vm_angles_2_matrix(&headm,&back);
+			vm_matrix_x_matrix(&vr_base,&Viewer->orient,&headm);
+		}
+		vr_apply_eye(&vr_base, &Viewer->pos, &vr_view, &Viewer_eye);
+		use_vr_view = 1;
+	}
+
 	start_seg_num = find_point_seg(&Viewer_eye,Viewer->segnum);
 
 	if (start_seg_num==-1)
 		start_seg_num = Viewer->segnum;
 
-	if (Rear_view && (Viewer==ConsoleObject)) {
+	Render_zoom = render_fov_zoom();
+
+	if (use_vr_view) {
+		g3_set_view_matrix(&Viewer_eye,&vr_view,Render_zoom);
+	} else if (Rear_view && (Viewer==ConsoleObject)) {
 		vms_matrix headm,viewm;
 		Player_head_angles.p = Player_head_angles.b = 0;
 		Player_head_angles.h = 0x7fff;
@@ -1430,6 +1476,19 @@ void render_frame(fix eye_offset)
 	}
 
 	render_mine(start_seg_num,eye_offset);
+
+#ifdef OGL
+	// Shield bubbles on players (same effect as the raytracer).
+	// Once per frame: on the desktop view, or on the first VR eye (in VR
+	// the desktop view does not draw the world, so it never gets here).
+	if (VR_eye_pass <= 1)
+		shieldfx_frame();
+	ogl_draw_shield_bubbles();
+#endif
+
+	// 3D cockpit model. Not while dead: the camera has left the ship (death cam).
+	if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D && !Player_is_dead && !eye_offset)
+		cockpit3d_draw();
 
 	g3_end_frame();
 }

@@ -50,6 +50,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "fuelcen.h"
 #include "cntrlcen.h"
 #include "gameseg.h"
+#include "shieldfx.h"
 
 #define EXPLOSION_SCALE fl2f(2.5)		//explosion is the obj size times this  
 
@@ -203,7 +204,9 @@ object *object_create_explosion_sub(object *objp, short segnum, vms_vector * pos
 										multi_send_damage(damage, obj0p->shields, obj_type, 0, DAMAGE_BLAST, objp);
 									}
 
-									// Explosions CAN be friendly fire.
+									// Splash damage hits the shields too: ripple on the
+									// side facing the blast. Explosions CAN be friendly fire.
+									shieldfx_player_hit(obj0p, objp, position, damage);
 									apply_damage_to_player(obj0p, killer, damage, 1);
 								}
 							}

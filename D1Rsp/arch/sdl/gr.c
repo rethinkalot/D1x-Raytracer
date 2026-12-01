@@ -13,11 +13,12 @@
 #include "grdef.h"
 #include "palette.h"
 #include "u_mem.h"
+#include "dxxerror.h"
 #include "vers_id.h"
 #include "gamefont.h"
 #include "args.h"
 #include "config.h"
-#include "logger.h"
+#include "timer.h"
 
 int sdl_video_flags = SDL_SWSURFACE | SDL_HWPALETTE | SDL_DOUBLEBUF;
 SDL_Surface *screen,*canvas;
@@ -33,6 +34,26 @@ void gr_flip()
 
 	SDL_BlitSurface(canvas, &src, screen, &dest);
 	SDL_Flip(screen);
+}
+
+// Can this backend control vsync? No -- SDL 1.2 offers no such API.
+//
+// SDL 1.2 has no equivalent of SDL2's SDL_GL_SetSwapInterval() /
+// SDL_RenderSetVSync(), no way to enable or disable vsync, and no way to read
+// the current refresh rate. A driver may still apply vsync on its own, but the
+// application can neither observe nor influence that.
+//
+// Historically GameCfg.VSync was used here without any such capability check,
+// and every consumer of it merely did `GameCfg.VSync ? MAXIMUM_FPS : fps`. That
+// silently overrode the user's chosen frame rate rather than enabling anything,
+// which is precisely the kind of misleading control this query exists to
+// prevent. Reporting 0 keeps the option hidden on this backend.
+//
+// A future SDL2-based backend should return non-zero once the swap interval is
+// genuinely wired up, and the option will appear automatically.
+int gr_vsync_supported(void)
+{
+	return 0;
 }
 
 // Set the buffer to draw to. 0 is front, 1 is back
@@ -98,8 +119,14 @@ int gr_set_mode(u_int32_t mode)
 	h=SM_H(mode);
 	screen=NULL;
 
+	sdl_video_flags = (sdl_video_flags & ~SDL_NOFRAME) | (GameCfg.BorderlessWindow ? SDL_NOFRAME : 0);
+
 	SDL_WM_SetCaption(DESCENT_VERSION, "Descent");
-	SDL_WM_SetIcon( SDL_LoadBMP( "d1x-rebirth.bmp" ), NULL );
+	SDL_Surface *icon = SDL_LoadBMP( "d1x-redux.bmp" );
+	if (icon) {
+		SDL_WM_SetIcon( icon, NULL );
+		SDL_FreeSurface( icon );
+	}
 
 	if(SDL_VideoModeOK(w,h,GameArg.DbgBpp,sdl_video_flags))
 	{
@@ -107,7 +134,7 @@ int gr_set_mode(u_int32_t mode)
 	}
 	else
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Cannot set %ix%i. Fallback to 640x480\n", w, h);
+		con_printf(CON_URGENT,"Cannot set %ix%i. Fallback to 640x480\n",w,h);
 		w=640;
 		h=480;
 		Game_screen_mode=mode=SM(w,h);
@@ -116,14 +143,14 @@ int gr_set_mode(u_int32_t mode)
 
 	if (screen == NULL)
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Could not set %dx%dx%d video mode\n", w, h, GameArg.DbgBpp);
+		Error("Could not set %dx%dx%d video mode\n",w,h,GameArg.DbgBpp);
 		exit(1);
 	}
 
 	canvas = SDL_CreateRGBSurface(sdl_video_flags, w, h, 8, 0, 0, 0, 0);
 	if (canvas == NULL)
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Could not create canvas surface\n");
+		Error("Could not create canvas surface\n");
 		exit(1);
 	}
 
@@ -168,9 +195,13 @@ int gr_init(int mode)
 	if (gr_installed==1)
 		return -1;
 
+	// Raise the system timer resolution to 1ms BEFORE anything timing sensitive.
+	// Needed so the FPS cap can actually hit sub-15ms frame budgets.
+	timer_set_high_res();
+
 	if (SDL_Init(SDL_INIT_VIDEO) < 0)
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "SDL library video initialisation failed: %s.", SDL_GetError());
+		Error("SDL library video initialisation failed: %s.",SDL_GetError());
 	}
 
 	MALLOC( grd_curscreen,grs_screen,1 );
@@ -182,11 +213,11 @@ int gr_init(int mode)
 	if (GameArg.SysNoBorders)
 		sdl_video_flags|=SDL_NOFRAME;
 
-	//if (GameArg.DbgSdlHWSurface)
-	//	sdl_video_flags|=SDL_HWSURFACE;
+	if (GameArg.DbgSdlHWSurface)
+		sdl_video_flags|=SDL_HWSURFACE;
 
-	//if (GameArg.DbgSdlASyncBlit)
-	//	sdl_video_flags|=SDL_ASYNCBLIT;
+	if (GameArg.DbgSdlASyncBlit)
+		sdl_video_flags|=SDL_ASYNCBLIT;
 
 	// Set the mode.
 	if ((retcode=gr_set_mode(mode)))

@@ -17,7 +17,7 @@ uint64_t EyeAllocationBytes(unsigned w,unsigned h) {
         desc.Width=((output ? w : render.width)+sx-1)/sx;desc.Height=((output ? h : render.height)+sy-1)/sy; \
         const uint64_t allocation=g_d3d.device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes; \
         if(allocation==UINT64_MAX) return UINT64_MAX; \
-        bytes+=allocation*(RenderTarget_##name==RenderTarget_color_final ? 2u : 1u); } }
+        bytes+=allocation*2u; } }
     RT_RENDER_TARGETS(ESTIMATE_EYE)
 #undef ESTIMATE_EYE
     return bytes;

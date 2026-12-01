@@ -38,6 +38,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "polyobj.h"
 #include "robot.h"
 #include "weapon.h"
+#include "gauss.h"
 #include "timer.h"
 #include "player.h"
 #include "sounds.h"
@@ -47,8 +48,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "physics.h"
 #include "hudmsg.h"
 #include "playsave.h"
-#include "logger.h"
-#include "palette.h"
 
 #define NEWHOMER
 
@@ -59,6 +58,14 @@ int find_homing_object_complete(vms_vector *curpos, object *tracker, int track_o
 //---------------------------------------------------------------------------------
 // Called by render code.... determines if the laser is from a robot or the
 // player and calls the appropriate routine.
+
+// Guns of the ship whose cockpit we are in play centered: our own, or the ship an observer
+// follows in first person (its gun tips sit beside the camera and would pan hard to one side).
+static int fire_sound_is_local(int parent_objnum)
+{
+	return parent_objnum == Viewer-Objects ||
+		(is_observing_player() && !Obs_at_distance && parent_objnum == Players[Current_obs_player].objnum);
+}
 
 void Laser_render(object *obj)
 {
@@ -72,7 +79,7 @@ void Laser_render(object *obj)
 	case WEAPON_TYPE_MISSILE:
 		break;
 	default:
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Invalid weapon type in Laser_render\n" );
+		Error( "Invalid weapon type in Laser_render\n" );
 	}
 #endif
 
@@ -89,7 +96,7 @@ void Laser_render(object *obj)
 	case WEAPON_RENDER_VCLIP:
 		Int3();	//	Oops, not supported, type added by mk on 09/09/94, but not for lasers...
 	default:
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Invalid weapon render type in Laser_render\n" );
+		Error( "Invalid weapon render type in Laser_render\n" );
 	}
 
 }
@@ -172,14 +179,18 @@ int laser_are_related( int o1, int o2 )
 	return 0;
 }
 
-void do_muzzle_stuff(int segnum, vms_vector *pos, vms_vector* color)
+#ifdef RT_DX12
+void do_muzzle_stuff(int segnum, vms_vector *pos, vms_vector *color)
+#else
+void do_muzzle_stuff(int segnum, vms_vector *pos)
+#endif
 {
 	Muzzle_data[Muzzle_queue_index].create_time = timer_query();
 	Muzzle_data[Muzzle_queue_index].segnum = segnum;
 	Muzzle_data[Muzzle_queue_index].pos = *pos;
 #ifdef RT_DX12
 	Muzzle_data[Muzzle_queue_index].RT_muzzleColor = *color;
-#endif RT_DX12
+#endif
 	Muzzle_queue_index++;
 	if (Muzzle_queue_index >= MUZZLE_QUEUE_MAX)
 		Muzzle_queue_index = 0;
@@ -203,6 +214,17 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 
 	if ( (weapon_type<0) || (weapon_type>=N_weapon_types) )
 		weapon_type = 0;
+
+	//	Don't let homing blobs make muzzle flash.
+	if (Objects[parent].type == OBJ_ROBOT)
+	{
+#ifdef RT_DX12
+		vms_vector lasercolor = {0};
+		do_muzzle_stuff(segnum, position, &lasercolor);
+#else
+		do_muzzle_stuff(segnum, position);
+#endif
+	}
 
 	switch( Weapon_info[weapon_type].render_type )	{
 	case WEAPON_RENDER_BLOB:
@@ -228,7 +250,7 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 		laser_length = 0;
 		break;
 	default:
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Invalid weapon render type in Laser_create_new\n" );
+		Error( "Invalid weapon render type in Laser_create_new\n" );
 	}
 
 	// Add to object list
@@ -262,8 +284,10 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 			//	Fusion damage was boosted by mk on 3/27 (for reg 1.1 release), but we only want it to apply to single player games.
 			if (Game_mode & GM_MULTI)
 				obj->ctype.laser_info.multiplier /= 2;
-		} else if ((weapon_type == LASER_ID) && (Players[Objects[parent].id].flags & PLAYER_FLAGS_QUAD_LASERS))
-			obj->ctype.laser_info.multiplier = F1_0*3/4;
+		}
+		// This original code was never executed since the LASER_ID constant referred to a robot weapon
+		//	else if ((weapon_type == LASER_ID) && (Players[Objects[parent].id].flags & PLAYER_FLAGS_QUAD_LASERS))
+		//		obj->ctype.laser_info.multiplier = F1_0*3/4;
 	}
 
 
@@ -316,7 +340,8 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 	if ((obj->render_type == RT_POLYOBJ) || (Weapon_info[obj->id].homing_flag))
 		vm_vector_2_matrix( &obj->orient,direction, &Objects[parent].orient.uvec ,NULL);
 
-	if (( &Objects[parent] != Viewer ) && (Objects[parent].type != OBJ_WEAPON))	{
+	if (( &Objects[parent] != Viewer ) && (Objects[parent].type != OBJ_WEAPON) &&
+		(!is_observer() || !PlayerCfg.ObsHideEnergyWeaponMuzzle[get_observer_game_mode()] || weapon_type == VULCAN_ID || Weapon_info[weapon_type].damage_radius)) {
 		// Muzzle flash
 		if (Weapon_info[obj->id].flash_vclip > -1 )
 			object_create_muzzle_flash( obj->segnum, &obj->pos, Weapon_info[obj->id].flash_size, Weapon_info[obj->id].flash_vclip );
@@ -326,8 +351,8 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 	volume = F1_0;
 	if (Weapon_info[obj->id].flash_sound > -1 )	{
 		if (make_sound)	{
-			if ( parent == (Viewer-Objects) )	{
-				if (weapon_type == VULCAN_ID)	// Make your own vulcan gun  1/2 as loud.
+			if ( fire_sound_is_local(parent) )	{
+				if (weapon_type == VULCAN_ID && !gauss_mode())	// Make your own vulcan gun  1/2 as loud. (Gauss: full, as in D2)
 					volume = F1_0 / 2;
 				if(weapon_type == PLASMA_ID && PlayerCfg.QuietPlasma)  // Plasma's a bit loud, too
 					volume = F1_0  * 3 / 4; 
@@ -337,7 +362,7 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 					volume = F1_0  * 3 / 4; 
 
 				if(Weapon_info[obj->id].flash_sound == 22) {  // Reactor ball
-					if ((Game_mode & GM_OBSERVER) != 0)
+					if (is_observer())
 						volume = F1_0  * 3 / 16;
 					else
 						volume = F1_0  * 3 / 4;
@@ -413,31 +438,6 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 
 	if ((obj->type == OBJ_WEAPON) && (obj->id == FLARE_ID))
 		obj->lifeleft += (d_rand()-16384) << 2;		//	add in -2..2 seconds
-
-
-
-	//	Don't let homing blobs make muzzle flash.
-	if (Objects[parent].type == OBJ_ROBOT || Objects[parent].type == OBJ_PLAYER)
-	{
-		vms_vector lasercolor = {0};
-		polymodel* polyModel = &Polygon_models[obj->rtype.pobj_info.model_num];
-
-			polymodel* po = &Polygon_models[obj->rtype.pobj_info.model_num];
-			if (po->n_textures <= 0)
-			{
-				int color = g3_poly_get_color(po->model_data);
-				if (color)
-				{
-					lasercolor.x = gr_current_pal[color * 3] * 500;
-					lasercolor.y = gr_current_pal[color * 3 + 1] * 500;
-					lasercolor.z = gr_current_pal[color * 3 + 2] * 500;
-				}
-			}
-
-		do_muzzle_stuff(segnum, position, &lasercolor);
-	}
-		
-	
 
 	return objnum;
 }
@@ -718,7 +718,7 @@ int track_track_goal(int track_goal, object *tracker, fix *dot, unsigned int hom
 #ifdef NEWHOMER
 	if (object_is_trackable(track_goal, tracker, dot)) {  // CED -- && (tracker - Objects) is useless
 		return track_goal;
-	} else if ((((tracker-Objects) ^ homerFrameCount) % 4) == 0) // CED -- Reverted to 1994 original release code, with homer frame count
+	} else if (((homerFrameCount - tracker->ctype.laser_info.creation_framecount) % 4) == 0) // CED -- Reverted to 1994 original release code, with homer frame count
 #else
 	//	Every 8 frames for each object, scan all objects.
 	if (object_is_trackable(track_goal, tracker, dot) && ((((tracker-Objects) ^ d_tick_count) % 8) != 0)) {
@@ -789,10 +789,10 @@ void Laser_player_fire_spread_delay(object *obj, int laser_type, int gun_num, fi
 	// Find the initial position of the laser
 	pnt = &Player_ship->gun_points[gun_num];
 
-	// double gx = (double)(pnt->x) / (double)(F1_0);
-	// double gy = (double)(pnt->y) / (double)(F1_0);
-	// double gz = (double)(pnt->z) / (double)(F1_0);
-	// RT_LOGF(RT_LOGSERVERITY_MEDIUM, "Creating weapon at offset %f, %f, %f\n", gx, gy, gz);
+//double gx = (double)(pnt->x) / (double)(F1_0); 
+//double gy = (double)(pnt->y) / (double)(F1_0); 
+//double gz = (double)(pnt->z) / (double)(F1_0); 
+//con_printf(CON_NORMAL, "Creating weapon at offset %f, %f, %f\n", gx, gy, gz); 
 
 	vm_copy_transpose_matrix(&m,&obj->orient);
 	vm_vec_rotate(&gun_point,pnt,&m);
@@ -916,7 +916,10 @@ void Flare_create(object *obj)
 
 		#ifdef NETWORK
 		if (Game_mode & GM_MULTI)
+		{
 			multi_send_fire(FLARE_ID+MISSILE_ADJUST, 0, 0, 1, -1);
+			multi_send_ship_status();
+		}
 		#endif
 	}
 
@@ -1006,8 +1009,11 @@ void Laser_do_weapon_sequence(object *obj, int doHomerFrame, fix idealHomerFrame
 
 					dist_to_player = vm_vec_dist_quick(&obj->pos, &Objects[track_goal].pos);
 					if ((dist_to_player < Players[Player_num].homing_object_dist) || (Players[Player_num].homing_object_dist < 0))
+					{
 						Players[Player_num].homing_object_dist = dist_to_player;
-
+						if (Game_mode & GM_MULTI)
+							multi_send_ship_status();
+					}
 				}
 			}
 
@@ -1019,7 +1025,7 @@ void Laser_do_weapon_sequence(object *obj, int doHomerFrame, fix idealHomerFrame
 
 				vm_vec_normalize_quick(&vector_to_object);
 				temp_vec = obj->mtype.phys_info.velocity;
-				speed = vm_vec_normalize(&temp_vec);
+				speed = vm_vec_normalize_quick(&temp_vec);
 				max_speed = Weapon_info[obj->id].speed[Difficulty_level];
 				if (speed+F1_0 < max_speed) {
 					speed += fixmul(max_speed, idealHomerFrameTime/2);  // CED 
@@ -1035,7 +1041,7 @@ void Laser_do_weapon_sequence(object *obj, int doHomerFrame, fix idealHomerFrame
 				//	The boss' smart children track better...
 				if (Weapon_info[obj->id].render_type != WEAPON_RENDER_POLYMODEL)
 					vm_vec_add2(&temp_vec, &vector_to_object);
-				vm_vec_normalize(&temp_vec);
+				vm_vec_normalize_quick(&temp_vec);
 				vm_vec_scale(&temp_vec, speed);
 				obj->mtype.phys_info.velocity = temp_vec;
 
@@ -1140,7 +1146,7 @@ void do_laser_firing_player(void)
 	if (Player_is_dead)
 		return;
 
-	weapon_index = Primary_weapon_to_weapon_info[Primary_weapon];
+	weapon_index = Primary_weapon_to_weapon_info[Players[Player_num].primary_weapon];
 	energy_used = Weapon_info[weapon_index].energy_usage;
 
 	if (Difficulty_level < 2)
@@ -1149,7 +1155,7 @@ void do_laser_firing_player(void)
 	ammo_used = Weapon_info[weapon_index].ammo_usage;
 
 	while (Next_laser_fire_time <= GameTime64) {
-		if	((plp->energy >= energy_used) || ((Primary_weapon == VULCAN_INDEX) && (plp->primary_ammo[Primary_weapon] >= ammo_used)) ) {
+		if	((plp->energy >= energy_used) || ((Players[Player_num].primary_weapon == VULCAN_INDEX) && (plp->primary_ammo[Players[Player_num].primary_weapon] >= ammo_used)) ) {
 			int laser_level, flags, fire_frame_overhead = 0;
 
 			if (GameTime64 - Next_laser_fire_time <= FrameTime) // if firing is prolonged by FrameTime overhead, let's try to fix that.
@@ -1166,7 +1172,7 @@ void do_laser_firing_player(void)
 
 			flags = 0;
 
-			if (Primary_weapon == SPREADFIRE_INDEX) {
+			if (Players[Player_num].primary_weapon == SPREADFIRE_INDEX) {
 				if (Spreadfire_toggle)
 					flags |= LASER_SPREADFIRE_TOGGLED;
 				Spreadfire_toggle = !Spreadfire_toggle;
@@ -1176,14 +1182,14 @@ void do_laser_firing_player(void)
 				flags |= LASER_QUAD;
 
 			/* CED sniperpackets */ 
-			rval += do_laser_firing(Players[Player_num].objnum, Primary_weapon, laser_level, flags, nfires, Objects[Players[Player_num].objnum].orient.fvec);
+			rval += do_laser_firing(Players[Player_num].objnum, Players[Player_num].primary_weapon, laser_level, flags, nfires, Objects[Players[Player_num].objnum].orient.fvec);
 
 			int warning_increment = 250/12;
 			int pre_ammo = plp->primary_ammo[VULCAN_INDEX];
 			int post_ammo = plp->primary_ammo[VULCAN_INDEX] - ammo_used; 
 
 			//int bump = 1; 
-			if(Primary_weapon == VULCAN_INDEX && PlayerCfg.VulcanAmmoWarnings) {
+			if(Players[Player_num].primary_weapon == VULCAN_INDEX && PlayerCfg.VulcanAmmoWarnings) {
 				//if(pre_ammo > warning_increment*4 + bump && post_ammo <= warning_increment*4 + bump) {
 				//	digi_play_sample(SOUND_HUD_MESSAGE, F1_0);
 				//}
@@ -1217,7 +1223,7 @@ void do_laser_firing_player(void)
 			pre_ammo = (Players[Player_num].energy)/F1_0; 
 			post_ammo = (Players[Player_num].energy - (energy_used * rval) / Weapon_info[weapon_index].fire_count)/F1_0; 
 			warning_increment = 5; 
-			if(Primary_weapon != VULCAN_INDEX && PlayerCfg.VulcanAmmoWarnings) {
+			if(Players[Player_num].primary_weapon != VULCAN_INDEX && PlayerCfg.VulcanAmmoWarnings) {
 			
 				if(pre_ammo >= warning_increment*4 && post_ammo < warning_increment*4) {
 					HUD_init_message_literal(HM_MULTI, "Energy warning."); 
@@ -1241,13 +1247,31 @@ void do_laser_firing_player(void)
 			if (plp->energy < 0)
 				plp->energy = 0;
 
-				if (ammo_used > plp->primary_ammo[Primary_weapon])
-					plp->primary_ammo[Primary_weapon] = 0;
+				if (ammo_used > plp->primary_ammo[Players[Player_num].primary_weapon])
+					plp->primary_ammo[Players[Player_num].primary_weapon] = 0;
 				else
-					plp->primary_ammo[Primary_weapon] -= ammo_used;
+					plp->primary_ammo[Players[Player_num].primary_weapon] -= ammo_used;
+
+				if( (Game_mode & GM_MULTI) &&
+				    (! (Game_mode & GM_MULTI_COOP)) &&
+				    Netgame.GaussAmmoStyle == GAUSS_STYLE_STEADY_RESPAWNING )
+				{
+					if(VulcanBoxAmmo[Player_num] > 0) {
+						VulcanBoxAmmo[Player_num] -= ammo_used;
+
+						if(VulcanBoxAmmo[Player_num] <=
+							(VulcanAmmoBoxesOnBoard[Player_num] - 1) * VULCAN_AMMO_AMOUNT) {
+
+							maybe_drop_net_powerup(POW_VULCAN_AMMO);
+							VulcanAmmoBoxesOnBoard[Player_num] -= 1;
+						}
+					}
+				}
 
 			auto_select_weapon(0);		//	Make sure the player can fire from this weapon.
 
+			if (Game_mode & GM_MULTI)
+				multi_send_ship_status();
 		} else
 			break;	//	Couldn't fire weapon, so abort.
 	}
@@ -1283,13 +1307,14 @@ int do_laser_firing(int objnum, int weapon_num, int level, int flags, int nfires
 		case VULCAN_INDEX: {
 			//	Only make sound for 1/4 of vulcan bullets.
 			int	make_sound = 1;
+			int	spread = gauss_mode() ? 5 : 1; // Gauss fires with 1/5 of the Vulcan's spread, as in D2
 			//if (d_rand() > 24576)
 			//	make_sound = 1;
-			Laser_player_fire_spread( objp, VULCAN_ID, 6, d_rand()/8 - 32767/16, d_rand()/8 - 32767/16, make_sound, 0, shot_orientation);
+			Laser_player_fire_spread( objp, VULCAN_ID, 6, (d_rand()/8 - 32767/16)/spread, (d_rand()/8 - 32767/16)/spread, make_sound, 0, shot_orientation);
 			if (nfires > 1) {
-				Laser_player_fire_spread( objp, VULCAN_ID, 6, d_rand()/8 - 32767/16, d_rand()/8 - 32767/16, 0, 0, shot_orientation);
+				Laser_player_fire_spread( objp, VULCAN_ID, 6, (d_rand()/8 - 32767/16)/spread, (d_rand()/8 - 32767/16)/spread, 0, 0, shot_orientation);
 				if (nfires > 2) {
-					Laser_player_fire_spread( objp, VULCAN_ID, 6, d_rand()/8 - 32767/16, d_rand()/8 - 32767/16, 0, 0, shot_orientation);
+					Laser_player_fire_spread( objp, VULCAN_ID, 6, (d_rand()/8 - 32767/16)/spread, (d_rand()/8 - 32767/16)/spread, 0, 0, shot_orientation);
 				}
 			}
 			break;
@@ -1342,7 +1367,7 @@ int do_laser_firing(int objnum, int weapon_num, int level, int flags, int nfires
 
 		default:
 			Int3();	//	Contact Mike: Unknown Primary weapon type, setting to 0.
-			Primary_weapon = 0;
+			Players[Player_num].primary_weapon = 0;
 	}
 
 	// Set values to be recognized during comunication phase, if we are the
@@ -1488,7 +1513,7 @@ int Missile_gun=0, Proximity_dropped = 0;
 void do_missile_firing(int drop_bomb)
 {
 	int bomb = which_bomb();
-	int weapon = (drop_bomb) ? bomb : Secondary_weapon;
+	int weapon = (drop_bomb) ? bomb : Players[Player_num].secondary_weapon;
 	fix fire_frame_overhead = 0;
 
 	Network_laser_track = -1;
@@ -1582,8 +1607,11 @@ void do_missile_firing(int drop_bomb)
 #endif
 
 		// don't autoselect if dropping prox and prox not current weapon
-		if (!drop_bomb || Secondary_weapon == PROXIMITY_INDEX)
+		if (!drop_bomb || Players[Player_num].secondary_weapon == PROXIMITY_INDEX)
 			auto_select_weapon(1);		//select next missile, if this one out of ammo
+		
+		if (Game_mode & GM_MULTI)
+			multi_send_ship_status();
 	}
 }
 
@@ -1622,6 +1650,5 @@ void net_missile_firing(int player, int gun, int flags, vms_vector shot_orientat
 
 }
 #endif
-
 
 

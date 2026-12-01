@@ -1,5 +1,5 @@
 #include "include/common.hlsl"
-// VR specialization: the caller guarantees one-frame history and no jitter.
+// VR specialization: no history-dependent spatial variance and no jitter.
 // Keep the same five color kernels, geometry weights, and precision.
 // Temporal moments do not feed these weights or the final lighting.
 struct DenoiseCB { uint iteration; };

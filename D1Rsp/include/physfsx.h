@@ -26,9 +26,34 @@
 #include "vecmat.h"
 #include "ignorecase.h"
 #include "byteswap.h"
-#include "logger.h"
 
 extern void PHYSFSX_init(int argc, char *argv[]);
+
+// Workaround for PHYSFS_read / PHYSFS_write deprecation
+
+static inline PHYSFS_sint64 PHYSFSX_read(PHYSFS_File *handle, void *buffer, PHYSFS_uint32 objSize, PHYSFS_uint32 objCount)
+{
+	return PHYSFS_readBytes(handle, buffer, objSize * objCount) / objSize;
+}
+
+static inline PHYSFS_sint64 PHYSFSX_write(PHYSFS_File *handle, const void *buffer, PHYSFS_uint32 objSize, PHYSFS_uint32 objCount)
+{
+	return PHYSFS_writeBytes(handle, buffer, objSize * objCount) / objSize;
+}
+
+#define PHYSFS_read PHYSFSX_read
+#define PHYSFS_write PHYSFSX_write
+
+#define PHYSFS_addToSearchPath(dir, append) PHYSFS_mount(dir, NULL, append)
+#define PHYSFS_removeFromSearchPath(dir) PHYSFS_unmount(dir)
+
+static inline int PHYSFSX_isDirectory(const char *fname)
+{
+    PHYSFS_Stat statbuf;
+    return PHYSFS_stat(fname, &statbuf) && (statbuf.filetype == PHYSFS_FILETYPE_DIRECTORY);
+}
+
+#define PHYSFS_isDirectory PHYSFSX_isDirectory
 
 static inline int PHYSFSX_readSXE16(PHYSFS_file *file, int swap)
 {
@@ -151,6 +176,7 @@ static inline char * PHYSFSX_fgets(char *buf, size_t n, PHYSFS_file *const fp)
 {
 	size_t i;
 	int c;
+	char *p = buf;
 
 	for (i = 0; i < n - 1; i++)
 	{
@@ -159,7 +185,10 @@ static inline char * PHYSFSX_fgets(char *buf, size_t n, PHYSFS_file *const fp)
 			c = PHYSFSX_fgetc(fp);
 			if (c == EOF)
 			{
-				*buf = 0;
+				if (p != buf) // return last unterminated line
+					break;
+
+				*p = 0;
 
 				return NULL;
 			}
@@ -182,11 +211,11 @@ static inline char * PHYSFSX_fgets(char *buf, size_t n, PHYSFS_file *const fp)
 			c = '\n';   // and anyway -- 0xod is CR on mac, not 0x0a
 		if (c == '\n')
 			break;
-		*buf++ = c;
+		*p++ = c;
 	}
-	*buf = 0;
+	*p = 0;
 
-	return buf;
+	return p;
 }
 
 static inline int PHYSFSX_printf(PHYSFS_file *file, const char *format, ...)
@@ -239,7 +268,7 @@ static inline int PHYSFSX_readInt(PHYSFS_file *file)
 
 	if (!PHYSFS_readSLE32(file, &i))
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error reading int in PHYSFSX_readInt()");
+		Error("Error reading int in PHYSFSX_readInt()");
 		exit(1);
 	}
 
@@ -252,7 +281,7 @@ static inline short PHYSFSX_readShort(PHYSFS_file *file)
 
 	if (!PHYSFS_readSLE16(file, &s))
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error reading short in PHYSFSX_readShort()");
+		Error("Error reading short in PHYSFSX_readShort()");
 		exit(1);
 	}
 
@@ -265,7 +294,7 @@ static inline sbyte PHYSFSX_readByte(PHYSFS_file *file)
 
 	if (PHYSFS_read(file, &b, sizeof(b), 1) != 1)
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error reading byte in PHYSFSX_readByte()");
+		Error("Error reading byte in PHYSFSX_readByte()");
 		exit(1);
 	}
 
@@ -278,7 +307,7 @@ static inline fix PHYSFSX_readFix(PHYSFS_file *file)
 
 	if (!PHYSFS_readSLE32(file, &f))
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error reading fix in PHYSFSX_readFix()");
+		Error("Error reading fix in PHYSFSX_readFix()");
 		exit(1);
 	}
 
@@ -291,7 +320,7 @@ static inline fixang PHYSFSX_readFixAng(PHYSFS_file *file)
 
 	if (!PHYSFS_readSLE16(file, &f))
 	{
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error reading fixang in PHYSFSX_readFixAng()");
+		Error("Error reading fixang in PHYSFSX_readFixAng()");
 		exit(1);
 	}
 

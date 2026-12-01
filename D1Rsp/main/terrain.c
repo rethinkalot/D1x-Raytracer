@@ -33,7 +33,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "object.h"
 #include "endlevel.h"
 #include "fireball.h"
-#include "logger.h"
 
 #ifdef RT_DX12
 #include "RTutil.h"
@@ -77,11 +76,15 @@ int org_i,org_j;
 
 int mine_tiles_drawn;    //flags to tell if all 4 tiles under mine have drawn
 
+// LINT: adding function prototypes
+void build_light_table(void);
+void free_light_table(void);
+
 #ifdef RT_DX12
 RT_ResourceHandle RT_TerrainMesh;
 #endif
 
-
+// ------------------------------------------------------------------------
 void draw_cell(int i,int j,g3s_point *p0,g3s_point *p1,g3s_point *p2,g3s_point *p3)
 {
 	g3s_point *pointlist[3];
@@ -209,7 +212,7 @@ void render_terrain(vms_vector *org_point,int org_2dx,int org_2dy)
 	    .color = 0xFFFFFFFF,
 	    .material_override = 0,
 	    .flags = 0,
-		.instance_mask = RT_RENDER_MASK_TERRAIN,
+	    .instance_mask = RT_RENDER_MASK_TERRAIN,
 	};
 	RT_RaytraceMeshEx(&params);
 #else
@@ -389,7 +392,7 @@ void load_terrain(char *filename)
 
 	iff_error = iff_read_bitmap(filename,&height_bitmap,BM_LINEAR,NULL);
 	if (iff_error != IFF_NO_ERROR) {
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "File %s - IFF error: %s",filename,iff_errormsg(iff_error));
+		Error("File %s - IFF error: %s",filename,iff_errormsg(iff_error));
 	}
 
 	if (height_array)
@@ -486,12 +489,11 @@ void load_terrain(char *filename)
                 triangles[n_triangles].normal1 = normal1;
                 triangles[n_triangles].normal2 = normal1;
                 triangles[n_triangles].color = 0xFFFFFFFF;
-                triangles[n_triangles].material_edge_index = RT_MATERIAL_ENDLEVEL_TERRAIN;
+                triangles[n_triangles].material_edge_index = RT_MATERIAL_ENDLEVEL_TERRAIN | RT_TRIANGLE_HOLDS_MATERIAL_EDGE;
 				triangles[n_triangles].portal = false;
 				triangles[n_triangles].segment = -1;
 				triangles[n_triangles].segment_adjacent = -1;
 				triangles[n_triangles].terrain = true;
-
                 n_triangles++;
 
                 // Create triangle 2
@@ -505,7 +507,7 @@ void load_terrain(char *filename)
                 triangles[n_triangles].normal1 = normal2;
                 triangles[n_triangles].normal2 = normal2;
 				triangles[n_triangles].color = 0xFFFFFFFF;
-                triangles[n_triangles].material_edge_index = RT_MATERIAL_ENDLEVEL_TERRAIN;
+                triangles[n_triangles].material_edge_index = RT_MATERIAL_ENDLEVEL_TERRAIN | RT_TRIANGLE_HOLDS_MATERIAL_EDGE;
 				triangles[n_triangles].portal = false;
 				triangles[n_triangles].segment = -1;
 				triangles[n_triangles].segment_adjacent = -1;

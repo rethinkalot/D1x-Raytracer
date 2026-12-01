@@ -56,6 +56,8 @@
 #include "playsave.h"
 #include "args.h"
 #include "xmodel.h"
+#include "cockpit3d.h"
+#include "vr.h"
 #include "oglprog.h"
 
 //change to 1 for lots of spew.
@@ -79,6 +81,10 @@
 unsigned char *ogl_pal=gr_palette;
 
 int last_width=-1,last_height=-1;
+
+// VR eye passes: off-centre frustum (left, right, bottom, top at near = 1).
+int ogl_vr_frustum_active = 0;
+float ogl_vr_frustum[4];
 int GL_TEXTURE_2D_enabled=-1;
 int GL_texclamp_enabled=-1;
 GLfloat ogl_maxanisotropy = 0;
@@ -254,6 +260,8 @@ void ogl_smash_texture_list_internal(void){
 	}
 
 	xmodel_free_gl_all();
+	cockpit3d_free_gl();
+	vrsys_free_gl();
 
 #ifdef OGL_MERGE
 	ogl_done_prog();
@@ -1173,7 +1181,10 @@ void ogl_start_frame(void){
 #ifdef OGLES
 	perspective(90.0,1.0,0.1,5000.0);   
 #else
-	gluPerspective(90.0,1.0,0.1,5000.0);
+	if (ogl_vr_frustum_active)
+		glFrustum(0.1*ogl_vr_frustum[0], 0.1*ogl_vr_frustum[1], 0.1*ogl_vr_frustum[2], 0.1*ogl_vr_frustum[3], 0.1, 5000.0);
+	else
+		gluPerspective(90.0,1.0,0.1,5000.0);
 #endif
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();//clear matrix
@@ -1890,6 +1901,13 @@ void ogl_freebmtexture(grs_bitmap *bm){
 /*
  * Menu / gauges 
  */
+// Optional colour + alpha for the next ogl_ubitmapm_cs draws (shield gauge pulse); a < 0 = off.
+static GLfloat ogl_bitmap_tint[4] = { 1.0f, 1.0f, 1.0f, -1.0f };
+void ogl_set_bitmap_tint(float r, float g, float b, float a)
+{
+	ogl_bitmap_tint[0] = r; ogl_bitmap_tint[1] = g; ogl_bitmap_tint[2] = b; ogl_bitmap_tint[3] = a;
+}
+
 bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scale) // to scale bitmaps
 {
 	GLfloat xo,yo,xf,yf,u1,u2,v1,v2,color_r,color_g,color_b,h;
@@ -1959,10 +1977,15 @@ bool ogl_ubitmapm_cs(int x, int y,int dw, int dh, grs_bitmap *bm,int c, int scal
 		color_b = CPAL2Tb(c);
 	}  
 
+	if (ogl_bitmap_tint[3] >= 0.0f) {
+		color_r = ogl_bitmap_tint[0];
+		color_g = ogl_bitmap_tint[1];
+		color_b = ogl_bitmap_tint[2];
+	}
 	color_array[0] = color_array[4] = color_array[8] = color_array[12] = color_r;
 	color_array[1] = color_array[5] = color_array[9] = color_array[13] = color_g;
 	color_array[2] = color_array[6] = color_array[10] = color_array[14] = color_b;
-	color_array[3] = color_array[7] = color_array[11] = color_array[15] = 1.0;
+	color_array[3] = color_array[7] = color_array[11] = color_array[15] = ogl_bitmap_tint[3] >= 0.0f ? ogl_bitmap_tint[3] : 1.0;
 
 	vertex_array[0] = xo;
 	vertex_array[1] = yo;

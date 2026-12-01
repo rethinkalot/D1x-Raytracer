@@ -25,11 +25,31 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "window.h"
 #include "vecmat.h"
 
-#ifdef NDEBUG
-#define MAXIMUM_FPS 200
-#else
-#define MAXIMUM_FPS 1000
-#endif
+// Lower bound accepted for the framerate cap. Below this the game becomes hard
+// to control and demos stop being reproducible. Kept as a named constant so the
+// Graphics Options label and the clamp that enforces it cannot disagree.
+#define MIN_FRAMERATE_CAP 25
+
+// Upper bound on the selectable / enforced framerate cap.
+//
+// 360 is the refresh rate of the fastest widely-available panels. Matching it
+// exactly means the cap is never the limiting factor on a 360Hz display: at 360
+// the game can present a fresh frame on every single refresh, with none dropped.
+//
+// A cap ABOVE the panel rate is still useful rather than pointless, because it
+// gives the pacer freedom to finish a frame slightly early and then idle into
+// the deadline rather than always landing exactly on it -- which keeps frame
+// pacing even. But going far past the refresh rate buys nothing visible while
+// costing CPU, so this sits AT the top common refresh rate instead of above it.
+//
+// This bounds BOTH paths: with vsync on it is the enforced cap, and with vsync
+// off it is the ceiling the menu / config clamps PlayerCfg.maxFps to.
+//
+// Note the value is irrelevant to game SPEED. FrameTime is measured wall-clock
+// from the start of one frame to the start of the next, so the sim advances at
+// the same rate regardless of this cap; it only controls how often that slice of
+// real time gets sampled, and therefore how responsive mouse input feels.
+#define MAXIMUM_FPS 360
 
 struct object;
 
@@ -106,6 +126,8 @@ void game(void);
 void close_game(void);
 void init_cockpit(void);
 void calc_frame_time(void);
+void menu_frame_delay(void);
+void calc_game_time(void);
 void calc_d_tick();
 int do_flythrough(struct object *obj,int first_time);
 
@@ -139,6 +161,8 @@ extern int last_drawn_cockpit;
 
 extern void stop_time(void);
 extern void start_time(void);
+extern int game_time_is_paused(void);   // true while the simulation is frozen (pause)
+extern int reduced_flash_wanted(void);  // true when palette flash effects should be damped
 extern void reset_time(void);       // called when starting level
 
 // If automap_flag == 1, then call automap routine to write message.
@@ -150,7 +174,11 @@ extern void save_screen_shot(int automap_flag);
 #define CM_STATUS_BAR       2   // small status bar, w/ reticle
 #define CM_FULL_SCREEN      3   // full screen, no cockpit (w/ reticle)
 #define CM_LETTERBOX        4   // half-height window (for cutscenes)
-#define CM_MODEL_3D         5   // 3D cockpit
+#define CM_MODEL_3D         5   // 3D cockpit model (OpenGL), see cockpit3d.c
+
+// Modes that draw the full-screen HUD overlay. The 3D cockpit uses it too
+// until its gauges are drawn onto the cockpit screens.
+#define CM_IS_FULLSCREEN_HUD(m) ((m) == CM_FULL_SCREEN || (m) == CM_MODEL_3D)
 
 extern int Game_window_w,       // width and height of player's game window
            Game_window_h;
@@ -185,6 +213,9 @@ void reset_rear_view(void);
 void game_init_render_buffers (int render_max_w, int render_max_h);
 void game_render_frame_mono(int flip);
 void game_leave_menus(void);
+
+bool is_observer();
+bool can_draw_observer_cockpit();
 
 //Cheats
 typedef struct game_cheats

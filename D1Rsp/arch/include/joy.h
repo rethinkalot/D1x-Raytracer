@@ -9,11 +9,11 @@
 
 #include "pstypes.h"
 #include "fix.h"
-#include <SDL/SDL.h>
+#include <SDL.h>
 
 struct d_event;
 
-#define MAX_JOYSTICKS				8
+#define MAX_JOYSTICKS				16
 #define MAX_AXES_PER_JOYSTICK		128
 #define MAX_BUTTONS_PER_JOYSTICK	128
 #define MAX_HATS_PER_JOYSTICK		4
@@ -29,5 +29,8 @@ extern int event_joystick_get_button(struct d_event *event);
 extern void joy_button_handler(SDL_JoyButtonEvent *jbe);
 extern void joy_hat_handler(SDL_JoyHatEvent *jhe);
 extern int joy_axis_handler(SDL_JoyAxisEvent *jae);
+extern int joy_axisbutton_handler(SDL_JoyAxisEvent *jae);
+
+extern int joy_apply_deadzone(int value, int deadzone);
 
 #endif // _JOY_H

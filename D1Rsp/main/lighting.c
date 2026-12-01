@@ -103,8 +103,6 @@ int	Do_dynamic_light=1;
 int use_fcd_lighting = 0;
 g3s_lrgb Dynamic_light[MAX_VERTICES];
 
-
-
 #define	HEADLIGHT_CONE_DOT	(F1_0*9/10)
 #define	HEADLIGHT_SCALE		(F1_0*10)
 
@@ -316,9 +314,9 @@ g3s_lrgb compute_light_emission(int objnum)
 		case OBJ_WEAPON:
 		{
 			fix tval = Weapon_info[obj->id].light;
-			
+
 			if (obj->id == FLARE_ID )
-				light_intensity = 2 * (min(tval, obj->lifeleft) + ((((fix)GameTime64) ^ Obj_light_xlate[objnum & 0x0f]) & 0x3fff));
+				light_intensity = 2* (min(tval, obj->lifeleft) + ((((fix)GameTime64) ^ Obj_light_xlate[objnum&0x0f]) & 0x3fff));
 			else
 				light_intensity = tval;
 			break;
@@ -339,23 +337,18 @@ g3s_lrgb compute_light_emission(int objnum)
 
 	lemission.r = lemission.g = lemission.b = light_intensity;
 
-	//Note (SAM): yes we allow all pretty colors
-#ifndef RT_DX12
-
+#ifndef RT_DX12 // the raytracer always uses the coloured light
 	if (!PlayerCfg.DynLightColor) // colored lights not desired so use intensity only OR no intensity (== no light == no color) at all
 		return lemission;
 
 	if(Game_mode & GM_MULTI && ! Netgame.AllowColoredLighting)
 		return lemission;
-
-#endif //RTDX12
+#endif
 
 	switch (obj->type) // find out if given object should cast colored light and compute if so
 	{
 		case OBJ_FIREBALL:
-			compute_color = 1;
 		case OBJ_WEAPON:
-			compute_color = 1;
 		case OBJ_FLARE:
 			compute_color = 1;
 			break;
@@ -379,7 +372,7 @@ g3s_lrgb compute_light_emission(int objnum)
 			break;
 		}
 	}
-	
+
 	if (compute_color)
 	{
 		int i, t_idx_s = -1, t_idx_e = -1;
@@ -416,6 +409,21 @@ g3s_lrgb compute_light_emission(int objnum)
 			case RT_LASER:
 			{
 				t_idx_s = t_idx_e = Weapon_info[obj->id].bitmap.index;
+#ifdef RT_DX12
+				// Spreadfire's own bitmap (sprdblob) averages to a pale white-blue, so its light came out white.
+				// Light it with the colour of the unused blue blob01 instead (the shot itself still draws sprdblob).
+				if (obj->id == SPREADFIRE_ID || obj->id == SILENT_SPREADFIRE_ID)
+				{
+					static int blob01_index = -1;
+					if (blob01_index < 0)
+					{
+						char name[] = "blob01";  // writable: piggy_find_bitmap lowercases the name in place
+						blob01_index = piggy_find_bitmap(name).index;
+					}
+					if (blob01_index > 0)
+						t_idx_s = t_idx_e = blob01_index;
+				}
+#endif
 				break;
 			}
 			case RT_POWERUP:
@@ -456,9 +464,17 @@ g3s_lrgb compute_light_emission(int objnum)
 		// obviously this object did not give us any usable color. so let's do our own but with blackjack and hookers!
 		if (obj_color.r <= 0 && obj_color.g <= 0 && obj_color.b <= 0)
 			obj_color.r = obj_color.g = obj_color.b = 255;
+#ifdef RT_DX12
+		// Spreadfire: a deeper blue than blob01's average (less red and green, same brightness overall).
+		if (obj->type == OBJ_WEAPON && (obj->id == SPREADFIRE_ID || obj->id == SILENT_SPREADFIRE_ID))
+		{
+			obj_color.r = obj_color.r * 3 / 10;
+			obj_color.g = obj_color.g * 5 / 10;
+		}
+#endif
 
 		// scale color to light intensity
-		cscale = ((float)(light_intensity * 3) / (obj_color.r + obj_color.g + obj_color.b));
+		cscale = ((float)(light_intensity*3)/(obj_color.r+obj_color.g+obj_color.b));
 		lemission.r = obj_color.r * cscale;
 		lemission.g = obj_color.g * cscale;
 		lemission.b = obj_color.b * cscale;
@@ -497,8 +513,8 @@ g3s_lrgb compute_light_emission(int objnum)
 				//So make an exception for that.
 				if (obj->id < CONCUSSION_ID)
 				{
-					brightness = brightness * rt_light_adjusts[LASER_ID - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].brightMul;
-					radius = radius * rt_light_adjusts[LASER_ID - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].radiusMul;
+					brightness = brightness * rt_light_adjusts[LASER_ID_L1 - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].brightMul;
+					radius = radius * rt_light_adjusts[LASER_ID_L1 - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].radiusMul;
 				}
 
 				if (obj->id >= CONCUSSION_ID && obj->id <= SPREADFIRE_ID)
@@ -591,6 +607,7 @@ void set_dynamic_light(void)
 
 	cast_muzzle_flash_light(n_render_vertices, render_vertices, vert_segnum_list);
 #else
+	(void)vv; (void)render_vertex_flags; (void)render_seg; (void)segnum; (void)v; (void)light_time;
 	cast_muzzle_flash_light();
 #endif
 
@@ -605,6 +622,8 @@ void set_dynamic_light(void)
 #ifndef RT_DX12
 		if (((obj_light_emission.r+obj_light_emission.g+obj_light_emission.b)/3) > 0)
 			apply_light(obj_light_emission, obj->segnum, objpos, n_render_vertices, render_vertices, vert_segnum_list, objnum);
+#else
+		(void)objpos; (void)obj_light_emission;
 #endif
 	}
 }
@@ -624,7 +643,7 @@ fix compute_headlight_light_on_object(object *objp)
 	fix	light;
 
 	//	Let's just illuminate players and robots for speed reasons, ok?
-	if ((objp->type != OBJ_ROBOT) && (objp->type != OBJ_PLAYER))
+	if ((objp->type != OBJ_ROBOT) && (objp->type	!= OBJ_PLAYER))
 		return 0;
 
 	light = 0;

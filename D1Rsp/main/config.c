@@ -40,6 +40,7 @@ static const char DigiVolumeStr[] = "DigiVolume";
 static const char MusicVolumeStr[] = "MusicVolume";
 static const char ReverseStereoStr[] = "ReverseStereo";
 static const char OrigTrackOrderStr[] = "OrigTrackOrder";
+static const char HDSoundsStr[] = "HDSounds";
 static const char MusicTypeStr[] = "MusicType";
 static const char CMLevelMusicPlayOrderStr[] = "CMLevelMusicPlayOrder";
 static const char CMLevelMusicTrack0Str[] = "CMLevelMusicTrack0";
@@ -61,8 +62,36 @@ static const char WindowModeStr[] ="WindowMode";
 static const char TexFiltStr[] ="TexFilt";
 static const char VSyncStr[] ="VSync";
 static const char MultisampleStr[] ="Multisample";
+static const char CustomModelsStr[] ="CustomModels";
+static const char CustomTexturesStr[] ="CustomTextures";
+static const char ClassicDepthStr[] ="ClassicDepth";
+static const char ReducedFlashStr[] = "ReducedFlash";
+static const char FOVStr[] ="FOV";
+static const char TexturePackStr[] ="TexturePack";
+static const char RenderProfileStr[] ="RenderProfile";
+
 static const char FPSIndicatorStr[] ="FPSIndicator";
 static const char GrabinputStr[] ="GrabInput";
+static const char BorderlessWindowStr[] ="BorderlessWindow";
+static const char GamePortStr[] ="GamePort";
+static const char ResCustomStr[] ="ResCustom";
+static const char ResFilterStr[] ="ResFilter";
+static const char ResExtra1Str[] ="ResExtra1";
+static const char ResExtra2Str[] ="ResExtra2";
+
+// "16x9" style pair from the config, 0 if not set
+static void config_read_pair(const char *value, int *a, int *b)
+{
+	const char *x = strchr(value, 'x');
+	*a = *b = 0;
+	if (x)
+	{
+		*a = strtol(value, NULL, 10);
+		*b = strtol(x + 1, NULL, 10);
+	}
+	if (*a <= 0 || *b <= 0)
+		*a = *b = 0;
+}
 
 int ReadConfigFile()
 {
@@ -74,6 +103,7 @@ int ReadConfigFile()
 	GameCfg.MusicVolume = 8;
 	GameCfg.ReverseStereo = 0;
 	GameCfg.OrigTrackOrder = 0;
+	GameCfg.HDSounds = 1;
 #if defined(__APPLE__) && defined(__MACH__)
 	GameCfg.MusicType = MUSIC_TYPE_REDBOOK;
 #else
@@ -101,22 +131,34 @@ int ReadConfigFile()
 	GameCfg.GammaLevel = 0;
 	memset(GameCfg.LastPlayer,0,CALLSIGN_LEN+1);
 	memset(GameCfg.LastMission,0,MISSION_NAME_LEN+1);
-	GameCfg.ResolutionX = BASE_SCREEN_SIZE_X;
-	GameCfg.ResolutionY = BASE_SCREEN_SIZE_Y;
-	GameCfg.AspectX = BASE_SCREEN_ASPECT_X;
-	GameCfg.AspectY = BASE_SCREEN_ASPECT_Y;
-	GameCfg.WindowMode = BASE_SCREEN_WINDOWED;
+	GameCfg.ResolutionX = 960; // default 960x540, 16:9
+	GameCfg.ResolutionY = 540;
+	GameCfg.AspectX = 9;
+	GameCfg.AspectY = 16;
+	GameCfg.WindowMode = 0;
 	GameCfg.TexFilt = 0;
 	GameCfg.VSync = 0;
 	GameCfg.Multisample = 0;
-	GameCfg.FPSIndicator = BASE_FPS_INDICATOR;
+	GameCfg.UseCustomModels = 1;
+	GameCfg.UseCustomTextures = 1;
+	GameCfg.ClassicDepth = 0;
+	// Off by default: full-strength flashes are what D1 players expect unless
+	// they deliberately ask for calmer effects.
+	GameCfg.ReducedFlash = 0;
+	GameCfg.FOV = 90;
+	GameCfg.TexturePack[0] = 0;
+	snprintf(GameCfg.RenderProfile, sizeof(GameCfg.RenderProfile), "%s", "gamer.vars"); // first-run profile
+	GameCfg.FPSIndicator = 0;
 	GameCfg.Grabinput = 1;
+	GameCfg.BorderlessWindow = 0;
+	GameCfg.GamePort = 0;
+	GameCfg.ResCustom = 0;
+	GameCfg.ResFilterW = GameCfg.ResFilterH = 0;
+	GameCfg.ResExtra[0] = GameCfg.ResExtra[1] = 0;
+
 	infile = PHYSFSX_openReadBuffered("descent.cfg");
 
-	if (infile == NULL) 
-	{
-		if (GameCfg.ResolutionX >= 320 && GameCfg.ResolutionY >= 200)
-			Game_screen_mode = SM(GameCfg.ResolutionX, GameCfg.ResolutionY);
+	if (infile == NULL) {
 		return 1;
 	}
 
@@ -142,6 +184,8 @@ int ReadConfigFile()
 				GameCfg.ReverseStereo = strtol(value, NULL, 10);
 			else if (!strcmp(token, OrigTrackOrderStr))
 				GameCfg.OrigTrackOrder = strtol(value, NULL, 10);
+			else if (!strcmp(token, HDSoundsStr))
+				GameCfg.HDSounds = strtol(value, NULL, 10);
 			else if (!strcmp(token, MusicTypeStr))
 				GameCfg.MusicType = strtol(value, NULL, 10);
 			else if (!strcmp(token, CMLevelMusicPlayOrderStr))
@@ -218,10 +262,55 @@ int ReadConfigFile()
 				GameCfg.VSync = strtol(value, NULL, 10);
 			else if (!strcmp(token, MultisampleStr))
 				GameCfg.Multisample = strtol(value, NULL, 10);
+			else if (!strcmp(token, CustomModelsStr))
+				GameCfg.UseCustomModels = strtol(value, NULL, 10);
+			else if (!strcmp(token, CustomTexturesStr))
+				GameCfg.UseCustomTextures = strtol(value, NULL, 10);
+			else if (!strcmp(token, ReducedFlashStr))
+				GameCfg.ReducedFlash = strtol(value, NULL, 10);
+
+			else if (!strcmp(token, ClassicDepthStr))
+				GameCfg.ClassicDepth = strtol(value, NULL, 10);
+			else if (!strcmp(token, TexturePackStr))
+			{
+				size_t n;
+				snprintf(GameCfg.TexturePack, sizeof(GameCfg.TexturePack), "%s", value);
+				n = strlen(GameCfg.TexturePack);
+				while (n && isspace((unsigned char)GameCfg.TexturePack[n - 1]))
+					GameCfg.TexturePack[--n] = 0;
+			}
+			else if (!strcmp(token, RenderProfileStr))
+			{
+				size_t n;
+				snprintf(GameCfg.RenderProfile, sizeof(GameCfg.RenderProfile), "%s", value);
+				n = strlen(GameCfg.RenderProfile);
+				while (n && isspace((unsigned char)GameCfg.RenderProfile[n - 1]))
+					GameCfg.RenderProfile[--n] = 0;
+			}
+			else if (!strcmp(token, FOVStr))
+			{
+				GameCfg.FOV = strtol(value, NULL, 10);
+				if (GameCfg.FOV < 90) GameCfg.FOV = 90;
+				if (GameCfg.FOV > 120) GameCfg.FOV = 120;
+			}
 			else if (!strcmp(token, FPSIndicatorStr))
 				GameCfg.FPSIndicator = strtol(value, NULL, 10);
 			else if (!strcmp(token, GrabinputStr))
 				GameCfg.Grabinput = strtol(value, NULL, 10);
+			else if (!strcmp(token, BorderlessWindowStr))
+				GameCfg.BorderlessWindow = strtol(value, NULL, 10);
+			else if (!strcmp(token, GamePortStr))
+				GameCfg.GamePort = strtol(value, NULL, 10);
+			else if (!strcmp(token, ResCustomStr))
+				GameCfg.ResCustom = strtol(value, NULL, 10);
+			else if (!strcmp(token, ResFilterStr))
+				config_read_pair(value, &GameCfg.ResFilterW, &GameCfg.ResFilterH);
+			else if (!strcmp(token, ResExtra1Str) || !strcmp(token, ResExtra2Str))
+			{
+				int w, h;
+				config_read_pair(value, &w, &h);
+				GameCfg.ResExtra[token[8] == '2'] = (w >= 320 && h >= 200) ? SM(w, h) : 0;
+			}
 		}
 		d_free(line);
 	}
@@ -253,6 +342,7 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%d\n", MusicVolumeStr, GameCfg.MusicVolume);
 	PHYSFSX_printf(infile, "%s=%d\n", ReverseStereoStr, GameCfg.ReverseStereo);
 	PHYSFSX_printf(infile, "%s=%d\n", OrigTrackOrderStr, GameCfg.OrigTrackOrder);
+	PHYSFSX_printf(infile, "%s=%d\n", HDSoundsStr, GameCfg.HDSounds);
 	PHYSFSX_printf(infile, "%s=%d\n", MusicTypeStr, GameCfg.MusicType);
 	PHYSFSX_printf(infile, "%s=%d\n", CMLevelMusicPlayOrderStr, GameCfg.CMLevelMusicPlayOrder);
 	PHYSFSX_printf(infile, "%s=%d\n", CMLevelMusicTrack0Str, GameCfg.CMLevelMusicTrack[0]);
@@ -274,8 +364,22 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%i\n", TexFiltStr, GameCfg.TexFilt);
 	PHYSFSX_printf(infile, "%s=%i\n", VSyncStr, GameCfg.VSync);
 	PHYSFSX_printf(infile, "%s=%i\n", MultisampleStr, GameCfg.Multisample);
+	PHYSFSX_printf(infile, "%s=%i\n", CustomModelsStr, GameCfg.UseCustomModels);
+	PHYSFSX_printf(infile, "%s=%i\n", CustomTexturesStr, GameCfg.UseCustomTextures);
+	PHYSFSX_printf(infile, "%s=%i\n", ClassicDepthStr, GameCfg.ClassicDepth);
+	PHYSFSX_printf(infile, "%s=%i\n", ReducedFlashStr, GameCfg.ReducedFlash);
+	PHYSFSX_printf(infile, "%s=%i\n", FOVStr, GameCfg.FOV);
+	PHYSFSX_printf(infile, "%s=%s\n", TexturePackStr, GameCfg.TexturePack);
+	PHYSFSX_printf(infile, "%s=%s\n", RenderProfileStr, GameCfg.RenderProfile);
+
 	PHYSFSX_printf(infile, "%s=%i\n", FPSIndicatorStr, GameCfg.FPSIndicator);
 	PHYSFSX_printf(infile, "%s=%i\n", GrabinputStr, GameCfg.Grabinput);
+	PHYSFSX_printf(infile, "%s=%i\n", BorderlessWindowStr, GameCfg.BorderlessWindow);
+	PHYSFSX_printf(infile, "%s=%i\n", GamePortStr, GameCfg.GamePort);
+	PHYSFSX_printf(infile, "%s=%i\n", ResCustomStr, GameCfg.ResCustom);
+	PHYSFSX_printf(infile, "%s=%ix%i\n", ResFilterStr, GameCfg.ResFilterW, GameCfg.ResFilterH);
+	PHYSFSX_printf(infile, "%s=%ix%i\n", ResExtra1Str, SM_W(GameCfg.ResExtra[0]), SM_H(GameCfg.ResExtra[0]));
+	PHYSFSX_printf(infile, "%s=%ix%i\n", ResExtra2Str, SM_W(GameCfg.ResExtra[1]), SM_H(GameCfg.ResExtra[1]));
 
 	PHYSFS_close(infile);
 

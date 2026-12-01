@@ -71,7 +71,7 @@ void PrimaryRaygen()
     // Get geometry data from primary ray trace
     GetHitGeometryFromRay(geometry_ray,
 		ray_payload.instance_idx, ray_payload.primitive_idx, ray_payload.barycentrics, ray_payload.hit_distance,
-		0, dispatch_idx, dispatch_dim, geo, tweak.enable_parallax_mapping
+		0, dispatch_idx, dispatch_dim, geo
 	);
 
     // Keep the cockpit's authored material response. Bright-light protection

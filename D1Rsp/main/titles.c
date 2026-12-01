@@ -29,6 +29,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "palette.h"
 #include "iff.h"
 #include "pcx.h"
+#include "config.h"
 #include "u_mem.h"
 #include "joy.h"
 #include "gamefont.h"
@@ -39,6 +40,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "multi.h"
 #include "player.h"
 #include "digi.h"
+#include "customsnd.h"
 #include "text.h"
 #include "kmatrix.h"
 #include "piggy.h"
@@ -47,21 +49,26 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "menu.h"
 #include "mouse.h"
 #include "console.h"
+#include "gameseq.h"
 #include "args.h"
-#include "logger.h"
 
 #ifdef OGL
 #include "ogl_init.h"
+void menu_frame_delay(void); // game.c
 #endif
 
 #ifdef RT_DX12
+#include "logger.h"
 #include "RTgr.h"
 #include "dx12.h"
 #include "globvars.h"
 #include "Core/Arena.h"
 #include "Core/MiniMath.h"
 #include "ImageReadWrite.h"
+void menu_frame_delay(void); // game.c
 #endif
+
+extern void show_speedrun_timers(void);
 
 #define MAX_BRIEFING_COLORS     7
 #define DEFAULT_BRIEFING_BKG		"brief03.pcx"
@@ -86,6 +93,7 @@ typedef struct title_screen
 	grs_bitmap title_bm;
 	fix64 timer;
 	int allow_keys;
+	int rgb; // 24-bit PCX: title_bm holds RGB pixels and is drawn in full colour, no palette
 } title_screen;
 
 static int title_handler(window *wind, d_event *event, title_screen *ts)
@@ -109,7 +117,7 @@ static int title_handler(window *wind, d_event *event, title_screen *ts)
 			return 1;
 
 		case EVENT_IDLE:
-			timer_delay2(50);
+			menu_frame_delay();
 
 			if (timer_query() > ts->timer)
 			{
@@ -124,10 +132,17 @@ static int title_handler(window *wind, d_event *event, title_screen *ts)
 			RT_BeginFrame();
 			RT_StartImGuiFrame();
 #endif
-
 			gr_set_current_canvas( NULL );
+#ifdef OGL
+			if (ts->rgb)
+			{
+				if (!ts->title_bm.gltexture || ts->title_bm.gltexture->handle <= 0)
+					ogl_loadrgbtexture(&ts->title_bm, ts->title_bm.bm_data, GameCfg.TexFilt);
+				ogl_ubitmapm_cs(0, 0, -1, -1, &ts->title_bm, -1, F1_0);
+				break;
+			}
+#endif
 			show_fullscr(&ts->title_bm);
-
 #ifdef RT_DX12
 			RT_EndImguiFrame();
 			RT_EndFrame();
@@ -168,9 +183,27 @@ static int show_title_screen( char * filename, int allow_keys, int from_hog_only
 	filename = new_filename;
 
 	gr_init_bitmap_data (&ts->title_bm);
+	ts->rgb = 0;
 
+#ifdef OGL
+	{
+		// a 24-bit title is shown in full colour, like the main menu picture
+		int rw, rh;
+		ubyte *rgb;
+		if (pcx_read_rgb(filename, &rw, &rh, &rgb) == PCX_ERROR_NONE)
+		{
+			gr_init_bitmap(&ts->title_bm, BM_LINEAR, 0, 0, rw, rh, rw, rgb);
+			ts->rgb = 1;
+		}
+	}
+	if (!ts->rgb)
+#endif
 	if ((pcx_error=pcx_read_bitmap( filename, &ts->title_bm, BM_LINEAR, gr_palette ))!=PCX_ERROR_NONE)	{
+#ifdef RT_DX12
 		RT_LOGF(RT_LOGSERVERITY_HIGH, "Error loading briefing screen <%s>, PCX load error: %s (%i)\n",filename, pcx_errormsg(pcx_error), pcx_error);
+#else
+		Error( "Error loading briefing screen <%s>, PCX load error: %s (%i)\n",filename, pcx_errormsg(pcx_error), pcx_error);
+#endif
 	}
 
 	ts->timer = timer_query() + i2f(3);
@@ -191,12 +224,14 @@ static int show_title_screen( char * filename, int allow_keys, int from_hog_only
 	return 0;
 }
 
-static int load_the_palette_of_the_title_screen_like_a_fucking_psycho(char * filename)
+#ifdef RT_DX12
+// Loading the title screen also loads the palette every other game texture is decoded with,
+// so when the title screens are skipped the palette still has to be read from it.
+static void load_the_palette_of_the_title_screen_like_a_fucking_psycho(char * filename)
 {
 	grs_bitmap bitmap;
-	gr_init_bitmap_data(&bitmap);
-
 	int pcx_error;
+	gr_init_bitmap_data(&bitmap);
 
 	if ((pcx_error=pcx_read_bitmap( filename, &bitmap, BM_LINEAR, gr_palette ))!=PCX_ERROR_NONE) {
 		RT_LOGF(RT_LOGSERVERITY_HIGH, "Error loading briefing screen <%s>, PCX load error: %s (%i)\n",filename, pcx_errormsg(pcx_error), pcx_error);
@@ -205,6 +240,7 @@ static int load_the_palette_of_the_title_screen_like_a_fucking_psycho(char * fil
 	gr_palette_load(gr_palette);
 	gr_free_bitmap_data(&bitmap);
 }
+#endif
 
 void show_titles(void)
 {
@@ -214,12 +250,12 @@ void show_titles(void)
 
 	if (GameArg.SysNoTitles) {
 #ifdef RT_DX12
-        // VR skips the splash images, but D1 still needs their game palette.
-        if (GameArg.SysOpenVR)
-            load_the_palette_of_the_title_screen_like_a_fucking_psycho((((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx",1)) ? "descenth.pcx" : "descent.pcx"));
+		// VR skips the splash images, but D1 still needs their game palette.
+		if (GameArg.SysOpenVR)
+			load_the_palette_of_the_title_screen_like_a_fucking_psycho((((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx",1)) ? "descenth.pcx" : "descent.pcx"));
 #endif
-        return;
-    }
+		return;
+	}
 
 	strcpy(publisher, "macplay.pcx");	// Mac Shareware
 	if (!PHYSFSX_exists(publisher,1))
@@ -227,31 +263,21 @@ void show_titles(void)
 	if (!PHYSFSX_exists(publisher,1))
 		strcpy(publisher, "iplogo1.pcx");	// PC. Only down here because it's lowres ;-)
 
-	show_title_screen(publisher, 1, 0);
-	show_title_screen((((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("logoh.pcx",1))?"logoh.pcx":"logo.pcx"), 1, 0);
-
+	show_title_screen( publisher, 1, 1 );
+	show_title_screen( (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("logoh.pcx",1))?"logoh.pcx":"logo.pcx"), 1, 1 );
+#ifdef RT_DX12
 	if (PHYSFSX_exists("assets/splash-logo/buas.pcx", 1))
 		show_title_screen("assets/splash-logo/buas.pcx", 1, 0);
 
-#if RT_DX12
 	if (PHYSFSX_exists("assets/splash-logo/LogoRaytraced.png", 1))
 	{
 		show_title_screen("assets/splash-logo/LogoRaytraced.png", 1, 0);
-		// FOR SOME REASON BEYOND HUMAN UNDERSTANDING WHEN THE TITLE SCREEN IS LOADED
-		// THE CODE ALSO READS OUT THE PALETTE FROM THE PCX FILE OF THE TITLE SCREEN
-		// AND THEN USES THAT AS THE PALETTE TO DECODE ALL THE OTHER GAME TEXTURES.
-		// YES, LOADING THE TITLE SCREEN IS MISSION CRITICAL TO THE GAME, AND IF YOU
-		// DON'T DO IT OR DO IT IN THE WRONG ORDER THE GAME TEXTURES GET ALL SCREWED
-		// UP. ARE YOU MAD.
+		// The title screen's palette decodes all the other game textures, so load it after the png.
 		load_the_palette_of_the_title_screen_like_a_fucking_psycho((((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx", 1)) ? "descenth.pcx" : "descent.pcx"));
 	}
 	else
-	{
-		show_title_screen((((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx", 1)) ? "descenth.pcx" : "descent.pcx"), 1, 0);
-	}
-#else
-	show_title_screen( (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx",1))?"descenth.pcx":"descent.pcx"), 1, 0 );
 #endif
+	show_title_screen( (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("descenth.pcx",1))?"descenth.pcx":"descent.pcx"), 1, 1 );
 }
 
 void show_order_form()
@@ -303,16 +329,16 @@ briefing_screen Briefing_screens_full[] = {
 	{ "mars01.pcx",    9, 15,  10, 100, 300,  200 }, // level 9
 	{ "brief03.pcx",  10, 16,  20,  22, 257, 177 },
 	{ "mars01.pcx",   10, 17,  10, 100, 300,  200 }, // level 10
-	{ "jup01.pcx",    11, 18,  10, 40, 300,  200 }, // level 11
-	{ "jup01.pcx",    12, 19,  10, 40, 300,  200 }, // level 12
+	{ "jup01.pcx",    11, 18,  10, 64, 300,  200 }, // level 11
+	{ "jup01.pcx",    12, 19,  10, 64, 300,  200 }, // level 12
 	{ "brief03.pcx",  13, 20,  20,  22, 257, 177 },
-	{ "jup01.pcx",    13, 21,  10, 40, 300,  200 }, // level 13
-	{ "jup01.pcx",    14, 22,  10, 40, 300,  200 }, // level 14
-	{ "saturn01.pcx", 15, 23,  10, 40, 300,  200 }, // level 15
+	{ "jup01.pcx",    13, 21,  10, 64, 300,  200 }, // level 13
+	{ "jup01.pcx",    14, 22,  10, 64, 300,  200 }, // level 14
+	{ "saturn01.pcx", 15, 23,  10, 64, 300,  200 }, // level 15
 	{ "brief03.pcx",  16, 24,  20,  22, 257, 177 },
-	{ "saturn01.pcx", 16, 25,  10, 40, 300,  200 }, // level 16
+	{ "saturn01.pcx", 16, 25,  10, 64, 300,  200 }, // level 16
 	{ "brief03.pcx",  17, 26,  20,  22, 257, 177 },
-	{ "saturn01.pcx", 17, 27,  10, 40, 300,  200 }, // level 17
+	{ "saturn01.pcx", 17, 27,  10, 64, 300,  200 }, // level 17
 	{ "uranus01.pcx", 18, 28,  100, 100, 300,  200 }, // level 18
 	{ "uranus01.pcx", 19, 29,  100, 100, 300,  200 }, // level 19
 	{ "uranus01.pcx", 20, 30,  100, 100, 300,  200 }, // level 20
@@ -325,10 +351,10 @@ briefing_screen Briefing_screens_full[] = {
 	{ "pluto01.pcx",  27, 37,  10, 20, 300,  200 }, // level 27
 	{ "aster01.pcx",  -1, 38,  10, 90, 300,  200 }, // secret level -1
 	{ "aster01.pcx",  -2, 39,  10, 90, 300,  200 }, // secret level -2
-	{ "aster01.pcx",  -3, 40,  10, 90, 300,  200 }, // secret level -3
-	{ "end01.pcx",   ENDING_LEVEL_NUM_OEMSHARE,  1,  23, 40, 320, 200 },   //  OEM and shareware end
+	{ "aster01.pcx",  -3, 64,  10, 90, 300,  200 }, // secret level -3
+	{ "end01.pcx",   ENDING_LEVEL_NUM_OEMSHARE,  1,  23, 64, 320, 200 },   //  OEM and shareware end
 	{ "end02.pcx",   ENDING_LEVEL_NUM_REGISTER,  1,  5, 5, 300, 200 },    // registered end
-	{ "end01.pcx",   ENDING_LEVEL_NUM_REGISTER,  2,  23, 40, 320, 200 },  // registered end
+	{ "end01.pcx",   ENDING_LEVEL_NUM_REGISTER,  2,  23, 64, 320, 200 },  // registered end
 	{ "end03.pcx",   ENDING_LEVEL_NUM_REGISTER,  3,  5, 5, 300, 200 },    // registered end
 
 };
@@ -346,7 +372,7 @@ briefing_screen Briefing_screens_share[] = {
 	{ "brief03.pcx",   6, 10,  20,  22, 257, 177 },
 	{ "merc01.pcx",    6, 10,  10, 15, 300, 200 }, // level 6
 	{ "merc01.pcx",    7, 11,  10, 15, 300, 200 }, // level 7
-	{ "end01.pcx",   ENDING_LEVEL_NUM_OEMSHARE,  1,  23, 40, 320, 200 }, // shareware end
+	{ "end01.pcx",   ENDING_LEVEL_NUM_OEMSHARE,  1,  23, 64, 320, 200 }, // shareware end
 };
 
 #define Briefing_screens ((PHYSFSX_fsize("descent.hog")==D1_SHAREWARE_MISSION_HOGSIZE || PHYSFSX_fsize("descent.hog")==D1_SHAREWARE_10_MISSION_HOGSIZE)?Briefing_screens_share:Briefing_screens_full)
@@ -386,6 +412,8 @@ typedef struct briefing
 	sbyte	guy_bitmap_show;
 	sbyte   door_dir, door_div_count, animating_bitmap_type;
 	sbyte	prev_ch;
+	int		hum_channel, printing_channel; // D2's briefing sounds; -1 when not playing
+	ubyte	chattering;
 } briefing;
 
 static void briefing_init(briefing *br, short level_num)
@@ -405,6 +433,8 @@ static void briefing_init(briefing *br, short level_num)
 	br->door_dir = 1;
 	br->door_div_count = 0;
 	br->animating_bitmap_type = 0;
+	br->hum_channel = br->printing_channel = -1;
+	br->chattering = 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -544,7 +574,21 @@ static void put_char_delay(briefing *br, int ch)
 	gr_get_string_size(str, &w, &h, &aw );
 	br->text_x += w;
 
+	if (!br->chattering && Sound_briefing_printing >= 0) // D2's printing beep, looping until the page ends
+	{
+		br->printing_channel = digi_start_sound(digi_xlat_sound(Sound_briefing_printing), F1_0, 0xFFFF/2, 1, -1, -1, -1);
+		br->chattering = 1;
+	}
+
 	br->start_time = timer_query();
+}
+
+static void briefing_stop_printing(briefing *br)
+{
+	br->chattering = 0;
+	if (br->printing_channel > -1)
+		digi_stop_sound(br->printing_channel);
+	br->printing_channel = -1;
 }
 
 static void init_spinning_robot(briefing *br);
@@ -586,6 +630,18 @@ static int briefing_process_char(briefing *br)
 
 			init_spinning_robot(br);
 			br->robot_num = get_message_num(&br->message);
+#ifdef RT_DX12
+			// Page the robot's textures in and load them (HD pack ones too) before it is drawn;
+			// briefings run before any level, so nothing had loaded them and the robot drew white.
+			if (br->robot_num >= 0 && br->robot_num < N_robot_types) {
+				void paging_touch_model(int modelnum);
+				void RT_UpdatePagedIn(void);
+				void RT_SyncMaterialStates(void);
+				paging_touch_model(Robot_info[br->robot_num].model_num);
+				RT_UpdatePagedIn();
+				RT_SyncMaterialStates();
+			}
+#endif
 #if 0 // NOTE: code we wanted to merge from D2. However it breaks the briefing screen of the "Spider" bot: swallows it's name  line
                         while (*br->message++ != 10)
                                 ;
@@ -634,9 +690,11 @@ static int briefing_process_char(briefing *br)
 			br->guy_bitmap_show=1;
 			br->prev_ch = 10;
 		} else if (ch == 'S') {
+			briefing_stop_printing(br);
 			br->new_screen = 1;
 			return 1;
 		} else if (ch == 'P') {		//	New page.
+			briefing_stop_printing(br);
 			br->new_page = 1;
 
 			while (*br->message != 10) {
@@ -680,7 +738,7 @@ static int briefing_process_char(briefing *br)
 
 static void set_briefing_fontcolor ()
 {
-	Briefing_text_colors[0] = gr_find_closest_color_current( 0, 40, 0);
+	Briefing_text_colors[0] = gr_find_closest_color_current( 0, 64, 0);
 	Briefing_text_colors[1] = gr_find_closest_color_current( 40, 33, 35);
 	Briefing_text_colors[2] = gr_find_closest_color_current( 8, 31, 54);
 
@@ -760,7 +818,7 @@ static void show_animated_bitmap(briefing *br)
 			PIGGY_PAGE_IN( bi );
 #ifdef RT_DX12
 			dx12_ubitmapm_cs(rescale_x(220), rescale_y(45), bitmap_ptr->bm_w * scale, bitmap_ptr->bm_h * scale, bitmap_ptr, 255, F1_0);
-#elif OGL
+#elif defined(OGL)
 			ogl_ubitmapm_cs(rescale_x(220), rescale_y(45),bitmap_ptr->bm_w*scale,bitmap_ptr->bm_h*scale,bitmap_ptr,255,F1_0);
 #else
 			gr_bitmapm(rescale_x(220), rescale_y(45), bitmap_ptr);
@@ -829,12 +887,11 @@ static void show_animated_bitmap(briefing *br)
 		PIGGY_PAGE_IN( bi );
 #ifdef RT_DX12
 		dx12_ubitmapm_cs(0, 0, bitmap_ptr->bm_w * scale, bitmap_ptr->bm_h * scale, bitmap_ptr, 255, F1_0);
-#elif OGL
+#elif defined(OGL)
 		ogl_ubitmapm_cs(0,0,bitmap_ptr->bm_w*scale,bitmap_ptr->bm_h*scale,bitmap_ptr,255,F1_0);
 #else
 		gr_bitmapm(0, 0, bitmap_ptr);
 #endif
-
 		grd_curcanv = curcanv_save;
 		d_free(bitmap_canv);
 
@@ -867,15 +924,14 @@ static void show_briefing_bitmap(grs_bitmap *bmp)
 	gr_set_current_canvas(bitmap_canv);
 
 #if defined(OGL) || defined(RT_DX12)
-	if (((float)SWIDTH / (HIRESMODE ? 640 : 320)) < ((float)SHEIGHT / (HIRESMODE ? 480 : 200)))
-		scale = ((float)SWIDTH / (HIRESMODE ? 640 : 320));
+	if (((float)SWIDTH/(HIRESMODE ? 640 : 320)) < ((float)SHEIGHT/(HIRESMODE ? 480 : 200)))
+		scale = ((float)SWIDTH/(HIRESMODE ? 640 : 320));
 	else
-		scale = ((float)SHEIGHT / (HIRESMODE ? 480 : 200));
+		scale = ((float)SHEIGHT/(HIRESMODE ? 480 : 200));
 #endif
-
 #ifdef RT_DX12
 	dx12_ubitmapm_cs(0, 0, bmp->bm_w * scale, bmp->bm_h * scale, bmp, 255, F1_0);
-#elif OGL
+#elif defined(OGL)
 	ogl_ubitmapm_cs(0,0,bmp->bm_w*scale,bmp->bm_h*scale,bmp,255,F1_0);
 #else
 	gr_bitmapm(0, 0, bmp);
@@ -962,7 +1018,7 @@ static int load_briefing_screen(briefing *br, char *fname)
 		char *ptr;
 		if ((ptr = strrchr(fname2,'.')))
 			*ptr = '\0';
-		strncat(fname2, "h.pcx", sizeof(char)*PATH_MAX);
+		strncat(fname2, "h.pcx", sizeof(fname2) - strlen(fname2) - 1);
 		if (!PHYSFSX_exists(fname2,1))
 			snprintf(fname2, sizeof(char)*PATH_MAX, "%s", fname);
 	}
@@ -979,7 +1035,7 @@ static int load_briefing_screen(briefing *br, char *fname)
 
 	if ((pcx_error = pcx_read_bitmap(fname2, &br->background, BM_LINEAR, gr_palette))!=PCX_ERROR_NONE)
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Error loading briefing screen <%s>, PCX load error: %s (%i)\n",fname2, pcx_errormsg(pcx_error), pcx_error);
+		Error( "Error loading briefing screen <%s>, PCX load error: %s (%i)\n",fname2, pcx_errormsg(pcx_error), pcx_error);
 	}
 
 	// Hack: Make sure black parts of robot are shown black
@@ -1015,6 +1071,7 @@ static int load_briefing_screen(briefing *br, char *fname)
 
 static void free_briefing_screen(briefing *br)
 {
+	briefing_stop_printing(br);
 	if (br->robot_canv != NULL)
 		d_free(br->robot_canv);
 
@@ -1067,6 +1124,11 @@ static int new_briefing_screen(briefing *br, int first)
 	br->bitmap_name[0] = 0;
 	br->guy_bitmap_show = 0;
 	br->prev_ch = -1;
+
+	// D2's hum, in place of the music: only when no music is heard (volume 0 or nothing playing),
+	// 2 FX-slider steps below the other sounds, never under 1
+	if (br->hum_channel == -1 && Sound_briefing_hum >= 0 && GameCfg.DigiVolume && (!GameCfg.MusicVolume || songs_is_playing() == -1))
+		br->hum_channel = digi_start_sound(digi_xlat_sound(Sound_briefing_hum), F1_0 * max(1, GameCfg.DigiVolume - 2) / GameCfg.DigiVolume, 0xFFFF/2, 1, -1, -1, -1);
 
 	return 1;
 }
@@ -1138,6 +1200,7 @@ static int briefing_handler(window *wind, d_event *event, briefing *br)
 		}
 
 		case EVENT_WINDOW_DRAW:
+		{
 #ifdef RT_DX12
 			RT_Vec2 top_left_blit;
 			RT_Vec2 bottom_right_blit;
@@ -1168,10 +1231,9 @@ static int briefing_handler(window *wind, d_event *event, briefing *br)
 				RT_RaytraceSubmitLight(light);
 			}
 #endif
-
 			gr_set_current_canvas(NULL);
 
-			timer_delay2(50);
+			menu_frame_delay();
 
 			if (!(br->new_screen || br->new_page))
 				while (!briefing_process_char(br) && !br->delay_count)
@@ -1190,9 +1252,7 @@ static int briefing_handler(window *wind, d_event *event, briefing *br)
 			if (br->bitmap_name[0] != 0)
 				show_animated_bitmap(br);
 			if (br->robot_num != -1)
-			{
 				show_spinning_robot_frame(br, br->robot_num);
-			}
 
 			gr_set_curfont( GAME_FONT );
 
@@ -1204,23 +1264,36 @@ static int briefing_handler(window *wind, d_event *event, briefing *br)
 			else if (br->flashing_cursor)
 				gr_printf(br->text_x, br->text_y, "_");
 
+			speedrun_transition_tick();
+			show_speedrun_timers();
+
 #ifdef RT_DX12
 			if (raytrace_enemy)
 			{
 				RT_UpdateMaterialEdges();
 				RT_UpdateMaterialIndices();
 
+				// Briefing robot: its plain basecolour (no lighting, no glow), like the robot movies.
+				RT_RendererIO *briefing_io = RT_GetRendererIO();
+				int briefing_saved_mode = briefing_io->debug_render_mode;
+				briefing_io->debug_render_mode = RT_DebugRenderMode_Albedo;
+
 				RT_EndScene();
 				RT_RasterBlitScene(&top_left_blit, &bottom_right_blit, true);
 
 				RT_EndImguiFrame();
 				RT_EndFrame();
+				briefing_io->debug_render_mode = briefing_saved_mode;
 			}
 #endif
 			break;
+		}
 
 		case EVENT_WINDOW_CLOSE:
 			free_briefing_screen(br);
+			if (br->hum_channel > -1)
+				digi_stop_sound(br->hum_channel);
+			br->hum_channel = -1;
 			d_free(br->text);
 			d_free(br);
 			break;

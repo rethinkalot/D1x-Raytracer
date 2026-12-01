@@ -12,7 +12,6 @@
 #include "window.h"
 #include "u_mem.h"
 #include "dxxerror.h"
-#include "logger.h"
 
 struct window
 {
@@ -71,12 +70,8 @@ int window_close(window *wind)
 		WINDOW_SEND_EVENT(wind, EVENT_WINDOW_DEACTIVATED);	// Deactivate first
 
 	event.type = EVENT_WINDOW_CLOSE;
-
-	#ifdef RT_WINDOW_LOG
-	RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event EVENT_WINDOW_CLOSE to window of dimensions %dx%d\n",
-		(wind)->w_canv.cv_bitmap.bm_w, (wind)->w_canv.cv_bitmap.bm_h);
-	#endif // RT_WINDOW_LOG
-
+	con_printf(CON_VERBOSE,	"Sending event EVENT_WINDOW_CLOSE to window of dimensions %dx%d\n",
+			   (wind)->w_canv.cv_bitmap.bm_w, (wind)->w_canv.cv_bitmap.bm_h);
 	if (window_send_event(wind, &event))
 	{
 		// User 'handled' the event, cancelling close

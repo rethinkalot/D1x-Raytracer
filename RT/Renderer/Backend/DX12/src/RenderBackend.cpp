@@ -1,10 +1,8 @@
-#include "VRMirrorLayout.h"
-#include "RenderBackend.h"
-#include <cstdio>
-#include <cwchar>
 #include <vector>
-#include "WinIncludes.h"
-static void VRDebugLog(const char* message) { OutputDebugStringA(message); if(FILE* f=std::fopen("renderer-diagnostics.log","a")) { std::fputs(message,f); std::fclose(f); } }
+#include <utility>
+#include "VRMirrorLayout.h"
+#include <cwchar>
+#include "RenderBackend.h"
 #include "GlobalDX.h"
 #include "TextureOpacity.h"
 #include "CommandQueue.h"
@@ -33,6 +31,7 @@ static void VRDebugLog(const char* message) { OutputDebugStringA(message); if(FI
 using namespace DirectX;
 
 #define RT_RENDER_SETTINGS_CONFIG_FILE "render_settings.vars"
+#define RT_FIRST_RUN_PROFILE "assets/render_presets/RTXRETHINK.vars" // keep in sync with RenderProfile default in config.c
 #define RT_DEFAULT_RENDER_SETTINGS_CONFIG_FILE "assets/render_presets/default.vars"
 
 // ------------------------------------------------------------------
@@ -60,11 +59,76 @@ uint16_t        g_rt_material_indices[RT_MAX_MATERIALS];
 RT::D3D12State RT::g_d3d;
 RT::D3D12RasterState RT::g_d3d_raster;
 RT::TweakVars RT::tweak_vars;
+uint32_t g_rt_instance_mask_override = 0; // RT_RaytraceSetInstanceMaskOverride
 
 using namespace RT;
 
 SlotMap<MeshResource> RT::g_mesh_slotmap(MAX_BOTTOM_LEVELS);
 SlotMap<TextureResource> RT::g_texture_slotmap(RT_MAX_TEXTURES);
+
+// Released textures/meshes may still be read by frames in flight. They are
+// queued here, stamped with the fence of the frame that released them, and
+// freed (GPU memory and bindless descriptor) once that fence completes.
+// Previously they were tracked against a null command list and never freed,
+// so every level change and texture unload leaked video memory.
+namespace {
+struct DeferredRelease { ID3D12Object* objects[2]; DescriptorAllocation descriptor; bool has_descriptor; uint64_t fence; };
+std::vector<DeferredRelease> g_deferred_releases;
+void QueueDeferredRelease(ID3D12Object* a, ID3D12Object* b, const DescriptorAllocation* descriptor)
+{
+	DeferredRelease entry = {};
+	entry.objects[0] = a; entry.objects[1] = b;
+	if (descriptor) { entry.descriptor = *descriptor; entry.has_descriptor = true; }
+	g_deferred_releases.push_back(entry);
+}
+void StampDeferredReleases(uint64_t fence)
+{
+	for (auto& entry : g_deferred_releases) if (!entry.fence) entry.fence = fence;
+}
+// Cockpit camera monitors (rear view, guide-bot, missile, co-op player view).
+// Each of the two views has its own scene data per swap slot, so a view never
+// waits for another view's GPU work, and its own set of blit render targets and
+// history counter, so its denoiser/TAA history is not the other monitor's image.
+constexpr int kCameraViews = 2;
+FrameData g_camera_frames[BACK_BUFFER_COUNT_SWAP][kCameraViews];
+FrameData* g_active_camera_frame;
+int g_active_camera_view = -1;
+uint64_t g_camera_history[kCameraViews];
+uint64_t g_camera_last_frame[kCameraViews]; // frame_index + 1 of the last render, 0 = never
+bool g_camera_history_reset;
+// Half-rate monitor updates (VR): the view is not re-rendered this frame and its
+// last image is blitted again. Saved render_blit flag for that blit.
+bool g_camera_reusing;
+bool g_camera_saved_render_blit;
+// View 1's blit targets; swapped into g_d3d.render_targets_blit while it renders.
+ID3D12Resource* g_camera_blit_targets_b[RenderTarget_COUNT];
+
+// Shield bubbles / first-person sweep for the post-process pass (b2).
+RT_ShieldEffects g_shield_effects = { 0, 0.0f, -1.0f }; // no bubbles, no sweep
+static_assert(sizeof(RT_ShieldEffects) == 32 + 96 * RT_MAX_SHIELD_BUBBLES,
+	"RT_ShieldEffects must match ShieldEffects in post_process.hlsl");
+
+// Fence of the most recent RaytraceRender that wrote the shared per-frame
+// scene data (constants, instances, lights). Cockpit camera views reuse that
+// data, so a camera must wait for the previous camera, but not for VR eyes,
+// which render from their own per-eye copies.
+uint64_t g_shared_scene_data_fence;
+
+void ProcessDeferredReleases(uint64_t completed_fence, bool release_all)
+{
+	size_t kept = 0;
+	for (size_t i = 0; i < g_deferred_releases.size(); ++i) {
+		DeferredRelease& entry = g_deferred_releases[i];
+		if (release_all || (entry.fence && entry.fence <= completed_fence)) {
+			for (ID3D12Object* object : entry.objects) if (object) g_d3d.resource_tracker.Release(object);
+			if (entry.has_descriptor) g_d3d.cbv_srv_uav.Free(entry.descriptor);
+		} else {
+			g_deferred_releases[kept++] = entry;
+		}
+	}
+	g_deferred_releases.resize(kept);
+}
+}
 
 D3D12_RESOURCE_BARRIER RT::GetUAVBarrier(ID3D12Resource* resource)
 {
@@ -124,17 +188,22 @@ void RT::ResourceTransitions(ID3D12GraphicsCommandList* list, size_t num_resourc
 
 namespace
 {
-	// Shield bubbles / first-person sweep for the post-process pass (b2).
-	RT_ShieldEffects g_shield_effects = { 0, 0.0f, -1.0f }; // no bubbles, no sweep
-	static_assert(sizeof(RT_ShieldEffects) == 32 + 96 * RT_MAX_SHIELD_BUBBLES,
-		"RT_ShieldEffects must match ShieldEffects in post_process.hlsl");
-
-    bool DirectReferenceGroups() {
-        static const bool reference=[] { wchar_t value[8]={}; return GetEnvironmentVariableW(L"D2_VR_DIRECT_REFERENCE",value,8)>0 && value[0]==L'1'; }();
+    bool IndirectReferenceGroups()
+    {
+        static const bool reference = [] {
+            wchar_t setting[8] = {};
+            return GetEnvironmentVariableW(L"D2_VR_INDIRECT_REFERENCE", setting, RT_ARRAY_COUNT(setting)) > 0 &&
+                   setting[0] == L'1';
+        }();
         return reference;
     }
-    bool IndirectReferenceGroups() {
-        static const bool reference=[] { wchar_t value[8]={}; return GetEnvironmentVariableW(L"D2_VR_INDIRECT_REFERENCE",value,8)>0 && value[0]==L'1'; }();
+    bool DirectReferenceGroups()
+    {
+        static const bool reference = [] {
+            wchar_t setting[8] = {};
+            return GetEnvironmentVariableW(L"D2_VR_DIRECT_REFERENCE", setting, RT_ARRAY_COUNT(setting)) > 0 &&
+                   setting[0] == L'1';
+        }();
         return reference;
     }
 	// yoinked from DDSc.h
@@ -332,6 +401,12 @@ namespace
 		{
 			UpdateTweakvarsFromIOConfig();
 		}
+		else if (RT_DeserializeConfigFromFile(g_d3d.io.config, RT_FIRST_RUN_PROFILE))
+		{
+			// First launch (no render_settings.vars yet): start from the shipped profile, not the built-ins.
+			UpdateTweakvarsFromIOConfig();
+			RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+		}
 	}
 
 	void ResetTweakvarsToDefault()
@@ -474,9 +549,202 @@ namespace
 		return result;
 	}
 
+	// Profile name as shown in the settings popups: the preset file name without ".vars".
+	struct ProfileLabelText { char name[MAX_PATH]; };
+	static ProfileLabelText ProfileLabel(const char *file)
+	{
+		ProfileLabelText out;
+		snprintf(out.name, sizeof(out.name), "%s", file);
+		size_t len = strlen(out.name);
+		if (len > 5 && !_stricmp(out.name + len - 5, ".vars"))
+			out.name[len - 5] = 0;
+		return out;
+	}
+
+	// -----------------------------------------------------------------------------------------------------
+	// Shader cache: compiled shaders are saved to shader_cache/ next to the game, so later launches skip
+	// DXC. The key covers the CONTENT of every file under assets/shaders (shaders include each other),
+	// plus the file, entry point, target, defines and compile settings, so any shader edit recompiles.
+
+	static uint64_t ShaderCacheHash(uint64_t h, const void *data, size_t size)
+	{
+		const uint8_t *p = (const uint8_t *)data;
+		for (size_t i = 0; i < size; i++)
+			h = (h ^ p[i]) * 1099511628211ull; // FNV-1a 64
+		return h;
+	}
+
+	static uint64_t ShaderCacheHashWide(uint64_t h, const wchar_t *s)
+	{
+		h = ShaderCacheHash(h, s, s ? wcslen(s) * sizeof(wchar_t) : 0);
+		return ShaderCacheHash(h, "|", 1);
+	}
+
+	static uint64_t ShaderCacheHashFolder(uint64_t h, const wchar_t *dir)
+	{
+		wchar_t pattern[MAX_PATH];
+		swprintf(pattern, MAX_PATH, L"%s/*", dir);
+		WIN32_FIND_DATAW fd;
+		HANDLE find = FindFirstFileW(pattern, &fd);
+		if (find == INVALID_HANDLE_VALUE)
+			return h;
+		do
+		{
+			if (fd.cFileName[0] == L'.')
+				continue;
+			wchar_t path[MAX_PATH];
+			swprintf(path, MAX_PATH, L"%s/%s", dir, fd.cFileName);
+			h = ShaderCacheHashWide(h, fd.cFileName);
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			{
+				h = ShaderCacheHashFolder(h, path);
+				continue;
+			}
+			FILE *f = _wfopen(path, L"rb");
+			if (!f)
+				continue;
+			uint8_t buf[16384];
+			size_t n;
+			while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+				h = ShaderCacheHash(h, buf, n);
+			fclose(f);
+		} while (FindNextFileW(find, &fd));
+		FindClose(find);
+		return h;
+	}
+
+	// Deletes everything in shader_cache/ except the folder for the current shader version, so
+	// shaders compiled from older shader files never pile up.
+	static void ShaderCacheDeleteTree(const wchar_t *dir)
+	{
+		wchar_t pattern[MAX_PATH];
+		swprintf(pattern, MAX_PATH, L"%s/*", dir);
+		WIN32_FIND_DATAW fd;
+		HANDLE find = FindFirstFileW(pattern, &fd);
+		if (find != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+					continue;
+				wchar_t path[MAX_PATH];
+				swprintf(path, MAX_PATH, L"%s/%s", dir, fd.cFileName);
+				if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+					ShaderCacheDeleteTree(path);
+				else
+					DeleteFileW(path);
+			} while (FindNextFileW(find, &fd));
+			FindClose(find);
+		}
+		RemoveDirectoryW(dir);
+	}
+
+	static void ShaderCachePruneOldVersions(uint64_t source_hash)
+	{
+		wchar_t keep[32];
+		swprintf(keep, 32, L"%016llx", (unsigned long long)source_hash);
+		WIN32_FIND_DATAW fd;
+		HANDLE find = FindFirstFileW(L"shader_cache/*", &fd);
+		if (find == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") || !wcscmp(fd.cFileName, keep))
+				continue;
+			wchar_t path[MAX_PATH];
+			swprintf(path, MAX_PATH, L"shader_cache/%s", fd.cFileName);
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				ShaderCacheDeleteTree(path);
+			else
+				DeleteFileW(path);
+		} while (FindNextFileW(find, &fd));
+		FindClose(find);
+	}
+
+	// Hash of everything under assets/shaders, refreshed at most once a second (startup compiles
+	// dozens of shaders back to back; a later hot-reload sees the edited files). Whenever it
+	// changes, the cache for the old shader files is deleted.
+	static uint64_t ShaderCacheSourceHash()
+	{
+		static uint64_t hash = 0;
+		static ULONGLONG computed_at = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (!hash || now - computed_at > 1000)
+		{
+			const uint64_t new_hash = ShaderCacheHashFolder(14695981039346656037ull, L"assets/shaders");
+			if (new_hash != hash)
+				ShaderCachePruneOldVersions(new_hash);
+			hash = new_hash;
+			computed_at = now;
+		}
+		return hash;
+	}
+
+	static void ShaderCachePath(wchar_t *out, size_t out_count, uint64_t key)
+	{
+		swprintf(out, out_count, L"shader_cache/%016llx/%016llx.dxil", (unsigned long long)ShaderCacheSourceHash(), (unsigned long long)key);
+	}
+
+	static IDxcBlob *ShaderCacheLoad(uint64_t key)
+	{
+		wchar_t path[MAX_PATH];
+		ShaderCachePath(path, MAX_PATH, key);
+		FILE *f = _wfopen(path, L"rb");
+		if (!f)
+			return nullptr;
+		fseek(f, 0, SEEK_END);
+		long size = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		IDxcBlobEncoding *blob = nullptr;
+		if (size > 0)
+		{
+			void *data = malloc((size_t)size);
+			if (data && fread(data, 1, (size_t)size, f) == (size_t)size)
+				g_d3d.dxc_utils->CreateBlob(data, (UINT32)size, 0, &blob);
+			free(data);
+		}
+		fclose(f);
+		return blob;
+	}
+
+	static void ShaderCacheStore(uint64_t key, IDxcBlob *blob)
+	{
+		wchar_t path[MAX_PATH], dir[64];
+		CreateDirectoryW(L"shader_cache", nullptr);
+		swprintf(dir, 64, L"shader_cache/%016llx", (unsigned long long)ShaderCacheSourceHash());
+		CreateDirectoryW(dir, nullptr);
+		ShaderCachePath(path, MAX_PATH, key);
+		FILE *f = _wfopen(path, L"wb");
+		if (!f)
+			return;
+		fwrite(blob->GetBufferPointer(), 1, blob->GetBufferSize(), f);
+		fclose(f);
+	}
+
 	IDxcBlob *CompileShader(const wchar_t *file_name, const wchar_t *entry_point, const wchar_t *target_profile, uint32_t num_defines = 0, const DxcDefine *defines = nullptr)
 	{
         HRESULT hr;
+
+		uint64_t cache_key = ShaderCacheSourceHash();
+		cache_key = ShaderCacheHashWide(cache_key, file_name);
+		cache_key = ShaderCacheHashWide(cache_key, entry_point);
+		cache_key = ShaderCacheHashWide(cache_key, target_profile);
+		for (uint32_t i = 0; i < num_defines; i++)
+		{
+			cache_key = ShaderCacheHashWide(cache_key, defines[i].Name);
+			cache_key = ShaderCacheHashWide(cache_key, defines[i].Value);
+		}
+		// Compile settings that change the output (see arguments below)
+#ifdef SHIPPING_BUILD
+		cache_key = ShaderCacheHashWide(cache_key, L"shipping");
+#endif
+#ifdef _DEBUG
+		cache_key = ShaderCacheHashWide(cache_key, L"debug");
+#endif
+		cache_key = ShaderCacheHashWide(cache_key, L"O3 rowmajor HV2021 v1");
+
+		if (IDxcBlob *cached = ShaderCacheLoad(cache_key))
+			return cached;
 
 		UINT32 codepage = 0;
 
@@ -497,6 +765,7 @@ namespace
 #ifdef _DEBUG
 			DXC_ARG_DEBUG,
 			DXC_ARG_SKIP_OPTIMIZATIONS,
+			//L"-D", L"IS_DEBUG",
 #endif
 		};
 
@@ -513,7 +782,7 @@ namespace
 		{
 			IDxcBlobEncoding *error;
 			result->GetErrorBuffer(&error);
-			VRDebugLog((char *)error->GetBufferPointer());
+			OutputDebugStringA((char *)error->GetBufferPointer());
 			MessageBoxA(nullptr, (char *)error->GetBufferPointer(), "Shader Compilation Failed!", MB_OK);
 
 			return nullptr;
@@ -521,6 +790,9 @@ namespace
 
 		IDxcBlob *blob;
 		result->GetResult(&blob);
+
+		if (blob)
+			ShaderCacheStore(cache_key, blob);
 
 		return blob;
 	}
@@ -594,10 +866,6 @@ namespace
             if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) { debug->EnableDebugLayer();debug->Release(); }
         }
 
-        if(std::wcsstr(GetCommandLineW(),L"-openvr-leveltest")) {
-            ID3D12Debug* debug=nullptr;
-            if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) { debug->EnableDebugLayer(); debug->Release(); }
-        }
 #if defined(_DEBUG)
 		{
 			ID3D12Debug* debug0;
@@ -659,7 +927,7 @@ namespace
         // Create device
         DX_CALL(D3D12CreateDevice(g_d3d.dxgi_adapter4, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g_d3d.device)));
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 featureOptions;
-        g_d3d.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &featureOptions, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5));
+        DX_CALL(g_d3d.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &featureOptions, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5)););
 
         if (featureOptions.RaytracingTier < D3D12_RAYTRACING_TIER_1_0)
         {
@@ -686,9 +954,9 @@ namespace
         // Set up info queue with filters
         if (SUCCEEDED(g_d3d.device->QueryInterface(&d3d12InfoQueue)))
         {
-            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, std::wcsstr(GetCommandLineW(),L"-openvr-leveltest") ? FALSE : TRUE);
-            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, std::wcsstr(GetCommandLineW(),L"-openvr-leveltest") ? FALSE : TRUE);
-            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, std::wcsstr(GetCommandLineW(),L"-openvr-leveltest") ? FALSE : TRUE);
+            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
+            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
+            d3d12InfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, TRUE);
 
             // Suppress messages based on their severity level
             D3D12_MESSAGE_SEVERITY severities[] =
@@ -756,7 +1024,7 @@ namespace
         swapChainDesc.Stereo = FALSE;
         swapChainDesc.SampleDesc = { 1, 0 };
         swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        swapChainDesc.BufferCount = BACK_BUFFER_COUNT;
+        swapChainDesc.BufferCount = BACK_BUFFER_COUNT_SWAP;
         swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
@@ -769,7 +1037,7 @@ namespace
         DX_CALL(dxgiSwapChain1->QueryInterface(&g_d3d.dxgi_swapchain4));
         DX_CALL(dxgiFactory5->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER));
 
-		for (UINT i = 0; i < BACK_BUFFER_COUNT; ++i)
+		for (UINT i = 0; i < BACK_BUFFER_COUNT_SWAP; ++i)
 		{
 			DX_CALL(g_d3d.dxgi_swapchain4->GetBuffer(i, IID_PPV_ARGS(&g_d3d.back_buffers[i])));
 			RT_TRACK_RESOURCE(g_d3d.back_buffers[i], D3D12_RESOURCE_STATE_PRESENT);
@@ -790,12 +1058,15 @@ namespace
 		g_d3d.rtv.Init(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, CBV_SRV_UAV_HEAP_SIZE, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
 		g_d3d.dsv.Init(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
 		g_d3d.cbv_srv_uav.Init(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, CBV_SRV_UAV_HEAP_SIZE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
-		UINT frameDescriptorSlots=BACK_BUFFER_COUNT;
+		// Desktop slots, plus two cockpit camera views per swap slot.
+		UINT frameDescriptorSlots=BACK_BUFFER_COUNT+BACK_BUFFER_COUNT_SWAP*kCameraViews;
 #ifdef D2_ENABLE_OPENVR
+		// Plus the two VR eyes per swap slot.
 		frameDescriptorSlots+=BACK_BUFFER_COUNT_SWAP*2;
 #endif
 		g_d3d.cbv_srv_uav_staging.Init(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12GlobalDescriptors_COUNT*frameDescriptorSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
-    }
+		g_d3d.cbv_srv_uav_mips.Init(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, CBV_SRV_UAV_HEAP_SIZE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+	}
 
     void CreateRootSignatures()
     {
@@ -941,13 +1212,7 @@ namespace
 
 	void CreatePixelDebugResources()
 	{
-		#if RT_PIXEL_DEBUG
-        size_t buffer_size = g_d3d.render_width * g_d3d.render_height * sizeof(PixelDebugData);
-#else
-        // The unused debug UAV still requires a valid descriptor. Do not size
-        // it from the desktop and then expose an eye-sized out-of-range view.
-        size_t buffer_size = sizeof(PixelDebugData);
-#endif
+		size_t buffer_size = g_d3d.render_width * g_d3d.render_height * sizeof(PixelDebugData);
 		g_d3d.pixel_debug.uav_resource = RT_CreateReadWriteBuffer(L"Pixel Debug UAV Buffer", buffer_size);
 
 #if RT_PIXEL_DEBUG
@@ -1510,8 +1775,10 @@ namespace
 		if (!GetLastWriteTime(L"assets/shaders/lock_file.temp"))
 		{
 			ReloadComputeShader(&g_d3d.rt_shaders.primary_inline, L"assets/shaders/primary_ray_inline.hlsl", L"PrimaryRayInline");
-			ReloadComputeShader(&g_d3d.rt_shaders.direct_lighting_inline, L"assets/shaders/direct_lighting_inline.hlsl", DirectReferenceGroups() ? L"DirectLightingInlineReference" : L"DirectLightingInline");
-			ReloadComputeShader(&g_d3d.rt_shaders.indirect_lighting_inline, L"assets/shaders/indirect_lighting_inline.hlsl", IndirectReferenceGroups() ? L"IndirectLightingInlineReference" : L"IndirectLightingInline");
+			ReloadComputeShader(&g_d3d.rt_shaders.direct_lighting_inline, L"assets/shaders/direct_lighting_inline.hlsl",
+			                    DirectReferenceGroups() ? L"DirectLightingInlineReference" : L"DirectLightingInline");
+			ReloadComputeShader(&g_d3d.rt_shaders.indirect_lighting_inline, L"assets/shaders/indirect_lighting_inline.hlsl",
+			                    IndirectReferenceGroups() ? L"IndirectLightingInlineReference" : L"IndirectLightingInline");
 		}
 #endif
 	}
@@ -1622,15 +1889,6 @@ namespace
 
 			DX_CALL(g_d3d.device->CreateGraphicsPipelineState(&graphics_state_desc, IID_PPV_ARGS(&g_d3d_raster.tri_state)));
 			g_d3d_raster.tri_state->SetName(L"Raster triangle state (Non-SRGB render target)");
-#ifdef D2_ENABLE_OPENVR
-            IDxcBlob* hudVertex=CompileShader(L"assets/shaders/raster_hud_vr.hlsl",L"VertexShaderEntry",L"vs_6_3");
-            graphics_state_desc.VS={hudVertex->GetBufferPointer(),hudVertex->GetBufferSize()};
-            graphics_state_desc.BlendState.RenderTarget[0].SrcBlend=D3D12_BLEND_ONE;
-            graphics_state_desc.BlendState.RenderTarget[0].DestBlend=D3D12_BLEND_INV_SRC_ALPHA;
-            graphics_state_desc.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
-            DX_CALL(g_d3d.device->CreateGraphicsPipelineState(&graphics_state_desc,IID_PPV_ARGS(&g_d3d_raster.hud_state_vr)));
-            SafeRelease(hudVertex);
-#endif
 
 			SafeRelease(vertex_shader_blob);
 			SafeRelease(pixel_shader_blob);
@@ -1815,6 +2073,7 @@ namespace
 			g_d3d_raster.debug_line_vertex_buf_ptr = reinterpret_cast<RT_RasterLineVertex*>(debug_line_vertex_buf_ptr);
 		}
 
+
 		{
 			// -------------------------------------------------------------------------------------------------
 			// Create raster blit root signature and pipeline state
@@ -1845,7 +2104,7 @@ namespace
 			static_samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
 			static_samplers[0].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
 			static_samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-			static_samplers[0].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
+			static_samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 			static_samplers[0].MaxAnisotropy = 0;
 			static_samplers[0].MinLOD = 0;
 			static_samplers[0].MaxLOD = 0;
@@ -1900,15 +2159,6 @@ namespace
 			graphics_state_desc.pRootSignature = g_d3d_raster.blit_root_sig;
 
 			DX_CALL(g_d3d.device->CreateGraphicsPipelineState(&graphics_state_desc, IID_PPV_ARGS(&g_d3d_raster.blit_state)));
-#ifdef D2_ENABLE_OPENVR
-            IDxcBlob* vrVS=CompileShader(L"assets/shaders/raster_blit_vr.hlsl",L"VertexShaderEntry",L"vs_6_3");
-            IDxcBlob* vrPS=CompileShader(L"assets/shaders/raster_blit_vr.hlsl",L"PixelShaderEntry",L"ps_6_3");
-            auto vrDesc=graphics_state_desc;
-            vrDesc.VS={vrVS->GetBufferPointer(),vrVS->GetBufferSize()};
-            vrDesc.PS={vrPS->GetBufferPointer(),vrPS->GetBufferSize()};
-            DX_CALL(g_d3d.device->CreateGraphicsPipelineState(&vrDesc,IID_PPV_ARGS(&g_d3d_raster.blit_state_vr)));
-            vrVS->Release(); vrPS->Release();
-#endif
 			g_d3d_raster.blit_state->SetName(L"Raster blit graphics pipeline state");
 
 			SafeRelease(vertex_shader_blob);
@@ -2015,8 +2265,8 @@ namespace
 
 		// TODO(Justin): These are temporary descriptor allocations and should ideally be freed when the mips are done
 		// However, since descriptor heaps can be quite big in size, we won't care about this.
-		DescriptorAllocation srv = g_d3d.cbv_srv_uav.Allocate(1);
-		DescriptorAllocation uavs = g_d3d.cbv_srv_uav.Allocate(resource->texture->GetDesc().MipLevels - 1);
+		DescriptorAllocation srv = g_d3d.cbv_srv_uav_mips.Allocate(1);
+		DescriptorAllocation uavs = g_d3d.cbv_srv_uav_mips.Allocate(resource->texture->GetDesc().MipLevels - 1);
 
 		command_list->SetPipelineState(g_d3d.cs.gen_mipmaps.pso);
 		command_list->SetComputeRootSignature(g_d3d.gen_mipmap_root_sig);
@@ -2026,7 +2276,7 @@ namespace
 
 		for (uint32_t src_mip = 0; src_mip < ((uint32_t)resource->texture->GetDesc().MipLevels - 1);)
 		{
-			uint64_t src_width = resource->texture->GetDesc().Width >> src_mip;
+			uint32_t src_width = (uint32_t)resource->texture->GetDesc().Width >> src_mip;
 			uint32_t src_height = resource->texture->GetDesc().Height >> src_mip;
 			uint32_t dst_width = uint32_t(src_width >> 1);
 			uint32_t dst_height = src_height >> 1;
@@ -2069,7 +2319,7 @@ namespace
 				g_d3d.device->CreateUnorderedAccessView(uav_resource, nullptr, &uav_desc, uavs.GetCPUDescriptor(src_mip + mip));
 			}
 
-			ID3D12DescriptorHeap* heap = { g_d3d.cbv_srv_uav.GetHeap() };
+			ID3D12DescriptorHeap* heap = { g_d3d.cbv_srv_uav_mips.GetHeap() };
 			command_list->SetDescriptorHeaps(1, &heap);
 			// Set the constant buffer data for the mip map settings constant buffer
 			command_list->SetComputeRoot32BitConstants(0, sizeof(GenMipMapSettings) / 4, &gen_mipmap_settings, 0);
@@ -2122,7 +2372,9 @@ namespace
 
 #define RT_CREATE_RENDER_TARGETS(name, reg, scale_x, scale_y, output_res, type, format) \
 		CreateRenderTarget(RT_PASTE(L, #name), reg, scale_x, scale_y, output_res, format, &g_d3d.render_targets[RT_PASTE(RenderTarget_, name)]); \
-		g_d3d.render_target_formats[RT_PASTE(RenderTarget_, name)] = format;
+		g_d3d.render_target_formats[RT_PASTE(RenderTarget_, name)] = format; \
+		CreateRenderTarget(RT_PASTE(L, #name) L"_blit", reg, scale_x * 4, scale_y * 4, true, format, &g_d3d.render_targets_blit[RT_PASTE(RenderTarget_, name)]); \
+		CreateRenderTarget(RT_PASTE(L, #name) L"_blit_b", reg, scale_x * 4, scale_y * 4, true, format, &g_camera_blit_targets_b[RT_PASTE(RenderTarget_, name)]); \
 
 		RT_RENDER_TARGETS(RT_CREATE_RENDER_TARGETS)
 
@@ -2283,10 +2535,10 @@ namespace
 		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlas_build_desc = {};
 		tlas_build_desc.Inputs = tlas_inputs;
 		tlas_build_desc.ScratchAccelerationStructureData = frame->top_level_as_scratch->GetGPUVirtualAddress();
-		tlas_build_desc.DestAccelerationStructureData = frame->top_level_as->GetGPUVirtualAddress();
+		tlas_build_desc.DestAccelerationStructureData = /*g_d3d.frame_data[g_d3d.current_back_buffer_index].*/frame->top_level_as->GetGPUVirtualAddress();
 
 		command_list->BuildRaytracingAccelerationStructure(&tlas_build_desc, 0, nullptr);
-		UAVBarrier(command_list, frame->top_level_as);
+		UAVBarrier(command_list, /*g_d3d.frame_data[g_d3d.current_back_buffer_index].*/frame->top_level_as);
 	}
 
 	void LoadBlueNoiseTextures()
@@ -2332,7 +2584,15 @@ namespace
 		{
 			RT_RELEASE_RESOURCE(g_d3d.render_targets[i]);
 			g_d3d.render_targets[i] = nullptr;
+			// The cockpit monitor targets are recreated below too; they used to
+			// be leaked (a full set of GPU textures per resize).
+			if (g_d3d.render_targets_blit[i]) RT_RELEASE_RESOURCE(g_d3d.render_targets_blit[i]);
+			g_d3d.render_targets_blit[i] = nullptr;
+			if (g_camera_blit_targets_b[i]) RT_RELEASE_RESOURCE(g_camera_blit_targets_b[i]);
+			g_camera_blit_targets_b[i] = nullptr;
 		}
+		// Recreated targets start without history.
+		for (auto& last : g_camera_last_frame) last = 0;
 		RT_RELEASE_RESOURCE(g_d3d.pixel_debug.uav_resource);
 
 #if RT_PIXEL_DEBUG
@@ -2443,24 +2703,6 @@ namespace
 		}
 
 		// ------------------------------------------------------------------
-		// Create gray debug texture
-
-		{
-			uint32_t pixels[] = { 0xFF808080 };  // medium gray
-
-			RT_UploadTextureParams gray_texture_params = {};
-			RT_Image& image = gray_texture_params.image;
-			image.width = 1;
-			image.height = 1;
-			image.pixels = pixels;
-			image.format = RT_TextureFormat_RGBA8;
-			gray_texture_params.name = "Gray Texture";
-
-			g_d3d.gray_texture_handle = RenderBackend::UploadTexture(gray_texture_params);
-			g_d3d.gray_texture = g_texture_slotmap.Find(g_d3d.gray_texture_handle);
-		}
-
-		// ------------------------------------------------------------------
 		// Create default normal texture
 
 		{
@@ -2506,11 +2748,35 @@ namespace
 	}
 }
 
-void GetViewportRect(HWND hWnd, RECT *pRect)
+namespace RT { FrameData* g_vr_frame_override = nullptr; FrameData* g_vr_prev_frame_override = nullptr; }
+
+void RT::AllocateFrameDataLike(FrameData* frame, const FrameData& source, const wchar_t* name, size_t extra)
 {
-	(void)hWnd;
-	pRect->left = pRect->top = 0;
-	pRect->right = (int)g_d3d_raster.viewport.Width; pRect->bottom = (int)g_d3d_raster.viewport.Height;
+	frame->descriptors = g_d3d.cbv_srv_uav.Allocate(D3D12GlobalDescriptors_COUNT);
+	// The staging heap is a linear arena sized for these tables and cannot
+	// free, so a table is kept across VR shutdown and reused on restart.
+	if (frame->non_shader_descriptors.IsNull())
+		frame->non_shader_descriptors = g_d3d.cbv_srv_uav_staging.Allocate(D3D12GlobalDescriptors_COUNT);
+	// These SRVs are otherwise initialized only for the desktop frame slots.
+	for (int noise = 0; noise < BLUE_NOISE_TEX_COUNT; ++noise)
+		CreateTextureSRV(g_d3d.blue_noise_textures[noise], frame->descriptors.GetCPUDescriptor(D3D12GlobalDescriptors_SRV_BlueNoiseFirst + noise), DXGI_FORMAT_R8G8B8A8_UNORM);
+	CreateTextureSRV(g_d3d.blue_noise_atlas, frame->descriptors.GetCPUDescriptor(D3D12GlobalDescriptors_SRV_BlueNoiseAtlas), DXGI_FORMAT_R8G8B8A8_UNORM);
+	const size_t size = source.instance_descs.size + source.instance_data.size + source.scene_cb.size +
+		source.tweak_vars.size + source.lights.size + source.material_edges.size + source.material_indices.size + extra;
+	frame->upload_buffer = RT_CreateUploadBuffer(name, size);
+	void* mapped = nullptr; D3D12_RANGE empty = {};
+	DX_CALL(frame->upload_buffer->Map(0, &empty, &mapped));
+	RT_ArenaInitWithMemory(&frame->upload_buffer_arena, mapped, size);
+	frame->instance_descs = AllocateFromUploadBuffer(frame, source.instance_descs.size, 256);
+	frame->instance_data = AllocateFromUploadBuffer(frame, source.instance_data.size, 256);
+	frame->scene_cb = AllocateFromUploadBuffer(frame, source.scene_cb.size, 256);
+	frame->tweak_vars = AllocateFromUploadBuffer(frame, source.tweak_vars.size, 256);
+	frame->lights = AllocateFromUploadBuffer(frame, source.lights.size, 256);
+	frame->material_edges = AllocateFromUploadBuffer(frame, source.material_edges.size, 256);
+	frame->material_indices = AllocateFromUploadBuffer(frame, source.material_indices.size, 256);
+	frame->upload_buffer_arena_reset = RT_ArenaGetMarker(&frame->upload_buffer_arena);
+	if (source.pixel_debug_readback)
+		frame->pixel_debug_readback = RT_CreateReadbackBuffer(L"Frame pixel debug", static_cast<size_t>(source.pixel_debug_readback->GetDesc().Width));
 }
 
 BufferAllocation RT::AllocateFromUploadBuffer(FrameData *frame, size_t size, size_t align)
@@ -2522,12 +2788,6 @@ BufferAllocation RT::AllocateFromUploadBuffer(FrameData *frame, size_t size, siz
 	result.size   = size;
 	result.buffer = frame->upload_buffer;
 	return result;
-}
-
-void RenderBackend::WarmVRVisibility() {
-#ifdef D2_ENABLE_OPENVR
-    EnsureHybridVisibility(0,0); // Pipelines only; depth is allocated at the eye size later.
-#endif
 }
 
 void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
@@ -2552,7 +2812,7 @@ void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
 	g_d3d.amd_fsr2_mode = tweak_vars.amd_fsr2_mode;
 
 	RECT client_rect;
-	GetViewportRect(g_d3d.hWnd, &client_rect);
+	GetClientRect(g_d3d.hWnd, &client_rect);
 
 #ifdef D2_ENABLE_OPENVR
     if(OpenVRPrototype::FixedMirrorCanvas()) ::GetClientRect(g_d3d.hWnd,&client_rect);
@@ -2645,6 +2905,13 @@ void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
 		UpdateMaterial(RT_MATERIAL_EMISSIVE_WHITE, &default_emissive);
 	}
 
+	{
+		RT_Material black = {};
+		black.albedo_texture = g_d3d.black_texture_handle;
+		black.flags          = RT_MaterialFlag_BlackbodyRadiator;
+		UpdateMaterial(RT_MATERIAL_BLACK, &black);
+	}
+
 	// ------------------------------------------------------------------
 	// Create billboard quad
 
@@ -2666,6 +2933,10 @@ void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
 		};
 
 		RT_Triangle triangles[2] = {};
+		triangles[0].segment = -1;
+		triangles[0].segment_adjacent = -1;
+		triangles[1].segment = -1;
+		triangles[1].segment_adjacent = -1;
 
 		triangles[0].pos0     = vertices[0];
 		triangles[0].pos1     = vertices[1];
@@ -2681,9 +2952,6 @@ void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
 		triangles[0].uv2      = uvs[2];
 		triangles[0].color    = 0xFFFFFFFF;
 		triangles[0].material_edge_index = RT_TRIANGLE_MATERIAL_INSTANCE_OVERRIDE;
-		triangles[0].portal = false;
-		triangles[0].segment = -1;
-		triangles[0].segment_adjacent = -1;
 
 		triangles[1].pos0     = vertices[0];
 		triangles[1].pos1     = vertices[2];
@@ -2699,9 +2967,6 @@ void RenderBackend::Init(const RT_RendererInitParams* render_init_params)
 		triangles[1].uv2      = uvs[3];
 		triangles[1].color    = 0xFFFFFFFF;
 		triangles[1].material_edge_index = RT_TRIANGLE_MATERIAL_INSTANCE_OVERRIDE;
-		triangles[1].portal = false;
-		triangles[1].segment = -1;
-		triangles[1].segment_adjacent = -1;
 
 		RT_UploadMeshParams params = {};
 		params.name           = "Billboard Quad";
@@ -2893,6 +3158,9 @@ void RenderBackend::Exit()
 
 	FSR2::Exit();
 
+	// The GPU is idle after Flush(); free everything still queued.
+	ProcessDeferredReleases(0, true);
+
 	//------------------------------------------------------------------------
 	// Release any textures created with CreateTexture, any buffers created
 	// with any of the CreateBuffer variants, and every other resource that
@@ -2916,6 +3184,7 @@ void RenderBackend::Exit()
 	g_d3d.rtv.Release();
 	g_d3d.cbv_srv_uav.Release();
 	g_d3d.cbv_srv_uav_staging.Release();
+	g_d3d.cbv_srv_uav_mips.Release();
 }
 
 void RenderBackend::Flush()
@@ -2925,6 +3194,7 @@ void RenderBackend::Flush()
 	// Note(Justin): Temp fix, will be revisited soon with the command list refactor
 	g_d3d.resource_upload_ring_buffer.commands_recorded = true;
 	FlushRingBuffer(&g_d3d.resource_upload_ring_buffer);
+	g_d3d.cbv_srv_uav_mips.Reset();
 }
 
 static void DisplayPixelDebug(RT_Vec2i pixel_location)
@@ -2986,10 +3256,88 @@ void RenderBackend::DoDebugMenus(const RT_DoRendererDebugMenuParams *params)
 
 			ImGui::SameLine();
 
+			// Save asks where to: an existing profile, a new one, or just the current settings.
+			// Every choice also updates render_settings.vars (what the game starts with).
+			static char new_profile_name[64];
+			static bool naming_new_profile = false;
 			if (ImGui::Button("Save Settings"))
 			{
-				RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
-				saved_timer = 2.0f;
+				ImGui::OpenPopup("Save to profile");
+				naming_new_profile = false;
+				new_profile_name[0] = 0;
+			}
+
+			if (ImGui::BeginPopup("Save to profile"))
+			{
+				// Top line: the profile you're on, one click to save to it.
+				if (g_d3d.io.active_profile[0])
+				{
+					char current_label[128];
+					snprintf(current_label, sizeof(current_label), "Save to profile: %s (current)", ProfileLabel(g_d3d.io.active_profile).name);
+					if (ImGui::Selectable(current_label))
+					{
+						char profile_path[MAX_PATH];
+						snprintf(profile_path, sizeof(profile_path), "assets/render_presets/%s", g_d3d.io.active_profile);
+						RT_SerializeConfigToFile(g_d3d.io.config, profile_path);
+						RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+						saved_timer = 2.0f;
+						ImGui::CloseCurrentPopup();
+					}
+				}
+				else
+				{
+					ImGui::TextUnformatted("Save to profile:");
+				}
+				ImGui::Separator();
+
+				WIN32_FIND_DATAA fd;
+				HANDLE find = FindFirstFileA("assets/render_presets/*.vars", &fd);
+				if (find != INVALID_HANDLE_VALUE)
+				{
+					do
+					{
+						if (ImGui::Selectable(ProfileLabel(fd.cFileName).name))
+						{
+							char profile_path[MAX_PATH];
+							snprintf(profile_path, sizeof(profile_path), "assets/render_presets/%s", fd.cFileName);
+							RT_SerializeConfigToFile(g_d3d.io.config, profile_path);
+							RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+							saved_timer = 2.0f;
+							ImGui::CloseCurrentPopup();
+						}
+					} while (FindNextFileA(find, &fd));
+					FindClose(find);
+				}
+
+				ImGui::Separator();
+				if (!naming_new_profile)
+				{
+					if (ImGui::Selectable("New profile...", false, ImGuiSelectableFlags_DontClosePopups))
+						naming_new_profile = true;
+				}
+				else
+				{
+					ImGui::InputText("name", new_profile_name, sizeof(new_profile_name));
+					ImGui::SameLine();
+					if (ImGui::Button("Save") && new_profile_name[0])
+					{
+						char profile_path[MAX_PATH];
+						snprintf(profile_path, sizeof(profile_path), "assets/render_presets/%s.vars", new_profile_name);
+						RT_SerializeConfigToFile(g_d3d.io.config, profile_path);
+						RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+						saved_timer = 2.0f;
+						ImGui::CloseCurrentPopup();
+					}
+				}
+
+				if (ImGui::Selectable("Current settings only (no profile)"))
+				{
+					RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+					saved_timer = 2.0f;
+					ImGui::CloseCurrentPopup();
+				}
+
+				ImGui::EndPopup();
 			}
 
 			ImGui::SameLine();
@@ -3018,6 +3366,49 @@ void RenderBackend::DoDebugMenus(const RT_DoRendererDebugMenuParams *params)
 					free(preset_name);
 				}
 
+				ImGui::EndPopup();
+			}
+
+			ImGui::SameLine();
+
+			// Pick any saved preset from assets/render_presets and apply it right away
+			// (also saved as the current render_settings.vars).
+			if (ImGui::Button("Load preset"))
+			{
+				ImGui::OpenPopup("Load preset");
+			}
+
+			if (ImGui::BeginPopup("Load preset"))
+			{
+				WIN32_FIND_DATAA fd;
+				HANDLE find = FindFirstFileA("assets/render_presets/*.vars", &fd);
+				if (find == INVALID_HANDLE_VALUE)
+				{
+					ImGui::TextUnformatted("(no presets in assets/render_presets)");
+				}
+				else
+				{
+					do
+					{
+						if (ImGui::Selectable(ProfileLabel(fd.cFileName).name))
+						{
+							char preset_path[MAX_PATH];
+							snprintf(preset_path, sizeof(preset_path), "assets/render_presets/%s", fd.cFileName);
+							int smooth = tweak_vars.smooth_transparency; // pilot setting, not the profile's
+							if (RT_DeserializeConfigFromFile(g_d3d.io.config, preset_path))
+							{
+								RT_ConfigWriteInt(g_d3d.io.config, RT_StringLiteral("smooth_transparency"), smooth);
+								UpdateTweakvarsFromIOConfig();
+								// The game picks this up as its Render Profile (RT_SyncProfileFromRenderer).
+								snprintf(g_d3d.io.active_profile, sizeof(g_d3d.io.active_profile), "%s", fd.cFileName);
+								RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+								loaded_timer = 2.0f;
+							}
+							ImGui::CloseCurrentPopup();
+						}
+					} while (FindNextFileA(find, &fd));
+					FindClose(find);
+				}
 				ImGui::EndPopup();
 			}
 
@@ -3133,6 +3524,7 @@ void RenderBackend::DoDebugMenus(const RT_DoRendererDebugMenuParams *params)
 
 			g_d3d.io.debug_render_mode = current_render_mode;
 
+			TweakVars tweak_vars_before = tweak_vars; // auto-save below when the window changed anything
 			#define TWEAK_CATEGORY_BEGIN(name) if (ImGui::CollapsingHeader(name)) { ImGui::Indent(); ImGui::PushID(name); 
 			#define TWEAK_CATEGORY_END() ImGui::Unindent(); ImGui::PopID(); }
 			#define TWEAK_BOOL(name, var, value) { bool v = tweak_vars.var; ImGui::Checkbox(name, &v); tweak_vars.var = v; }
@@ -3162,6 +3554,23 @@ void RenderBackend::DoDebugMenus(const RT_DoRendererDebugMenuParams *params)
 			#undef TWEAK_OPTIONS
 
 			WriteTweakvarsToIOConfig();
+
+			// Auto-save: once you let go of a changed setting, it is written to render_settings.vars and
+			// to the profile you're on (Smooth Transparency rides along but loads keep the pilot's own).
+			static bool render_settings_dirty = false;
+			if (memcmp(&tweak_vars_before, &tweak_vars, sizeof(tweak_vars)) != 0)
+				render_settings_dirty = true;
+			if (render_settings_dirty && !ImGui::IsAnyItemActive())
+			{
+				render_settings_dirty = false;
+				RT_SerializeConfigToFile(g_d3d.io.config, RT_RENDER_SETTINGS_CONFIG_FILE);
+				if (g_d3d.io.active_profile[0])
+				{
+					char profile_path[MAX_PATH];
+					snprintf(profile_path, sizeof(profile_path), "assets/render_presets/%s", g_d3d.io.active_profile);
+					RT_SerializeConfigToFile(g_d3d.io.config, profile_path);
+				}
+			}
 
 			// NOTE(daniel): This is a bit half-baked because I just wanted to try the early out thing.
 			if (ImGui::CollapsingHeader("Compile Time Shader Settings"))
@@ -3213,12 +3622,11 @@ void RenderBackend::BeginScene(const RT_SceneSettings* scene_settings)
 
 	g_d3d.scene.freezeframe = false;
 	g_d3d.scene.render_blit = scene_settings->render_blit;
+	g_d3d.scene.render_segment = scene_settings->render_segment;
+	g_d3d.scene.external = scene_settings->external;
 
 	g_d3d.scene.freezeframe |= tweak_vars.freezeframe;
 	g_d3d.scene.prev_camera = g_d3d.scene.camera;
-
-	g_d3d.scene.render_segment = scene_settings->render_segment;
-	g_d3d.scene.external = scene_settings->external;
 
 	g_d3d.prev_lights_count = g_d3d.lights_count;
 
@@ -3251,6 +3659,8 @@ void RenderBackend::EndScene()
 
 		GlobalConstantBuffer* scene_cb = frame->scene_cb.As<GlobalConstantBuffer>();
 		GlobalConstantBuffer* prev_scene_cb = prev_frame->scene_cb.As<GlobalConstantBuffer>();
+		uint32_t rt_render_width = 0;
+		uint32_t rt_render_height = 0;
 		{
 			RT_Camera* camera = &g_d3d.scene.camera;
 
@@ -3263,15 +3673,22 @@ void RenderBackend::EndScene()
 				XMMATRIX xm_view = XMMatrixLookToLH(pos, dir, up);
 				XMMATRIX xm_view_inv = XMMatrixInverse(nullptr, xm_view);
 
-				float aspect_ratio = (float)g_d3d.render_width / (float)g_d3d.render_height;
+				// Prefer an explicit render_width_override when provided for small/mini renders
+				uint32_t effective_render_width = (g_d3d.scene.render_blit ? g_d3d.output_width : g_d3d.render_width) / (g_d3d.scene.render_blit ? 4 : 1);
+				uint32_t effective_render_height = (g_d3d.scene.render_blit ? g_d3d.output_height : g_d3d.render_height) / (g_d3d.scene.render_blit ? 4 : 1);
+
+				rt_render_width = g_d3d.render_width_override == 0 || g_d3d.scene.render_blit ? effective_render_width : g_d3d.render_width_override;
+				rt_render_height = g_d3d.render_height_override == 0 || g_d3d.scene.render_blit ? effective_render_height : g_d3d.render_height_override;
+				float aspect_ratio = (float)rt_render_width / (float)rt_render_height;
 				XMMATRIX xm_proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(camera->vfov), aspect_ratio, camera->near_plane, camera->far_plane);
 #ifdef D2_ENABLE_OPENVR
-                if (OpenVRPrototype::EyePass()) {
-                    float left,right,top,bottom;
-                    OpenVRPrototype::ProjectionTangents(&left,&right,&top,&bottom);
-                    const float nearZ=camera->near_plane;
-                    xm_proj=XMMatrixPerspectiveOffCenterLH(left*nearZ,right*nearZ,-bottom*nearZ,-top*nearZ,nearZ,camera->far_plane);
-                }
+				if (OpenVRPrototype::EyePass()) {
+					float left, right, top, bottom;
+					OpenVRPrototype::ProjectionTangents(&left, &right, &top, &bottom);
+					const float nearZ = camera->near_plane;
+					xm_proj = XMMatrixPerspectiveOffCenterLH(left * nearZ, right * nearZ,
+						-bottom * nearZ, -top * nearZ, nearZ, camera->far_plane);
+				}
 #endif
 				XMMATRIX xm_proj_inv = XMMatrixInverse(nullptr, xm_proj);
 
@@ -3300,21 +3717,31 @@ void RenderBackend::EndScene()
 			scene_cb->prev_proj = prev_scene_cb->proj;
 			scene_cb->prev_proj_inv = prev_scene_cb->proj_inv;
 
-			if (g_d3d.upscaling_aa_mode == UPSCALING_AA_MODE_AMD_FSR_2_2)
-				scene_cb->taa_jitter = FSR2::GetJitter((uint32_t)g_d3d.frame_index, g_d3d.render_width, g_d3d.output_width);
-			else
-				scene_cb->taa_jitter = g_d3d.halton_samples[g_d3d.frame_index % HALTON_SAMPLE_COUNT];
-			scene_cb->output_dim = RT_Vec2iMake(g_d3d.output_width, g_d3d.output_height);
-			scene_cb->render_dim = RT_Vec2iMake(g_d3d.render_width, g_d3d.render_height);
+			scene_cb->taa_jitter = g_d3d.halton_samples[g_d3d.frame_index % HALTON_SAMPLE_COUNT];
+			// output_dim is the display-scaled output size. For mini-window 'render_blit'
+			// passes we want output_dim to match the effective render target size so
+			// post-process shaders compute UVs correctly. Use rt_render_width/height
+			// when rendering into small cockpit windows.
+			if (g_d3d.scene.render_blit) {
+				scene_cb->output_dim = RT_Vec2iMake((int)rt_render_width, (int)rt_render_height);
+			} else {
+				scene_cb->output_dim = RT_Vec2iMake(g_d3d.output_width, g_d3d.output_height);
+			}
+				// Prefer explicit overrides for mini-window renders so projection matches the small RT size
+				uint32_t effective_render_width2 = (g_d3d.scene.render_blit ? g_d3d.output_width : g_d3d.render_width) / (g_d3d.scene.render_blit ? 4 : 1);
+				uint32_t effective_render_height2 = (g_d3d.scene.render_blit ? g_d3d.output_height : g_d3d.render_height) / (g_d3d.scene.render_blit ? 4 : 1);
+
+				rt_render_width = g_d3d.render_width_override == 0 || g_d3d.scene.render_blit ? effective_render_width2 : g_d3d.render_width_override;
+				rt_render_height = g_d3d.render_height_override == 0 || g_d3d.scene.render_blit ? effective_render_height2 : g_d3d.render_height_override;
+			scene_cb->render_dim = RT_Vec2iMake(rt_render_width, rt_render_height);
 			scene_cb->frame_index = (uint32_t)g_d3d.accum_frame_index;
 			scene_cb->debug_flags = debug_flags;
 			scene_cb->lights_count = g_d3d.lights_count;
 			scene_cb->viewport_offset_y = g_d3d.viewport_offset_y;
-			scene_cb->screen_color_overlay = g_d3d.io.screen_overlay_color;
-
 			scene_cb->ray_segment = g_d3d.scene.render_segment;
 			scene_cb->external = g_d3d.scene.external;
-			
+			scene_cb->screen_color_overlay = g_d3d.io.screen_overlay_color;
+
 			D3D12_CPU_DESCRIPTOR_HANDLE cbv = frame->descriptors.GetCPUDescriptor(D3D12GlobalDescriptors_CBV_GlobalConstantBuffer);
 
 			D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc = {};
@@ -3323,15 +3750,57 @@ void RenderBackend::EndScene()
 			g_d3d.device->CreateConstantBufferView(&cbv_desc, cbv);
 		}
 
+		// Debug overlay: show render/viewport/proj dims to help diagnose off-center/stretched cockpit cameras
+		if (g_d3d.io.debug_render_mode) {
+			ImGui::Begin("Render Debug");
+			ImGui::Text("g_d3d.output: %u x %u", g_d3d.output_width, g_d3d.output_height);
+			ImGui::Text("g_d3d.render: %u x %u", g_d3d.render_width, g_d3d.render_height);
+			ImGui::Text("rt_render (effective): %u x %u", rt_render_width, rt_render_height);
+			ImGui::Text("scene_cb.output_dim: %d x %d", scene_cb->output_dim.x, scene_cb->output_dim.y);
+			ImGui::Text("scene_cb.render_dim: %d x %d", scene_cb->render_dim.x, scene_cb->render_dim.y);
+			ImGui::Text("g_d3d_raster.viewport: %.0f x %.0f", g_d3d_raster.viewport.Width, g_d3d_raster.viewport.Height);
+			ImGui::Text("blit dst: %u,%u %u x %u", g_d3d_raster.blit_debug_dst_x, g_d3d_raster.blit_debug_dst_y, g_d3d_raster.blit_debug_dst_w, g_d3d_raster.blit_debug_dst_h);
+			ImGui::Text("blit draw: %0.2f x %0.2f offset %0.2f x %0.2f", g_d3d_raster.blit_debug_draw_w, g_d3d_raster.blit_debug_draw_h, g_d3d_raster.blit_debug_offset_x, g_d3d_raster.blit_debug_offset_y);
+			// print a couple proj matrix elements for sanity
+			ImGui::Text("proj[0][0]=%f proj[1][1]=%f", scene_cb->proj.e[0][0], scene_cb->proj.e[1][1]);
+			ImGui::End();
+		}
+
 		{
 			TweakVars* frame_tweakvars = frame->tweak_vars.As<TweakVars>();
 			memcpy(frame_tweakvars, &tweak_vars, sizeof(TweakVars));
+
+			// The pilot's in-game adjustments ride on top of the renderer's values here only
+			// (see RT_RendererIO::pilot_set), never written back to tweak_vars or a profile.
+			if (g_d3d.io.pilot_set)
+			{
+				frame_tweakvars->bloom_amount      *= RT_CLAMP(g_d3d.io.pilot_bloom, 0.0f, 1.0f);
+				frame_tweakvars->sharpen_amount    *= RT_CLAMP(g_d3d.io.pilot_sharpen, 0.0f, 1.0f);
+				frame_tweakvars->vignette_strength *= RT_CLAMP(g_d3d.io.pilot_vignette, 0.0f, 1.0f);
+				frame_tweakvars->specular_scale    *= RT_CLAMP(g_d3d.io.pilot_specular, 0.0f, 1.0f);
+				frame_tweakvars->roughness_scale   *= RT_CLAMP(g_d3d.io.pilot_roughness, 0.0f, 1.0f);
+				frame_tweakvars->exposure = RT_CLAMP(frame_tweakvars->exposure + RT_CLAMP(g_d3d.io.pilot_exposure, -2.0f, 0.0f), -2.0f, 2.0f);
+				frame_tweakvars->gamma    = RT_CLAMP(frame_tweakvars->gamma + RT_CLAMP(g_d3d.io.pilot_gamma, 0.0f, 1.0f), -1.0f, 1.0f);
+				frame_tweakvars->light_glow  *= RT_CLAMP(g_d3d.io.pilot_light_glow, 0.0f, 1.0f);
+				frame_tweakvars->effect_glow *= RT_CLAMP(g_d3d.io.pilot_effect_glow, 0.0f, 1.0f);
+			}
+			// Surface glow: the shaders get a multiplier on the textures' own strength (authored at 0.15).
+			// The pilot's strength (as authored without a pilot) never goes past the renderer's cap.
+			{
+				float surface = g_d3d.io.pilot_set ? g_d3d.io.pilot_surface_glow : 0.15f;
+				frame_tweakvars->surface_glow = RT_CLAMP(surface, 0.0f, tweak_vars.surface_glow) / 0.15f;
+			}
+
 
 			if (g_d3d.upscaling_aa_mode == UPSCALING_AA_MODE_AMD_FSR_2_2)
 			{
 				RT_Vec2 fsr2_mip_bias = FSR2::GetMipBiasForFSRMode(g_d3d.output_width, g_d3d.output_height, g_d3d.render_width, g_d3d.render_height);
 				frame_tweakvars->mip_bias_u = fsr2_mip_bias.x;
 				frame_tweakvars->mip_bias_v = fsr2_mip_bias.y;
+
+				// FSR magnifies residual low-resolution path-tracing noise. Give
+				// diffuse and specular lighting more temporal history only in the
+				// upscaled main view; reactive effects still reject stale history.
 				frame_tweakvars->svgf_max_hist_len_diff = RT_MAX(frame_tweakvars->svgf_max_hist_len_diff, 12);
 				frame_tweakvars->svgf_max_hist_len_spec = RT_MAX(frame_tweakvars->svgf_max_hist_len_spec, 8);
 			}
@@ -3344,8 +3813,8 @@ void RenderBackend::EndScene()
 		}
 
 		{
-			// Written for every render (desktop, each VR eye, any render-to-
-			// texture view) so every frame's descriptor table has a valid b2.
+			// Written for every render (desktop, each VR eye, each cockpit
+			// monitor) so every frame's descriptor table has a valid b2.
 			constexpr size_t shield_cb_size = (sizeof(RT_ShieldEffects) + 255) & ~size_t(255);
 			BufferAllocation shield_cb = AllocateFromUploadBuffer(frame, shield_cb_size, 256);
 			RT_ShieldEffects* shields = shield_cb.As<RT_ShieldEffects>();
@@ -3353,7 +3822,7 @@ void RenderBackend::EndScene()
 			if (g_d3d.scene.render_blit)
 			{
 				// The sweep and your own bubble belong to the pilot's own view,
-				// not to views rendered into a texture.
+				// not to cockpit monitors (the rear view sits inside the bubble).
 				shields->sweep_progress = -1.0f;
 				uint32_t kept = 0;
 				for (uint32_t i = 0; i < shields->bubble_count; ++i)
@@ -3377,7 +3846,7 @@ void RenderBackend::EndFrame()
 }
 
 // Capture the completed desktop presentation, never an active eye-pass target.
-static void CaptureDesktopScreenshot(ID3D12Resource* desktop=nullptr,bool scaleToWindow=true) {
+static void CaptureDesktopScreenshot(ID3D12Resource* desktop=nullptr) {
     if(!g_d3d.queued_screenshot) return;
     if(!desktop) desktop=g_d3d.back_buffers[g_d3d.current_back_buffer_index];
     ID3D12Resource* captureTarget=desktop;
@@ -3385,9 +3854,11 @@ static void CaptureDesktopScreenshot(ID3D12Resource* desktop=nullptr,bool scaleT
     defer { if(scaledTarget) RT_RELEASE_RESOURCE(scaledTarget); };
     DescriptorAllocation sourceView={},targetView={};
     const UINT width=std::max(1u,g_d3d.window_width),height=std::max(1u,g_d3d.window_height);
-    if(scaleToWindow && (desktop->GetDesc().Width!=width || desktop->GetDesc().Height!=height)) {
+    {
         // DXGI stretches VR's fixed mirror canvas to the client area. Reproduce
         // that presentation at the window's actual pixel size for the PNG.
+        // Always read back an offscreen copy, keeping the presentable buffer
+        // independent of the synchronous PNG readback, even at native size.
         captureTarget=RT_CreateTexture(L"Desktop Screenshot",DXGI_FORMAT_R8G8B8A8_UNORM,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,width,height,D3D12_RESOURCE_STATE_RENDER_TARGET);
         scaledTarget=captureTarget;
@@ -3400,14 +3871,7 @@ static void CaptureDesktopScreenshot(ID3D12Resource* desktop=nullptr,bool scaleT
         const auto oldState=g_d3d.resource_tracker.GetResourceState(desktop);
         ResourceTransition(commands,desktop,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         ID3D12DescriptorHeap* heaps[]={g_d3d.cbv_srv_uav.GetHeap()};commands->SetDescriptorHeaps(1,heaps);
-        // The constants below are the VR blit layout (7 floats: rect, blend,
-        // screen size). The desktop blit shader reads 5 uints instead, which
-        // left blend=0 and wrote alpha 0 -- the PNG then looked black.
-        ID3D12PipelineState* scaleState=g_d3d_raster.blit_state;
-#ifdef D2_ENABLE_OPENVR
-        if(g_d3d_raster.blit_state_vr) scaleState=g_d3d_raster.blit_state_vr;
-#endif
-        commands->SetPipelineState(scaleState);commands->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
+        commands->SetPipelineState(g_d3d_raster.blit_state);commands->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
         commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const D3D12_VIEWPORT viewport={0,0,(float)width,(float)height,0,1};
         const D3D12_RECT scissor={0,0,(LONG)width,(LONG)height};
@@ -3455,28 +3919,16 @@ static void CaptureDesktopScreenshot(ID3D12Resource* desktop=nullptr,bool scaleT
 		CurrentFrameData()->fence_value=fence_value;
 		g_d3d.command_queue_direct->WaitForFenceValue(fence_value);
 
-		uint8_t* pixels;
+		uint32_t* pixels;
 		DX_CALL(readback->Map(0, nullptr, (void**)&pixels));
 
-		// PNG dimensions come from the desktop presentation resource. Force
-		// alpha to opaque: presentation surfaces do not guarantee meaningful
-		// alpha, and a transparent PNG shows as black in most viewers.
-		const size_t shot_w = (size_t)src_desc.Width, shot_h = (size_t)src_desc.Height;
-		std::vector<uint8_t> opaque(shot_w * shot_h * 4);
-		for (size_t y = 0; y < shot_h; y++)
-		{
-			const uint8_t* src_row = pixels + y * fp.Footprint.RowPitch;
-			uint8_t* dst_row = opaque.data() + y * shot_w * 4;
-			memcpy(dst_row, src_row, shot_w * 4);
-			for (size_t x = 0; x < shot_w; x++) dst_row[x * 4 + 3] = 0xFF;
-		}
+		// PNG dimensions come from the desktop presentation resource.
+		RT_WritePNGToDisk(g_d3d.queued_screenshot_name,
+			(int)src_desc.Width, (int)src_desc.Height, 4, pixels, fp.Footprint.RowPitch);
 
 		readback->Unmap(0, nullptr);
-
-		RT_WritePNGToDisk(g_d3d.queued_screenshot_name,
-			(int)shot_w, (int)shot_h, 4, opaque.data(), (int)(shot_w * 4));
 	}
-
+
     if(!sourceView.IsNull()) g_d3d.cbv_srv_uav.Free(sourceView);
 }
 
@@ -3493,7 +3945,7 @@ static void CopyToMonitor(CommandList& commands) {
         const auto view=g_d3d.spectator_views[g_d3d.current_back_buffer_index].cpu;
         const float black[4]={0,0,0,1};commands->ClearRenderTargetView(view,black,0,nullptr);
         ID3D12DescriptorHeap* heaps[]={g_d3d.cbv_srv_uav.GetHeap()};commands->SetDescriptorHeaps(1,heaps);
-        commands->SetPipelineState(g_d3d_raster.blit_state_vr);commands->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
+        commands->SetPipelineState(g_d3d_raster.blit_state);commands->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
         commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const D3D12_VIEWPORT viewport={0,0,RT_VR_MIRROR_WIDTH,RT_VR_MIRROR_HEIGHT,0,1};
         const D3D12_RECT scissor={0,0,RT_VR_MIRROR_WIDTH,RT_VR_MIRROR_HEIGHT};
@@ -3515,16 +3967,16 @@ void RenderBackend::SwapBuffers()
 	// Copy render target to backbuffer
 	CommandList& command_list = g_d3d.command_queue_direct->GetCommandList();
 
+
+
 #ifdef D2_ENABLE_OPENVR
 	// Finish desktop/UI work before SteamVR consumes the eye textures and UI panel.
 	g_d3d.command_queue_direct->ExecuteCommandList(command_list);
 	OpenVRPrototype::Present();
 	CommandList& present_commands = g_d3d.command_queue_direct->GetCommandList();
-	// Present composes the stereo HUD and refreshes the recording mirror.
-	// Copy that finished image, rather than the earlier reticle-only image.
     CopyToMonitor(present_commands);
 #else
-	CopyBuffer(command_list, g_d3d.back_buffers[g_d3d.current_back_buffer_index], g_d3d.rt.color_final);
+    CopyBuffer(command_list,g_d3d.back_buffers[g_d3d.current_back_buffer_index],g_d3d.rt.color_final);
 #endif
 	// Update this frame's fence value
 	FrameData* frame = CurrentFrameData();
@@ -3533,21 +3985,17 @@ void RenderBackend::SwapBuffers()
 #else
 	frame->fence_value = g_d3d.command_queue_direct->ExecuteCommandList(command_list);
 #endif
+	StampDeferredReleases(frame->fence_value);
 	
 #if defined(RT_FORCE_HEAVY_SYNCHRONIZATION)
 	g_d3d.command_queue_direct->WaitForFenceValue(frame->fence_value);
 #endif
 
-	// ------------------------------------------------------------------
 #ifdef D2_ENABLE_OPENVR
-    if(OpenVRPrototype::Active()) {
-        // Stereo: save the whole left-eye view at its native resolution rather
-        // than the cropped monitor mirror. Menus fall back to the mirror.
-        if(ID3D12Resource* eye=OpenVRPrototype::ScreenshotImage()) CaptureDesktopScreenshot(eye,false);
-        else CaptureDesktopScreenshot();
-    }
+	if(OpenVRPrototype::Active()) CaptureDesktopScreenshot();
 #endif
 
+	// ------------------------------------------------------------------
 	// Swap buffers
 
 	bool desktopVsync = tweak_vars.vsync;
@@ -3558,21 +4006,14 @@ void RenderBackend::SwapBuffers()
 	uint32_t sync_interval = desktopVsync ? 1 : 0;
 	uint32_t present_flags = g_d3d.tearing_supported && !desktopVsync ? DXGI_PRESENT_ALLOW_TEARING : 0;
 	
-#ifdef D2_ENABLE_OPENVR
-    auto cpuMS=[]() { LARGE_INTEGER value,frequency;QueryPerformanceCounter(&value);QueryPerformanceFrequency(&frequency);return double(value.QuadPart)*1000.0/double(frequency.QuadPart); };
-    const double presentStarted=cpuMS();
-#endif
 	HRESULT hr = g_d3d.dxgi_swapchain4->Present(sync_interval, present_flags);
-#ifdef D2_ENABLE_OPENVR
-    const double presentMS=cpuMS()-presentStarted;
-#endif
 
 	// ------------------------------------------------------------------
 	// Handle device removal
 
 	if (hr == DXGI_ERROR_DEVICE_REMOVED)
 	{
-		VRDebugLog("Device Removal Detected\n");
+		OutputDebugStringA("Device Removal Detected\n");
 
 		ID3D12DeviceRemovedExtendedData1* dred;
 		if (SUCCEEDED(g_d3d.device->QueryInterface(IID_PPV_ARGS(&dred))))
@@ -3585,15 +4026,15 @@ void RenderBackend::SwapBuffers()
 			D3D12_DRED_PAGE_FAULT_OUTPUT1 page_fault = {};
 			DX_CALL(dred->GetPageFaultAllocationOutput1(&page_fault));
 
-			VRDebugLog("DRED Report:\n");
+			OutputDebugStringA("DRED Report:\n");
 
 			for (const D3D12_AUTO_BREADCRUMB_NODE1 *node = breadcrumbs.pHeadAutoBreadcrumbNode;
 				 node;
 				 node = node->pNext)
 			{
-				VRDebugLog("-------------------------\n");
-				VRDebugLog(RT_ArenaPrintF(temp, "Command List Debug Name: %s\n", node->pCommandListDebugNameA));
-				VRDebugLog(RT_ArenaPrintF(temp, "Command Queue Debug Name: %s\n", node->pCommandQueueDebugNameA));
+				OutputDebugStringA("-------------------------\n");
+				OutputDebugStringA(RT_ArenaPrintF(temp, "Command List Debug Name: %s\n", node->pCommandListDebugNameA));
+				OutputDebugStringA(RT_ArenaPrintF(temp, "Command Queue Debug Name: %s\n", node->pCommandQueueDebugNameA));
 
 				for (size_t breadcrumb_index = 0; breadcrumb_index < node->BreadcrumbCount; breadcrumb_index++)
 				{
@@ -3654,7 +4095,7 @@ void RenderBackend::SwapBuffers()
 						name = breadcrumb_names[op];
 					}
 
-					VRDebugLog(RT_ArenaPrintF(temp, "Breadcrumb: %s\n", name));
+					OutputDebugStringA(RT_ArenaPrintF(temp, "Breadcrumb: %s\n", name));
 				}
 			}
 
@@ -3674,16 +4115,13 @@ void RenderBackend::SwapBuffers()
 
 	// Wait for the next back buffer to finish rendering, if it is in-flight
 	frame = CurrentFrameData();
-#ifdef D2_ENABLE_OPENVR
-    const double fenceStarted=cpuMS();
-#endif
 	g_d3d.command_queue_direct->WaitForFenceValue(frame->fence_value);
-#ifdef D2_ENABLE_OPENVR
-    if(OpenVRPrototype::Active()) OpenVRPrototype::DesktopPacing(presentMS,cpuMS()-fenceStarted);
-#endif
 	// Release all stale temporary resources that have been tracked and reset the frame arena marker
 	g_d3d.resource_tracker.ReleaseStaleTempResources(frame->fence_value);
+	ProcessDeferredReleases(g_d3d.command_queue_direct->GetCompletedFenceValue(), false);
 	RT_ArenaResetToMarker(&frame->upload_buffer_arena, frame->upload_buffer_arena_reset);
+	g_d3d.cbv_srv_uav_mips.Reset();
+	RT_ArenaResetAndDecommit(RT_ArenaGetThreadArena());
 
 	g_d3d.frame_index++;
 	g_d3d.accum_frame_index++;
@@ -3696,7 +4134,7 @@ void RenderBackend::SwapBuffers()
 
     uint32_t observedWidth=g_d3d.output_width,observedHeight=g_d3d.output_height;
 	RECT client_rect;
-	GetViewportRect(g_d3d.hWnd, &client_rect);
+	GetClientRect(g_d3d.hWnd, &client_rect);
 #ifdef D2_ENABLE_OPENVR
     if(OpenVRPrototype::FixedMirrorCanvas()) {
         ::GetClientRect(g_d3d.hWnd,&client_rect);observedWidth=g_d3d.window_width;observedHeight=g_d3d.window_height;
@@ -3772,7 +4210,7 @@ void RenderBackend::OnWindowResize(uint32_t width, uint32_t height)
 		g_d3d.render_height = height;
 	}
 	
-	for (size_t i = 0; i < BACK_BUFFER_COUNT; ++i)
+	for (size_t i = 0; i < BACK_BUFFER_COUNT_SWAP; ++i)
 	{
 		RT_RELEASE_RESOURCE(g_d3d.back_buffers[i]);
 		g_d3d.frame_data[i].fence_value = g_d3d.frame_data[g_d3d.current_back_buffer_index].fence_value;
@@ -3780,10 +4218,10 @@ void RenderBackend::OnWindowResize(uint32_t width, uint32_t height)
 
 	DXGI_SWAP_CHAIN_DESC swap_chain_desc = {};
 	DX_CALL(g_d3d.dxgi_swapchain4->GetDesc(&swap_chain_desc));
-	DX_CALL(g_d3d.dxgi_swapchain4->ResizeBuffers(BACK_BUFFER_COUNT, g_d3d.output_width, g_d3d.output_height,
+	DX_CALL(g_d3d.dxgi_swapchain4->ResizeBuffers(BACK_BUFFER_COUNT_SWAP, g_d3d.output_width, g_d3d.output_height,
 		swap_chain_desc.BufferDesc.Format, swap_chain_desc.Flags));
 
-	for (UINT i = 0; i < BACK_BUFFER_COUNT; ++i)
+	for (UINT i = 0; i < BACK_BUFFER_COUNT_SWAP; ++i)
 	{
 		DX_CALL(g_d3d.dxgi_swapchain4->GetBuffer(i, IID_PPV_ARGS(&g_d3d.back_buffers[i])));
 		RT_TRACK_RESOURCE(g_d3d.back_buffers[i], D3D12_RESOURCE_STATE_PRESENT);
@@ -3867,7 +4305,7 @@ RT_ResourceHandle RenderBackend::UploadTexture(const RT_UploadTextureParams& tex
 	uint32_t resource_mip_count = RT_MAX(1, image.mip_count);
 	uint32_t upload_mip_count   = RT_MAX(1, image.mip_count);
 
-	bool generate_mips = !is_dxt_format && upload_mip_count <= 1;
+	bool generate_mips = !is_dxt_format && upload_mip_count <= 1 && !(texture_params.flags & RT_TextureFlag_NoMips);
 
 	if (generate_mips)
 	{
@@ -3932,27 +4370,16 @@ RT_ResourceHandle RenderBackend::UploadMesh(const RT_UploadMeshParams& mesh_para
 
 void RenderBackend::ReleaseTexture(const RT_ResourceHandle texture_handle)
 {
+	if (texture_handle.value == g_d3d.black_texture_handle.value || texture_handle.value == g_d3d.white_texture_handle.value)
+		return;
+
 	TextureResource* texture_resource = g_texture_slotmap.Find(texture_handle);
 
     InvalidateTextureOpacity(texture_resource);
 	if (texture_resource)
 	{
-#ifdef D2_ENABLE_OPENVR
-        if(OpenVRPrototype::Active()) {
-            // D1 replaces low-res textures during level loading. Finish their
-            // pending copies/mip generation before releasing or reusing SRVs.
-            FlushRingBuffer(&g_d3d.resource_upload_ring_buffer);
-            g_d3d.command_queue_direct->Flush();
-            g_d3d.cbv_srv_uav.Free(texture_resource->descriptors);
-            RT_RELEASE_RESOURCE(texture_resource->texture);
-            g_texture_slotmap.Remove(texture_handle);
-            return;
-        }
-#endif
-		// Note (Justin): This is a dirty little hack to have the resources released after the current frame finished rendering
-		RT_TRACK_TEMP_OBJECT(texture_resource->texture, &g_d3d.command_queue_direct->GetCommandList());
-		g_d3d.cbv_srv_uav.Free(texture_resource->descriptors);
-		g_d3d.resource_tracker.Release(texture_resource->texture);  // JA: added this line so GPU would release texture memory
+		// Freed after the frames that may still sample it have finished.
+		QueueDeferredRelease(texture_resource->texture, nullptr, &texture_resource->descriptors);
 		g_texture_slotmap.Remove(texture_handle);
 	}
 }
@@ -3960,11 +4387,10 @@ void RenderBackend::ReleaseTexture(const RT_ResourceHandle texture_handle)
 void RenderBackend::ReleaseMesh(const RT_ResourceHandle mesh_handle)
 {
 	MeshResource* mesh_resource = g_mesh_slotmap.Find(mesh_handle);
-	CommandList* cmd_list = &g_d3d.command_queue_direct->GetCommandList();
-	// Note (Justin): This is a dirty little hack to have the resources released after the current frame finished rendering
-	RT_TRACK_TEMP_OBJECT(mesh_resource->triangle_buffer, cmd_list);
-	RT_TRACK_TEMP_OBJECT(mesh_resource->blas, cmd_list);
-	g_d3d.cbv_srv_uav.Free(mesh_resource->triangle_buffer_descriptor);
+	if (!mesh_resource)
+		return;
+	// Freed after the frames that may still trace it have finished.
+	QueueDeferredRelease(mesh_resource->triangle_buffer, mesh_resource->blas, &mesh_resource->triangle_buffer_descriptor);
 	g_mesh_slotmap.Remove(mesh_handle);
 }
 
@@ -3999,11 +4425,6 @@ uint16_t RenderBackend::UpdateMaterial(uint16_t material_index, const RT_Materia
 		if (!emissive)
 			emissive = g_d3d.black_texture;
 
-		TextureResource* height = g_texture_slotmap.Find(material->height_texture);
-
-		if (!height)
-			height = g_d3d.gray_texture;
-
 		RT_Vec3 emissive_factor = material->emissive_color;
 		emissive_factor = RT_Vec3Muls(emissive_factor, material->emissive_strength);
 
@@ -4013,7 +4434,6 @@ uint16_t RenderBackend::UpdateMaterial(uint16_t material_index, const RT_Materia
 		gpu_material->metalness_index  = metalness->descriptors.heap_offset;
 		gpu_material->roughness_index  = roughness->descriptors.heap_offset;
 		gpu_material->emissive_index   = emissive->descriptors.heap_offset;
-		gpu_material->height_index     = height->descriptors.heap_offset;
 		gpu_material->metalness_factor = material->metalness;
 		gpu_material->roughness_factor = material->roughness;
 		gpu_material->emissive_factor  = RT_PackRGBE(emissive_factor);
@@ -4111,7 +4531,9 @@ void RenderBackend::RaytraceMesh(const RT_RenderMeshParams& params)
 #endif
 
 		D3D12_RAYTRACING_INSTANCE_DESC *instance_desc = frame->instance_descs.As<D3D12_RAYTRACING_INSTANCE_DESC>() + instance_index;
-		instance_desc->InstanceMask = params.instance_mask;
+		instance_desc->InstanceMask = params.instance_mask ? params.instance_mask : RT_RENDER_MASK_OBJECTS;
+		if (g_rt_instance_mask_override && instance_desc->InstanceMask == RT_RENDER_MASK_OBJECTS)
+			instance_desc->InstanceMask = g_rt_instance_mask_override; // e.g. projectiles
 		memcpy(instance_desc->Transform, params.transform, sizeof(float)*12);
 		instance_desc->AccelerationStructure = mesh_resource->blas->GetGPUVirtualAddress();
 		instance_desc->InstanceContributionToHitGroupIndex = 0;
@@ -4154,10 +4576,14 @@ void RenderBackend::RaytraceMesh(const RT_RenderMeshParams& params)
 	}
 }
 
-void RenderBackend::RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos, uint32_t render_mask)
+void RenderBackend::RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos)
+
 {
-	// Sprites get their own mask bit; see RT_RENDER_MASK_SPRITES.
-	if (render_mask == RT_RENDER_MASK_OBJECTS) render_mask = RT_RENDER_MASK_SPRITES;
+	RaytraceBillboardColoredAlpha(material_index, color, 1.0f, dim, pos, prev_pos);
+}
+
+void RenderBackend::RaytraceBillboardColoredAlpha(uint16_t material_index, RT_Vec3 color, float alpha, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos)
+{
 	RT_RenderMeshParams params = {};
 	RT_Mat4 transform;
 	{
@@ -4177,20 +4603,18 @@ void RenderBackend::RaytraceBillboardColored(uint16_t material_index, RT_Vec3 co
 		prev_transform = RT_Mat4Mul(RT_Mat4FromTranslation(prev_pos), prev_transform);
 	}
 
-	RT_Vec4 color4 = RT_Vec4Make(color.x, color.y, color.z, 1.0f);
+	RT_Vec4 color4 = RT_Vec4Make(color.x, color.y, color.z, alpha);
 
 	params.mesh_handle = g_d3d.billboard_quad;
 	params.transform = &transform;
 	params.prev_transform = &prev_transform;
 	params.color = RT_PackRGBA(color4);
 	params.material_override = material_index;
-	params.instance_mask = render_mask;
 	RaytraceMesh(params);
 }
 
-void RenderBackend::RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width, uint32_t render_mask)
+void RenderBackend::RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width)
 {
-	if (render_mask == RT_RENDER_MASK_OBJECTS) render_mask = RT_RENDER_MASK_SPRITES;
 	RT_Mat4 transform;
 	{
 		RT_Vec3 z = RT_Vec3Negate(g_d3d.scene.camera.forward);
@@ -4213,14 +4637,12 @@ void RenderBackend::RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 
 	params.prev_transform = &transform;
 	params.material_override = material_index;	
 	params.color = 0xFFFFFFFF;
-	params.instance_mask = render_mask;
 
 	RaytraceMesh(params);
 }
 
 void RenderBackend::RaytraceRender()
 {
-    auto& rt=g_d3d.rt;
     // Non-VR captures retain the established previous-desktop-frame timing.
     // Eye passes must leave the request pending until monitor composition.
 #ifdef D2_ENABLE_OPENVR
@@ -4231,36 +4653,39 @@ void RenderBackend::RaytraceRender()
         CaptureDesktopScreenshot(g_d3d.rt.color_final);
 
 	FrameData* frame = CurrentFrameData();
+	auto& rt = g_d3d.scene.render_blit ? g_d3d.rt_blit : g_d3d.rt;
+	auto* render_targets = g_d3d.scene.render_blit ? g_d3d.render_targets_blit : g_d3d.render_targets;
 
 	// Need to flush the ring buffer here for any pending copies
 	FlushRingBuffer(&g_d3d.resource_upload_ring_buffer);
 
-	// Shader hot-reload stats ~30 files on disk. Doing that every frame costs
-	// CPU; twice a second is plenty for live editing. Changed shader defines
-	// still reload at once.
+	// Shader hot-reload stats ~30 files on disk. Doing that for every view
+	// (each cockpit camera too) costs CPU every frame; twice a second is
+	// plenty for live editing. Changed shader defines still reload at once.
 	static ULONGLONG last_shader_check = 0;
 	const ULONGLONG shader_check_now = GetTickCount64();
 	const bool shader_check_due = last_shader_check == 0 || shader_check_now - last_shader_check >= 500 ||
 		g_shader_defines.last_modified_time != g_d3d.global_shader_defines.last_modified_time;
 #ifdef D2_ENABLE_OPENVR
-    if (shader_check_due && (!OpenVRPrototype::EyePass() || OpenVRPrototype::FirstEye()))
+	if (shader_check_due && (!OpenVRPrototype::EyePass() || OpenVRPrototype::FirstEye()))
 #else
-    if (shader_check_due)
+	if (shader_check_due)
 #endif
-    {
-        last_shader_check = shader_check_now;
-        ReloadComputeShadersIfThereAreNewOnes();
-        ReloadAllTheRaytracingStateAsNecessary(false);
-    }
-    CommandList& command_list = g_d3d.command_queue_direct->GetCommandList();
+	{
+		last_shader_check = shader_check_now;
+		ReloadComputeShadersIfThereAreNewOnes();
+		ReloadAllTheRaytracingStateAsNecessary(false);
+	}
+
+	CommandList& command_list = g_d3d.command_queue_direct->GetCommandList();
 #ifdef D2_ENABLE_OPENVR
-    OpenVRPrototype::BeginEyeGpuTiming(command_list.GetD3D12CommandList());
-    const bool reuseStereoScene=OpenVRPrototype::ReuseScene();
+	OpenVRPrototype::BeginEyeGpuTiming(command_list.GetD3D12CommandList());
+	const bool reuseStereoScene = OpenVRPrototype::ReuseScene();
 #else
-    const bool reuseStereoScene=false;
+	const bool reuseStereoScene = false;
 #endif
 	GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_FrameTime);
-	ResourceTransition(command_list, g_d3d.rt.color_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ResourceTransition(command_list, rt.color_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 	// ------------------------------------------------------------------
 
@@ -4278,7 +4703,6 @@ void RenderBackend::RaytraceRender()
 	CopyBufferRegion(command_list, g_d3d.material_edges, 0, frame->material_edges.buffer, frame->material_edges.offset, frame->material_edges.size);
 	CopyBufferRegion(command_list, g_d3d.material_indices, 0, frame->material_indices.buffer, frame->material_indices.offset, frame->material_indices.size);
 	}
-
 	
 
 	// ------------------------------------------------------------------
@@ -4290,13 +4714,13 @@ void RenderBackend::RaytraceRender()
         clearDescriptors[rt]=descriptor;
 		{
 			D3D12_CPU_DESCRIPTOR_HANDLE uav = frame->descriptors.GetCPUDescriptor(descriptor);
-			CreateTextureUAV(g_d3d.render_targets[rt], uav, g_d3d.render_target_formats[rt]);
+			CreateTextureUAV(render_targets[rt], uav, g_d3d.render_target_formats[rt]);
 		}
 
 		{
 			// this is required for ClearUnorderedAccessViewFloat, only need it for clearing color right now
 			D3D12_CPU_DESCRIPTOR_HANDLE uav = frame->non_shader_descriptors.GetCPUDescriptor(descriptor);
-			CreateTextureUAV(g_d3d.render_targets[rt], uav, g_d3d.render_target_formats[rt]);
+			CreateTextureUAV(render_targets[rt], uav, g_d3d.render_target_formats[rt]);
 		}
 	};
 
@@ -4312,6 +4736,8 @@ void RenderBackend::RaytraceRender()
 	// stereo render, which would leave an eye reading a two-frame-old history.
 	if (OpenVRPrototype::EyePass()) history_index = OpenVRPrototype::EyeHistoryIndex();
 #endif
+	// Same for each cockpit monitor, which has its own target set.
+	if (g_active_camera_view >= 0) history_index = g_camera_history[g_active_camera_view];
 	uint32_t a = (uint32_t)((history_index + 0) & 1);
 	uint32_t b = (uint32_t)((history_index + 1) & 1);
 
@@ -4389,7 +4815,7 @@ void RenderBackend::RaytraceRender()
 	{
 		RT_ASSERT((descriptor >= D3D12GlobalDescriptors_SRV_START && descriptor < D3D12GlobalDescriptors_CBV_START) ||
 			(descriptor >= D3D12GlobalDescriptors_SRV_RT_START && descriptor < D3D12GlobalDescriptors_COUNT));
-		CreateTextureSRV(g_d3d.render_targets[rt], frame->descriptors.GetCPUDescriptor(descriptor), g_d3d.render_target_formats[rt]);
+		CreateTextureSRV(render_targets[rt], frame->descriptors.GetCPUDescriptor(descriptor), g_d3d.render_target_formats[rt]);
 	};
 
 	CreateRenderTargetSRV(rt_taa_result[a], D3D12GlobalDescriptors_SRV_taa_result);
@@ -4405,7 +4831,7 @@ void RenderBackend::RaytraceRender()
 	CreateRenderTargetSRV(RenderTarget_bloom6, D3D12GlobalDescriptors_SRV_bloom6);
 	CreateRenderTargetSRV(RenderTarget_bloom7, D3D12GlobalDescriptors_SRV_bloom7);
     CreateRenderTargetSRV(RenderTarget_fsr_depth,D3D12GlobalDescriptors_SRV_fsr_depth);
-	ResourceTransition(command_list, g_d3d.rt.resolve, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ResourceTransition(command_list, rt.resolve, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 	// ------------------------------------------------------------------
 	// Create unordered access view for the pixel debug buffer
@@ -4496,15 +4922,19 @@ void RenderBackend::RaytraceRender()
 	};
 
 	bool frame_dirty = (g_d3d.accum_frame_index == 0 || g_d3d.io.scene_transition);
+	// A cockpit monitor that was off last frame has stale history of its own.
+	const bool view_history_reset = g_camera_history_reset;
+	g_camera_history_reset = false;
 
-	if (frame_dirty)
+	if (frame_dirty || view_history_reset)
 	{
-		g_d3d.accum_frame_index = 0;
+		if (frame_dirty)
+			g_d3d.accum_frame_index = 0;
 
 		for (size_t rt_index = 0; rt_index < RenderTarget_COUNT; rt_index++)
 		{
 			D3D12GlobalDescriptors descriptor_id = clearDescriptors[rt_index];
-			ClearUAV(g_d3d.render_targets[rt_index], descriptor_id, RT_Vec4Make(0, 0, 0, 0));
+			ClearUAV(render_targets[rt_index], descriptor_id, RT_Vec4Make(0, 0, 0, 0));
 		}
 	}
 
@@ -4513,16 +4943,36 @@ void RenderBackend::RaytraceRender()
 	// ------------------------------------------------------------------
 	// Determine dispatch dimensions
 
-	uint32_t rt_render_width = g_d3d.render_width_override == 0 ? g_d3d.render_width : g_d3d.render_width_override;
-	uint32_t rt_render_height = g_d3d.render_height_override == 0 ? g_d3d.render_height : g_d3d.render_height_override;
+	// Cockpit camera passes use native quarter-output buffers and do not enter
+	// the main view's temporal upscaler/history.
+	uint32_t render_width = (g_d3d.scene.render_blit ? g_d3d.output_width : g_d3d.render_width) / (g_d3d.scene.render_blit ? 4 : 1);
+	uint32_t render_height = (g_d3d.scene.render_blit ? g_d3d.output_height : g_d3d.render_height) / (g_d3d.scene.render_blit ? 4 : 1);
+
+	uint32_t output_width = g_d3d.output_width / (g_d3d.scene.render_blit ? 4 : 1);
+	uint32_t output_height = g_d3d.output_height / (g_d3d.scene.render_blit ? 4 : 1);
+
+	uint32_t rt_render_width = g_d3d.render_width_override == 0 || g_d3d.scene.render_blit ? render_width : g_d3d.render_width_override;
+	uint32_t rt_render_height = g_d3d.render_height_override == 0 || g_d3d.scene.render_blit ? render_height : g_d3d.render_height_override;
+
+	#if 0
+	if (g_d3d.scene.render_blit) {
+		rt_render_width = g_d3d.output_width / 4;
+		rt_render_height = g_d3d.output_height / 4;
+	}
+
+	render_width = rt_render_width;
+	render_height = rt_render_height;
+	output_width = rt_render_width;
+	output_height = rt_render_height;
+	#endif
 
 #if RT_INLINE_RAYTRACING
 	uint32_t rt_dispatch_w = RT_MAX((rt_render_width + GROUP_X - 1) / GROUP_X, 1);
 	uint32_t rt_dispatch_h = RT_MAX((rt_render_height + GROUP_Y - 1) / GROUP_Y, 1);
 #endif
 
-	uint32_t dispatch_w = RT_MAX((g_d3d.render_width + GROUP_X - 1) / GROUP_X, 1);
-	uint32_t dispatch_h = RT_MAX((g_d3d.render_height + GROUP_Y - 1) / GROUP_Y, 1);
+	uint32_t dispatch_w = RT_MAX((render_width + GROUP_X - 1) / GROUP_X, 1);
+	uint32_t dispatch_h = RT_MAX((render_height + GROUP_Y - 1) / GROUP_Y, 1);
 
 	// ------------------------------------------------------------------
 	// Dispatch Rays / Inline raytracing
@@ -4559,9 +5009,7 @@ void RenderBackend::RaytraceRender()
 
 		GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_PrimaryRay);
 #ifdef D2_ENABLE_OPENVR
-        // External scenes use portal pretracing to select terrain versus mine
-        // geometry. The raster visibility pass does not implement that selection.
-        const bool hybrid=OpenVRPrototype::EyePass() && OpenVRPrototype::HybridVisibility() && !g_d3d.scene.external;
+        const bool hybrid=OpenVRPrototype::EyePass() && OpenVRPrototype::HybridVisibility();
         if(hybrid) RasterizeHybridVisibility(command_list,frame,rt,rt_render_width,rt_render_height);
 #endif
 
@@ -4605,11 +5053,11 @@ void RenderBackend::RaytraceRender()
 		// Note(Justin): This is not correct since the ping-pong'd render targets are not taken into account here
 		ID3D12Resource* uav_render_targets[] =
 		{
-			g_d3d.rt.albedo, g_d3d.rt.emissive,
-			g_d3d.rt.normal, g_d3d.rt.depth,
-			g_d3d.rt.motion, g_d3d.rt.view_dir,
-			g_d3d.rt.metallic, g_d3d.rt.roughness, g_d3d.rt.material,
-			g_d3d.rt.visibility_prim, g_d3d.rt.visibility_bary
+			rt.albedo, rt.emissive,
+			rt.normal, rt.depth,
+			rt.motion, rt.view_dir,
+			rt.metallic, rt.roughness, rt.material,
+			rt.visibility_prim, rt.visibility_bary
 		};
 		UAVBarriers(command_list, RT_ARRAY_COUNT(uav_render_targets), uav_render_targets);
 		// normal/depth/metallic/roughness/material/view_dir are ping-ponged by
@@ -4658,14 +5106,15 @@ void RenderBackend::RaytraceRender()
 		command_list->SetComputeRootDescriptorTable(RaytraceRootParameters_BindlessSRVTable, g_d3d.cbv_srv_uav.GetGPUBase());
 		command_list->SetComputeRootDescriptorTable(RaytraceRootParameters_BindlessTriangleBufferTable, g_d3d.cbv_srv_uav.GetGPUBase());
 		const uint32_t direct_group_x = DirectReferenceGroups() ? GROUP_X : DIRECT_GROUP_X;
-        const uint32_t direct_group_y = DirectReferenceGroups() ? GROUP_Y : DIRECT_GROUP_Y;
-        command_list->Dispatch((rt_render_width + direct_group_x - 1) / direct_group_x, (rt_render_height + direct_group_y - 1) / direct_group_y, 1);
+		const uint32_t direct_group_y = DirectReferenceGroups() ? GROUP_Y : DIRECT_GROUP_Y;
+		command_list->Dispatch((rt_render_width + direct_group_x - 1) / direct_group_x,
+		                      (rt_render_height + direct_group_y - 1) / direct_group_y, 1);
 #endif
 
 		// UAV barriers for all render targets of the direct lighting dispatch
 		ID3D12Resource* uav_render_targets[] =
 		{
-			g_d3d.rt.diff, g_d3d.rt.spec, g_d3d.rt.emissive
+			rt.diff, rt.spec, rt.emissive
 		};
 		UAVBarriers(command_list, RT_ARRAY_COUNT(uav_render_targets), uav_render_targets);
 
@@ -4675,15 +5124,15 @@ void RenderBackend::RaytraceRender()
 	{
 		GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_DirectLighting);
 
-		uint32_t dispatch_w = (g_d3d.render_width + GROUP_X - 1) / GROUP_X;
-		uint32_t dispatch_h = (g_d3d.render_height + GROUP_Y - 1) / GROUP_Y;
+		uint32_t dispatch_w = (render_width + GROUP_X - 1) / GROUP_X;
+		uint32_t dispatch_h = (render_height + GROUP_Y - 1) / GROUP_Y;
 
 		command_list->SetPipelineState(g_d3d.cs.restir_gen_candidates.pso);
 		command_list->Dispatch(dispatch_w, dispatch_h, 1);
 
 		ID3D12Resource* uav_render_targets[] =
 		{
-			g_d3d.rt.diff, g_d3d.rt.spec,
+			rt.diff, rt.spec,
 		};
 		UAVBarriers(command_list, RT_ARRAY_COUNT(uav_render_targets), uav_render_targets);
 
@@ -4696,10 +5145,19 @@ void RenderBackend::RaytraceRender()
 		// ------------------------------------------------------------------
 		// Indirect lighting pass
 
-        // ResolveTimestampQueries covers this timer even when VR disables
-        // indirect lighting. Always issue a valid begin/end timestamp pair.
-        GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_IndirectLighting);
-		if (tweak_vars.enable_pathtracing)
+		GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_IndirectLighting);
+		bool trace_indirect = tweak_vars.enable_pathtracing;
+#ifdef D2_ENABLE_OPENVR
+		// Cockpit camera monitors are small; in VR their bounce lighting costs
+		// more than it shows. D2_VR_CAMERA_INDIRECT=1 restores it.
+		static const bool vr_camera_indirect = []{
+			char value[8] = {};
+			return GetEnvironmentVariableA("D2_VR_CAMERA_INDIRECT", value, sizeof(value)) > 0 && value[0] == '1';
+		}();
+		if (g_d3d.scene.render_blit && OpenVRPrototype::Active() && !vr_camera_indirect)
+			trace_indirect = false;
+#endif
+		if (trace_indirect)
 		{
 
 #if RT_DISPATCH_RAYS
@@ -4732,19 +5190,20 @@ void RenderBackend::RaytraceRender()
 			command_list->SetComputeRootDescriptorTable(RaytraceRootParameters_BindlessSRVTable, g_d3d.cbv_srv_uav.GetGPUBase());
 			command_list->SetComputeRootDescriptorTable(RaytraceRootParameters_BindlessTriangleBufferTable, g_d3d.cbv_srv_uav.GetGPUBase());
 			const uint32_t indirect_group_x = IndirectReferenceGroups() ? GROUP_X : INDIRECT_GROUP_X;
-        const uint32_t indirect_group_y = IndirectReferenceGroups() ? GROUP_Y : INDIRECT_GROUP_Y;
-        command_list->Dispatch((rt_render_width + indirect_group_x - 1) / indirect_group_x, (rt_render_height + indirect_group_y - 1) / indirect_group_y, 1);
+			const uint32_t indirect_group_y = IndirectReferenceGroups() ? GROUP_Y : INDIRECT_GROUP_Y;
+			command_list->Dispatch((rt_render_width + indirect_group_x - 1) / indirect_group_x,
+			                      (rt_render_height + indirect_group_y - 1) / indirect_group_y, 1);
 #endif
 
 			// UAV barriers for all render targets of the indirect lighting dispatch
 			ID3D12Resource* uav_render_targets[] =
 			{
-				g_d3d.rt.diff, g_d3d.rt.spec
+				rt.diff, rt.spec
 			};
 			UAVBarriers(command_list, RT_ARRAY_COUNT(uav_render_targets), uav_render_targets);
 
 		}
-        GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_IndirectLighting);
+		GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_IndirectLighting);
 	}
 
 	// ------------------------------------------------------------------
@@ -4765,7 +5224,6 @@ void RenderBackend::RaytraceRender()
 
         bool fastSpatial=false;
 #ifdef D2_ENABLE_OPENVR
-        // resample_vr.hlsl keeps its own short per-eye history (see OpenVRPrototype).
         fastSpatial=OpenVRPrototype::EyePass() && OpenVRPrototype::FastSpatial() &&
             tweak_vars.svgf_jitter==0 && !tweak_vars.svgf_stabilize &&
             g_d3d.io.debug_render_mode==0; // Debug history/moment views retain the full denoiser.
@@ -4778,8 +5236,8 @@ void RenderBackend::RaytraceRender()
 
 		ID3D12Resource* uav_render_targets[] =
 		{
-			g_d3d.rt.diff_denoise_ping, g_d3d.rt.spec_denoise_ping,
-			g_d3d.rt.moments, g_d3d.rt.history_length
+			rt.diff_denoise_ping, rt.spec_denoise_ping,
+			rt.moments, rt.history_length
 		};
 		UAVBarriers(command_list, RT_ARRAY_COUNT(uav_render_targets), uav_render_targets);
 		UAVBarrier(command_list, nullptr); // moments is ping-ponged (see primary pass)
@@ -4806,9 +5264,9 @@ void RenderBackend::RaytraceRender()
 				{
 					ID3D12Resource* resources[] =
 					{
-						g_d3d.rt.diff_denoise_pong,
-						g_d3d.rt.spec_denoise_pong,
-						g_d3d.rt.moments_hist,
+						rt.diff_denoise_pong,
+						rt.spec_denoise_pong,
+						rt.moments_hist,
 					};
 					UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 				} break;
@@ -4817,9 +5275,9 @@ void RenderBackend::RaytraceRender()
 				{
 					ID3D12Resource* resources[] =
 					{
-						g_d3d.rt.diff_hist,
-						g_d3d.rt.spec_hist,
-						g_d3d.rt.moments_denoise_pong,
+						rt.diff_hist,
+						rt.spec_hist,
+						rt.moments_denoise_pong,
 					};
 					UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 				} break;
@@ -4828,9 +5286,9 @@ void RenderBackend::RaytraceRender()
 				{
 					ID3D12Resource* resources[] =
 					{
-						g_d3d.rt.diff_denoise_ping,
-						g_d3d.rt.spec_denoise_ping,
-						g_d3d.rt.moments_denoise_ping,
+						rt.diff_denoise_ping,
+						rt.spec_denoise_ping,
+						rt.moments_denoise_ping,
 					};
 					UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 				} break;
@@ -4839,9 +5297,9 @@ void RenderBackend::RaytraceRender()
 				{
 					ID3D12Resource* resources[] =
 					{
-						g_d3d.rt.diff_denoise_pong,
-						g_d3d.rt.spec_denoise_pong,
-						g_d3d.rt.moments_denoise_pong,
+						rt.diff_denoise_pong,
+						rt.spec_denoise_pong,
+						rt.moments_denoise_pong,
 					};
 					UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 				} break;
@@ -4850,9 +5308,9 @@ void RenderBackend::RaytraceRender()
 				{
 					ID3D12Resource* resources[] =
 					{
-						g_d3d.rt.diff_denoise_ping,
-						g_d3d.rt.spec_denoise_ping,
-						g_d3d.rt.moments_denoise_ping,
+						rt.diff_denoise_ping,
+						rt.spec_denoise_ping,
+						rt.moments_denoise_ping,
 					};
 					UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 				} break;
@@ -4861,28 +5319,28 @@ void RenderBackend::RaytraceRender()
 		}
 		else
 		{
-			CopyBuffer(command_list, g_d3d.rt.diff_hist, g_d3d.rt.diff_denoise_ping);
-			CopyBuffer(command_list, g_d3d.rt.spec_hist, g_d3d.rt.spec_denoise_ping);
+			CopyBuffer(command_list, rt.diff_hist, rt.diff_denoise_ping);
+			CopyBuffer(command_list, rt.spec_hist, rt.spec_denoise_ping);
 		}
 	}
 
 	{
 		if (tweak_vars.svgf_stabilize)
 		{
-			ResourceTransition(command_list, g_d3d.render_targets[rt_diff_stable[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-			ResourceTransition(command_list, g_d3d.render_targets[rt_spec_stable[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			ResourceTransition(command_list, render_targets[rt_diff_stable[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			ResourceTransition(command_list, render_targets[rt_spec_stable[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 			command_list->SetPipelineState(g_d3d.cs.svgf_post_resample.pso);
 			command_list->Dispatch(dispatch_w, dispatch_h, 1);
 
-			ResourceTransition(command_list, g_d3d.render_targets[rt_diff_stable[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-			ResourceTransition(command_list, g_d3d.render_targets[rt_spec_stable[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			ResourceTransition(command_list, render_targets[rt_diff_stable[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			ResourceTransition(command_list, render_targets[rt_spec_stable[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 			ID3D12Resource* resources[] =
 			{
-				g_d3d.render_targets[rt_diff_stable[a]],
-				g_d3d.render_targets[rt_spec_stable[a]],
-				g_d3d.rt.history_length,
+				render_targets[rt_diff_stable[a]],
+				render_targets[rt_spec_stable[a]],
+				rt.history_length,
 			};
 			UAVBarriers(command_list, RT_ARRAY_COUNT(resources), resources);
 		}
@@ -4898,7 +5356,7 @@ void RenderBackend::RaytraceRender()
 	command_list->SetPipelineState(g_d3d.cs.composite.pso);
 	command_list->Dispatch(dispatch_w, dispatch_h, 1);
 
-	UAVBarrier(command_list, g_d3d.rt.color);
+	UAVBarrier(command_list, rt.color);
 	GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_Composite);
 
 	// ------------------------------------------------------------------
@@ -4906,17 +5364,17 @@ void RenderBackend::RaytraceRender()
 
 	GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_TAA);
 
-	if (g_d3d.upscaling_aa_mode != UPSCALING_AA_MODE_OFF)
+	if (g_d3d.upscaling_aa_mode != UPSCALING_AA_MODE_OFF && !g_d3d.scene.render_blit)
 	{
 		if (g_d3d.upscaling_aa_mode == UPSCALING_AA_MODE_TAA)
 		{
-			ResourceTransition(command_list, g_d3d.render_targets[rt_taa_result[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			ResourceTransition(command_list, render_targets[rt_taa_result[b]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 			command_list->SetPipelineState(g_d3d.cs.taa.pso);
 			command_list->Dispatch(dispatch_w, dispatch_h, 1);
-			ResourceTransition(command_list, g_d3d.render_targets[rt_taa_result[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			ResourceTransition(command_list, render_targets[rt_taa_result[b]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-			UAVBarrier(command_list, g_d3d.render_targets[rt_taa_result[a]]);
+			UAVBarrier(command_list, render_targets[rt_taa_result[a]]);
 		}
 		else if (g_d3d.upscaling_aa_mode == UPSCALING_AA_MODE_AMD_FSR_2_2)
 		{
@@ -4928,26 +5386,28 @@ void RenderBackend::RaytraceRender()
             command_list->Dispatch(dispatch_w,dispatch_h,1);
             UAVBarrier(command_list,rt.fsr_depth);
             ID3D12Resource* fsrDepth=rt.fsr_depth;
-			ResourceTransition(command_list,g_d3d.rt.color,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			ResourceTransition(command_list,rt.color,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             ResourceTransition(command_list,fsrDepth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            ResourceTransition(command_list,g_d3d.rt.motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            ResourceTransition(command_list,g_d3d.rt.fsr2_reactive_mask,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            ResourceTransition(command_list,g_d3d.render_targets[rt_taa_result[a]],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ResourceTransition(command_list,rt.motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ResourceTransition(command_list,rt.fsr2_reactive_mask,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ResourceTransition(command_list,render_targets[rt_taa_result[a]],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 			GlobalConstantBuffer* scene_cb = frame->scene_cb.As<GlobalConstantBuffer>();
 			FSR2::Dispatch(command_list,
-				g_d3d.rt.color, fsrDepth, g_d3d.rt.motion, g_d3d.rt.fsr2_reactive_mask, g_d3d.render_targets[rt_taa_result[a]],
-				g_d3d.render_width, g_d3d.render_height, scene_cb->taa_jitter.x, scene_cb->taa_jitter.y,
+				rt.color, fsrDepth, rt.motion, rt.fsr2_reactive_mask, render_targets[rt_taa_result[a]],
+				render_width, render_height, scene_cb->taa_jitter.x, scene_cb->taa_jitter.y,
 				g_d3d.scene.camera.near_plane, g_d3d.scene.camera.far_plane, RT_RadiansFromDegrees(g_d3d.scene.camera.vfov),
-				g_d3d.io.delta_time * 1000.0f, frame_dirty
+				g_d3d.io.delta_time * 1000.0f,
+				tweak_vars.amd_fsr2_sharpness, // FSR sharpness (renderer / FSR Mode window)
+				g_d3d.io.scene_transition
 			);
 
-			ResourceTransition(command_list,g_d3d.rt.color,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			ResourceTransition(command_list,rt.color,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             ResourceTransition(command_list,fsrDepth,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            ResourceTransition(command_list,g_d3d.rt.motion,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            ResourceTransition(command_list,g_d3d.rt.fsr2_reactive_mask,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ResourceTransition(command_list,rt.motion,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ResourceTransition(command_list,rt.fsr2_reactive_mask,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-			// Set the descriptor heap, root sig and root descriptor tables again, since FSR2 will set its own
+			// Set the descriptor heap, root sig and root descriptor tables again, since FSR 3.1 will set its own
 			command_list->SetDescriptorHeaps(1, heaps);
 			command_list->SetComputeRootSignature(g_d3d.global_root_sig);
 			command_list->SetComputeRootDescriptorTable(RaytraceRootParameters_MainDescriptorTable, frame->descriptors.gpu);
@@ -4957,7 +5417,7 @@ void RenderBackend::RaytraceRender()
 	}
 	else
 	{
-		CopyBuffer(command_list, g_d3d.render_targets[rt_taa_result[a]], g_d3d.rt.color);
+		CopyBuffer(command_list, render_targets[rt_taa_result[a]], rt.color);
 	}
 
 	GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_TAA);
@@ -4965,26 +5425,26 @@ void RenderBackend::RaytraceRender()
 	// ------------------------------------------------------------------
 	// Do bloom
 
-	uint32_t output_dispatch_w = RT_MAX((g_d3d.output_width + GROUP_X - 1) / GROUP_X, 1);
-	uint32_t output_dispatch_h = RT_MAX((g_d3d.output_height + GROUP_Y - 1) / GROUP_Y, 1);
+	uint32_t output_dispatch_w = RT_MAX((output_width + GROUP_X - 1) / GROUP_X, 1);
+	uint32_t output_dispatch_h = RT_MAX((output_height + GROUP_Y - 1) / GROUP_Y, 1);
 
 	GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_Bloom);
 
 	command_list->SetPipelineState(g_d3d.cs.bloom_prepass.pso);
 	command_list->Dispatch(output_dispatch_w / 2, output_dispatch_h / 2, 1);
 
-	UAVBarrier(command_list, g_d3d.rt.bloom_prepass);
+	UAVBarrier(command_list, rt.bloom_prepass);
 
 	ID3D12Resource* bloom_render_targets[]
 	{
-		g_d3d.render_targets[RenderTarget_bloom0],
-		g_d3d.render_targets[RenderTarget_bloom1],
-		g_d3d.render_targets[RenderTarget_bloom2],
-		g_d3d.render_targets[RenderTarget_bloom3],
-		g_d3d.render_targets[RenderTarget_bloom4],
-		g_d3d.render_targets[RenderTarget_bloom5],
-		g_d3d.render_targets[RenderTarget_bloom6],
-		g_d3d.render_targets[RenderTarget_bloom7],
+		render_targets[RenderTarget_bloom0],
+		render_targets[RenderTarget_bloom1],
+		render_targets[RenderTarget_bloom2],
+		render_targets[RenderTarget_bloom3],
+		render_targets[RenderTarget_bloom4],
+		render_targets[RenderTarget_bloom5],
+		render_targets[RenderTarget_bloom6],
+		render_targets[RenderTarget_bloom7],
 	};
 
 	for (int i = 0; i < 8; i++)
@@ -4994,15 +5454,15 @@ void RenderBackend::RaytraceRender()
 		int scale1 = 1 << (i + 1);
 		int scale2 = 1 << (i + 2);
 
-		int h1 = RT_MAX((g_d3d.output_height / scale1 + GROUP_Y - 1) / GROUP_Y, 1);
+		int h1 = RT_MAX((output_height / scale1 + GROUP_Y - 1) / GROUP_Y, 1);
 
-		int w2 = RT_MAX((g_d3d.output_width / scale2 + GROUP_X - 1) / GROUP_X, 1);
-		int h2 = RT_MAX((g_d3d.output_height / scale2 + GROUP_Y - 1) / GROUP_Y, 1);
+		int w2 = RT_MAX((output_width / scale2 + GROUP_X - 1) / GROUP_X, 1);
+		int h2 = RT_MAX((output_height / scale2 + GROUP_Y - 1) / GROUP_Y, 1);
 
 		command_list->SetPipelineState(g_d3d.cs.bloom_blur_horz.pso);
 		command_list->Dispatch(w2, h1, 1);
 
-		UAVBarrier(command_list, g_d3d.rt.bloom_pong);
+		UAVBarrier(command_list, rt.bloom_pong);
 
 		command_list->SetPipelineState(g_d3d.cs.bloom_blur_vert.pso);
 		command_list->Dispatch(w2, h2, 1);
@@ -5015,19 +5475,19 @@ void RenderBackend::RaytraceRender()
 	// ------------------------------------------------------------------
 	// Do tonemapping / gamma correction / other post processing effects
 
-	UAVBarrier(command_list, g_d3d.rt.debug);
+	UAVBarrier(command_list, rt.debug);
 	GPUProfiler::BeginTimestampQuery(command_list, GPUProfiler::GPUTimer_PostProcess);
 
-	ResourceTransition(command_list, g_d3d.render_targets[rt_taa_result[a]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	ResourceTransition(command_list, render_targets[rt_taa_result[a]], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	ResourceTransitions(command_list, RT_ARRAY_COUNT(bloom_render_targets), bloom_render_targets, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 	command_list->SetPipelineState(g_d3d.cs.post_process.pso);
 	command_list->Dispatch(output_dispatch_w, output_dispatch_h, 1);
 
-	ResourceTransition(command_list, g_d3d.render_targets[rt_taa_result[a]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ResourceTransition(command_list, render_targets[rt_taa_result[a]], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	ResourceTransitions(command_list, RT_ARRAY_COUNT(bloom_render_targets), bloom_render_targets, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-	UAVBarrier(command_list, g_d3d.rt.color_final);
+	UAVBarrier(command_list, rt.color_final);
 	GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_PostProcess);
 
 	// ------------------------------------------------------------------
@@ -5037,11 +5497,11 @@ void RenderBackend::RaytraceRender()
 	command_list->SetPipelineState(g_d3d.cs.resolve_final_color.pso);
 	command_list->Dispatch(output_dispatch_w, output_dispatch_h, 1);
 
-	UAVBarrier(command_list, g_d3d.rt.resolve);
+	UAVBarrier(command_list, rt.resolve);
 
 	if (!g_d3d.scene.render_blit)
 	{
-		CopyResource(command_list, g_d3d.rt.color_final, g_d3d.rt.resolve);
+		CopyResource(command_list, rt.color_final, rt.resolve);
 	}
 
 	GPUProfiler::EndTimestampQuery(command_list, GPUProfiler::GPUTimer_FrameTime);
@@ -5049,18 +5509,116 @@ void RenderBackend::RaytraceRender()
 #ifdef D2_ENABLE_OPENVR
 	OpenVRPrototype::EndEyeGpuTiming(command_list.GetD3D12CommandList());
 #endif
-	g_d3d.command_queue_direct->ExecuteCommandList(command_list);
+	const uint64_t submitted_fence = g_d3d.command_queue_direct->ExecuteCommandList(command_list);
+#ifdef D2_ENABLE_OPENVR
+	if (!OpenVRPrototype::EyePass())
+#endif
+		g_shared_scene_data_fence = submitted_fence;
 }
 
-void RenderBackend::RaytraceSetSkyColors(const RT_Vec3 top, const RT_Vec3 bottom)
+int RenderBackend::BeginCameraView(int view)
 {
-	CurrentFrameData()->scene_cb.As<GlobalConstantBuffer>()->sky_color_top = top;
-	CurrentFrameData()->scene_cb.As<GlobalConstantBuffer>()->sky_color_bottom = bottom;
+#ifdef D2_ENABLE_OPENVR
+	if (OpenVRPrototype::EyePass())
+		return RT_CAMERA_VIEW_UNAVAILABLE;
+#endif
+	if (g_active_camera_frame || g_active_camera_view >= 0 || view < 0 || view >= kCameraViews || !g_camera_blit_targets_b[0])
+		return RT_CAMERA_VIEW_UNAVAILABLE;
+
+	// Frames since this view last rendered (0 = never / targets recreated).
+	const uint64_t gap = g_camera_last_frame[view] ? g_d3d.frame_index + 1 - g_camera_last_frame[view] : 0;
+
+	// VR: each monitor renders every other frame, the two staggered so they never
+	// render on the same frame; the skipped frame shows the view's last image.
+	// Monitors cost up to ~2 ms of GPU in busy areas, enough to push SteamVR into
+	// half-rate reprojection. D2_VR_CAMERA_HALF_RATE=0 restores full rate.
+	bool half_rate = false;
+#ifdef D2_ENABLE_OPENVR
+	static const bool half_rate_enabled = []() {
+		char value[8] = {};
+		return !(GetEnvironmentVariableA("D2_VR_CAMERA_HALF_RATE", value, sizeof(value)) > 0 && value[0] == '0');
+	}();
+	half_rate = half_rate_enabled && OpenVRPrototype::Active();
+#endif
+	if (half_rate && gap == 1 && ((g_d3d.frame_index + (uint64_t)view) & 1))
+	{
+		if (view == 1)
+			for (size_t i = 0; i < RenderTarget_COUNT; ++i) std::swap(g_d3d.render_targets_blit[i], g_camera_blit_targets_b[i]);
+		// The blit must use the monitor frame slot's descriptors, not the main view's.
+		g_camera_saved_render_blit = g_d3d.scene.render_blit;
+		g_d3d.scene.render_blit = true;
+		g_camera_reusing = true;
+		g_active_camera_view = view;
+		return RT_CAMERA_VIEW_REUSE;
+	}
+
+	// Alternate between the view's two frame data sets by its own render count,
+	// so the previous render's data is intact at any update rate.
+	const uint64_t render_index = ++g_camera_history[view];
+	FrameData* frame = &g_camera_frames[render_index & 1][view];
+	if (!frame->upload_buffer)
+	{
+		// Same layout as the monitor frame slot; the headroom holds the view's
+		// raster and material uploads.
+		AllocateFrameDataLike(frame, g_d3d.frame_data[2], L"Cockpit camera upload", RT_MB(24));
+	}
+	// Last used two renders ago, so this normally does not block.
+	if (frame->fence_value)
+		g_d3d.command_queue_direct->WaitForFenceValue(frame->fence_value);
+	RT_ArenaResetToMarker(&frame->upload_buffer_arena, frame->upload_buffer_arena_reset);
+
+	// History is valid if this view rendered within the last two frames.
+	const bool continuous = gap >= 1 && gap <= 2;
+	g_camera_last_frame[view] = g_d3d.frame_index + 1;
+	g_camera_history_reset = !continuous;
+	g_vr_prev_frame_override = continuous ? &g_camera_frames[(render_index - 1) & 1][view] : frame;
+	g_vr_frame_override = frame;
+
+	if (view == 1)
+		for (size_t i = 0; i < RenderTarget_COUNT; ++i) std::swap(g_d3d.render_targets_blit[i], g_camera_blit_targets_b[i]);
+
+	g_active_camera_frame = frame;
+	g_active_camera_view = view;
+	return RT_CAMERA_VIEW_RENDER;
 }
 
-bool RenderBackend::GetRetraceRays()
+void RenderBackend::EndCameraView()
 {
-	return tweak_vars.retrace_rays;
+	if (g_active_camera_view < 0)
+		return;
+	if (g_active_camera_frame)
+	{
+		// Covers the view's ray tracing and its blit into the cockpit/HUD.
+		g_active_camera_frame->fence_value = g_d3d.command_queue_direct->Signal();
+	}
+	if (g_camera_reusing)
+	{
+		g_d3d.scene.render_blit = g_camera_saved_render_blit;
+		g_camera_reusing = false;
+	}
+	if (g_active_camera_view == 1)
+		for (size_t i = 0; i < RenderTarget_COUNT; ++i) std::swap(g_d3d.render_targets_blit[i], g_camera_blit_targets_b[i]);
+	g_active_camera_frame = nullptr;
+	g_active_camera_view = -1;
+	g_camera_history_reset = false;
+	g_vr_frame_override = nullptr;
+	g_vr_prev_frame_override = nullptr;
+}
+
+void RenderBackend::WaitForSharedSceneData()
+{
+#ifdef D2_ENABLE_OPENVR
+	// In VR the only other users of the shared scene data are earlier cockpit
+	// camera views. A full Flush() here also waited for both eye images
+	// (~8-10 ms) before every camera, so the frame reached SteamVR late.
+	if (OpenVRPrototype::Active())
+	{
+		if (g_shared_scene_data_fence)
+			g_d3d.command_queue_direct->WaitForFenceValue(g_shared_scene_data_fence);
+		return;
+	}
+#endif
+	Flush();
 }
 
 void RenderBackend::SetShieldEffects(const RT_ShieldEffects* effects)
@@ -5078,12 +5636,23 @@ void RenderBackend::SetShieldEffects(const RT_ShieldEffects* effects)
 	}
 }
 
+void RenderBackend::RaytraceSetSkyColors(const RT_Vec3 top, const RT_Vec3 bottom)
+{
+	CurrentFrameData()->scene_cb.As<GlobalConstantBuffer>()->sky_color_top = top;
+	CurrentFrameData()->scene_cb.As<GlobalConstantBuffer>()->sky_color_bottom = bottom;
+}
+
+bool RenderBackend::GetRetraceRays()
+{
+	return tweak_vars.retrace_rays;
+}
+
 void RenderBackend::RasterSetViewport(float x, float y, float width, float height)
 {
 	g_d3d_raster.viewport = { x, y, width, height, 0.1f, 5000.0f };
 }
 
-void RenderBackend::RasterSetRenderTarget(RT_ResourceHandle texture)
+void RenderBackend::RasterSetRenderTarget(RT_ResourceHandle texture, bool clear_target)
 {
 	if (RT_RESOURCE_HANDLE_VALID(texture))
 	{
@@ -5129,12 +5698,13 @@ void RenderBackend::RasterSetRenderTarget(RT_ResourceHandle texture)
 			g_d3d_raster.render_target = texture_resource->texture;
 			g_d3d_raster.rtv_handle = texture_resource->rtv_descriptor.cpu;
 
-			// Clear the render target
 			ResourceTransition(command_list, g_d3d_raster.render_target, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-			// Set the current raster render target to the new render target texture, and create the render target view
-			float clear_color[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-			command_list->ClearRenderTargetView(g_d3d_raster.rtv_handle, clear_color, 0, nullptr);
+			if (clear_target)
+			{
+				float clear_color[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				command_list->ClearRenderTargetView(g_d3d_raster.rtv_handle, clear_color, 0, nullptr);
+			}
 			g_d3d.command_queue_direct->ExecuteCommandList(command_list);
 			
 			return;
@@ -5214,7 +5784,6 @@ void RenderBackend::RasterRender()
 	D3D12_CPU_DESCRIPTOR_HANDLE uiHandle = {};
 	mirrorUI = OpenVRPrototype::UIRenderTarget(&uiResource, &uiHandle) &&
 		g_d3d_raster.render_target == uiResource && !OpenVRPrototype::CapturingReticle();
-	if (mirrorUI) OpenVRPrototype::MarkUIDrawn();
 #endif
 
 	CommandList& command_list = g_d3d.command_queue_direct->GetCommandList();
@@ -5314,7 +5883,7 @@ void RenderBackend::RasterRenderDebugLines()
 		ResourceTransition(command_list, g_d3d_raster.depth_target, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	}
 
-	ResourceTransition(command_list, g_d3d.rt.color_final, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	ResourceTransition(command_list, g_d3d_raster.render_target, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
 	if (g_d3d.io.debug_line_depth_enabled)
 	{
@@ -5358,19 +5927,21 @@ void RenderBackend::RasterBlitScene(const RT_Vec2* top_left, const RT_Vec2* bott
 {
 	// NOTES(Justin):
 	// - Raster blit will cause aliasing (currently using linear sampler to counter this a bit, but still)
+	// blit_blend currently unused (blending disabled temporarily)
+	(void)blit_blend;
 
 	FlushRingBuffer(&g_d3d.resource_upload_ring_buffer);
 
 	CommandList& command_list = g_d3d.command_queue_direct->GetCommandList();
-	ResourceTransition(command_list, g_d3d.rt.resolve, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-	ResourceTransition(command_list, g_d3d.rt.color_final, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	ResourceTransition(command_list, g_d3d.rt_blit.resolve, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	ResourceTransition(command_list, g_d3d_raster.render_target, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
 	FrameData* frame = CurrentFrameData();
 	auto CreateRenderTargetSRV = [&](RenderTarget rt, D3D12GlobalDescriptors descriptor)
 	{
 		RT_ASSERT((descriptor >= D3D12GlobalDescriptors_SRV_START && descriptor < D3D12GlobalDescriptors_CBV_START) ||
 			(descriptor >= D3D12GlobalDescriptors_SRV_RT_START && descriptor < D3D12GlobalDescriptors_COUNT));
-		CreateTextureSRV(g_d3d.render_targets[rt], frame->descriptors.GetCPUDescriptor(descriptor), g_d3d.render_target_formats[rt]);
+		CreateTextureSRV(g_d3d.render_targets_blit[rt], frame->descriptors.GetCPUDescriptor(descriptor), g_d3d.render_target_formats[rt]);
 	};
 	CreateRenderTargetSRV(RenderTarget_resolve, D3D12GlobalDescriptors_SRV_resolve);
 
@@ -5378,21 +5949,86 @@ void RenderBackend::RasterBlitScene(const RT_Vec2* top_left, const RT_Vec2* bott
 	command_list->SetDescriptorHeaps(1, heaps);
 
 	// TopLeftX, TopLeftY, width, height, minDepth, maxDepth
-	D3D12_VIEWPORT viewport = { top_left->x, top_left->y, bottom_right->x - top_left->x, bottom_right->y - top_left->y, 0.0f, 1.0f };
+	float dst_w_f = bottom_right->x - top_left->x;
+	float dst_h_f = bottom_right->y - top_left->y;
+
+	// Determine source render size used when generating the blit texture.
+	// Compute the source size in screen pixels directly (not render-target pixels),
+	// so we can compute the correct scale to fit into the destination rect.
+	float src_w_screen = 0.0f;
+	float src_h_screen = 0.0f;
+	if (g_d3d.render_targets_blit[RenderTarget_resolve]) {
+		auto desc = g_d3d.render_targets_blit[RenderTarget_resolve]->GetDesc();
+		// desc.Width is the GPU resource width (render-target pixels). If this is a
+		// cockpit blit pass, the render-target is a quarter-size of the output so
+		// multiply to get back to screen pixels.
+		src_w_screen = (float)desc.Width * (g_d3d.scene.render_blit ? 4.0f : 1.0f);
+		src_h_screen = (float)desc.Height * (g_d3d.scene.render_blit ? 4.0f : 1.0f);
+	}
+
+	if (src_w_screen == 0.0f || src_h_screen == 0.0f) {
+		if (g_d3d.render_width_override != 0) {
+			// render_width_override is provided in screen pixels already
+			src_w_screen = (float)g_d3d.render_width_override;
+		} else {
+			src_w_screen = (float)(g_d3d.scene.render_blit ? g_d3d.output_width : g_d3d.render_width);
+		}
+
+		if (g_d3d.render_height_override != 0) {
+			src_h_screen = (float)g_d3d.render_height_override;
+		} else {
+			src_h_screen = (float)(g_d3d.scene.render_blit ? g_d3d.output_height : g_d3d.render_height);
+		}
+	}
+
+	// Fit source into destination preserving aspect ratio (letterbox/pillarbox)
+
+	float scale_x = dst_w_f / src_w_screen;
+	float scale_y = dst_h_f / src_h_screen;
+	// Use scale = max to fill the destination and crop (avoid letterbox/pillarbox)
+	// This will make the source extend beyond the dest in one axis but preserve aspect
+	// and avoid stretching.
+	float scale = RT_MAX(scale_x, scale_y);
+	float draw_w = src_w_screen * scale;
+	float draw_h = src_h_screen * scale;
+	float offset_x = (dst_w_f - draw_w) * 0.5f;
+	float offset_y = (dst_h_f - draw_h) * 0.5f;
+
+	// Keep viewport covering the full destination rect; the shader uses
+	// blit constants (blit_x/blit_y/blit_width/blit_height) to position
+	// and scale the source texture inside this destination. Setting the
+	// viewport to the full dst avoids double-scaling issues.
+	D3D12_VIEWPORT viewport = { top_left->x, top_left->y, dst_w_f, dst_h_f, 0.0f, 1.0f };
 	command_list->RSSetViewports(1, &viewport);
+
+	// store debug values so ImGui can display them
+	g_d3d_raster.blit_debug_dst_x = (uint32_t)top_left->x;
+	g_d3d_raster.blit_debug_dst_y = (uint32_t)top_left->y;
+	g_d3d_raster.blit_debug_dst_w = (uint32_t)dst_w_f;
+	g_d3d_raster.blit_debug_dst_h = (uint32_t)dst_h_f;
+	g_d3d_raster.blit_debug_draw_w = draw_w;
+	g_d3d_raster.blit_debug_draw_h = draw_h;
+	g_d3d_raster.blit_debug_offset_x = offset_x;
+	g_d3d_raster.blit_debug_offset_y = offset_y;
 	D3D12_RECT scissor_rect = { 0, 0, LONG_MAX, LONG_MAX };
 	command_list->RSSetScissorRects(1, &scissor_rect);
-	command_list->OMSetRenderTargets(1, &g_d3d.color_final_rtv.cpu, FALSE, nullptr);
+	command_list->OMSetRenderTargets(1, &g_d3d_raster.rtv_handle, FALSE, nullptr);
 
 	command_list->SetPipelineState(g_d3d_raster.blit_state);
 	command_list->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
 	command_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-	command_list->SetGraphicsRoot32BitConstant(0, (UINT)top_left->x, 0);
-	command_list->SetGraphicsRoot32BitConstant(0, (UINT)top_left->y, 1);
-	command_list->SetGraphicsRoot32BitConstant(0, (UINT)viewport.Width, 2);
-	command_list->SetGraphicsRoot32BitConstant(0, (UINT)viewport.Height, 3);
-	command_list->SetGraphicsRoot32BitConstant(0, (UINT)blit_blend, 4);
+	// Pass blit constants as floats so fractional offsets and sizes are preserved.
+	// blit_x/blit_y are offsets inside the viewport (local coordinates).
+	float blit_consts[7];
+	blit_consts[0] = offset_x; // local offset within destination viewport
+	blit_consts[1] = offset_y;
+	blit_consts[2] = draw_w;
+	blit_consts[3] = draw_h;
+	blit_consts[4] = 0.0f; // blending disabled for now
+	blit_consts[5] = dst_w_f; // viewport width
+	blit_consts[6] = dst_h_f; // viewport height
+	command_list->SetGraphicsRoot32BitConstants(0, 7, blit_consts, 0);
 	command_list->SetGraphicsRootDescriptorTable(1, frame->descriptors.GetGPUDescriptor(D3D12GlobalDescriptors_SRV_resolve));
 	command_list->DrawInstanced(6, 1, 0, 0);
 
@@ -5401,6 +6037,9 @@ void RenderBackend::RasterBlitScene(const RT_Vec2* top_left, const RT_Vec2* bott
 
 void RenderBackend::RasterBlit(RT_ResourceHandle src, const RT_Vec2* top_left, const RT_Vec2* bottom_right, bool blit_blend)
 {
+	// blit_blend currently unused (blending disabled temporarily)
+	(void)blit_blend;
+
 	FlushRingBuffer(&g_d3d.resource_upload_ring_buffer);
 
 	TextureResource* src_texture = g_texture_slotmap.Find(src);
@@ -5424,11 +6063,16 @@ void RenderBackend::RasterBlit(RT_ResourceHandle src, const RT_Vec2* top_left, c
 		command_list->SetGraphicsRootSignature(g_d3d_raster.blit_root_sig);
 		command_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-		command_list->SetGraphicsRoot32BitConstant(0, (UINT)top_left->x, 0);
-		command_list->SetGraphicsRoot32BitConstant(0, (UINT)top_left->y, 1);
-		command_list->SetGraphicsRoot32BitConstant(0, (UINT)viewport.Width, 2);
-		command_list->SetGraphicsRoot32BitConstant(0, (UINT)viewport.Height, 3);
-		command_list->SetGraphicsRoot32BitConstant(0, (UINT)blit_blend, 4);
+		// For the simple RasterBlit path compute local offset=0 and pass viewport dims
+		float blit_consts2[7];
+		blit_consts2[0] = 0.0f; // offset_x
+		blit_consts2[1] = 0.0f; // offset_y
+		blit_consts2[2] = viewport.Width; // draw_w
+		blit_consts2[3] = viewport.Height; // draw_h
+		blit_consts2[4] = 0.0f; // blending disabled
+		blit_consts2[5] = viewport.Width; // screen/viewport width
+		blit_consts2[6] = viewport.Height; // screen/viewport height
+		command_list->SetGraphicsRoot32BitConstants(0, 7, blit_consts2, 0);
 		command_list->SetGraphicsRootDescriptorTable(1, src_texture->descriptors.gpu);
 		command_list->DrawInstanced(6, 1, 0, 0);
 

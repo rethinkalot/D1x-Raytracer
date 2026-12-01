@@ -22,6 +22,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "u_mem.h"
 #include "gr.h"
 #include "grdef.h"
+#include "dxxerror.h"
 #ifdef OGL
 #include "ogl_init.h"
 #endif
@@ -66,7 +67,7 @@ void gr_init_bitmap( grs_bitmap *bm, int mode, int x, int y, int w, int h, int b
 	bm->bm_parent = NULL; bm->dxtexture = NULL;
 #endif
 #ifdef OGL
-	bm->bm_parent=NULL;bm->gltexture=NULL;
+	bm->bm_parent=NULL;bm->gltexture=NULL;bm->gltexture_mask=NULL;
 #endif
 	gr_set_bitmap_data (bm, data);
 }
@@ -86,6 +87,7 @@ void gr_init_bitmap_data (grs_bitmap *bm) // TODO: virtulize
 #endif
 #ifdef OGL
 	bm->gltexture=NULL;
+	bm->gltexture_mask=NULL;
 #endif
 }
 
@@ -119,6 +121,9 @@ void gr_free_bitmap_data (grs_bitmap *bm) // TODO: virtulize
 {
 #ifdef OGL
 	ogl_freebmtexture(bm);
+#endif
+#ifdef DX12
+	dx12_freebmtexture(bm);
 #endif
 	if (bm->bm_data != NULL)
 		d_free (bm->bm_data);

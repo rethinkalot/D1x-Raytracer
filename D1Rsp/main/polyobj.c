@@ -31,6 +31,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "vecmat.h"
 #include "3d.h"
 #include "dxxerror.h"
+#include "logger.h"
 #include "u_mem.h"
 #include "args.h"
 #ifndef DRIVE
@@ -43,15 +44,16 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #endif
 #include "byteswap.h"
 #include "render.h"
-#ifdef OGL
-#include "ogl_init.h"
-#endif
-#include "logger.h"
-
+#include "multi.h"
+#include "config.h"
 #ifdef RT_DX12
 #include "RTgr.h"
 #include "RTmaterials.h"
 #endif //RT_DX12
+#ifdef OGL
+#include "ogl_init.h"
+#endif
+#include "xmodel.h"
 
 polymodel Polygon_models[MAX_POLYGON_MODELS];	// = {&bot11,&bot17,&robot_s2,&robot_b2,&bot11,&bot17,&robot_s2,&robot_b2};
 
@@ -68,15 +70,15 @@ int	Pof_addr;
 
 #define	MODEL_BUF_SIZE	32768
 
-void _pof_cfseek(int len, int type)
+void _pof_cfseek(int len,int type)
 {
 	switch (type) {
-	case SEEK_SET:	Pof_addr = len;	break;
-	case SEEK_CUR:	Pof_addr += len;	break;
-	case SEEK_END:
-		Assert(len <= 0);	//	seeking from end, better be moving back.
-		Pof_addr = Pof_file_end + len;
-		break;
+		case SEEK_SET:	Pof_addr = len;	break;
+		case SEEK_CUR:	Pof_addr += len;	break;
+		case SEEK_END:
+			Assert(len <= 0);	//	seeking from end, better be moving back.
+			Pof_addr = Pof_file_end + len;
+			break;
 	}
 
 	if (Pof_addr > MODEL_BUF_SIZE)
@@ -85,28 +87,28 @@ void _pof_cfseek(int len, int type)
 
 #define pof_cfseek(_buf,_len,_type) _pof_cfseek((_len),(_type))
 
-int pof_read_int(ubyte* bufp)
+int pof_read_int(ubyte *bufp)
 {
 	int i;
 
-	i = *((int*)&bufp[Pof_addr]);
+	i = *((int *) &bufp[Pof_addr]);
 	Pof_addr += 4;
 	return INTEL_INT(i);
 
-	//	if (PHYSFS_read(f,&i,sizeof(i),1) != 1)
-	//		RT_LOGF(RT_LOGSERVERITY_HIGH, "Unexpected end-of-file while reading object");
-	//
-	//	return i;
+//	if (PHYSFS_read(f,&i,sizeof(i),1) != 1)
+//		Error("Unexpected end-of-file while reading object");
+//
+//	return i;
 }
 
-size_t pof_cfread(void* dst, size_t elsize, size_t nelem, ubyte* bufp)
+size_t pof_cfread(void *dst, size_t elsize, size_t nelem, ubyte *bufp)
 {
-	if (Pof_addr + nelem * elsize > Pof_file_end)
+	if (Pof_addr + nelem*elsize > Pof_file_end)
 		return 0;
 
-	memcpy(dst, &bufp[Pof_addr], elsize * nelem);
+	memcpy(dst, &bufp[Pof_addr], elsize*nelem);
 
-	Pof_addr += elsize * nelem;
+	Pof_addr += elsize*nelem;
 
 	if (Pof_addr > MODEL_BUF_SIZE)
 		Int3();
@@ -117,36 +119,36 @@ size_t pof_cfread(void* dst, size_t elsize, size_t nelem, ubyte* bufp)
 // #define new_read_int(i,f) PHYSFS_read((f),&(i),sizeof(i),1)
 #define new_pof_read_int(i,f) pof_cfread(&(i),sizeof(i),1,(f))
 
-short pof_read_short(ubyte* bufp)
+short pof_read_short(ubyte *bufp)
 {
 	short s;
 
-	s = *((short*)&bufp[Pof_addr]);
+	s = *((short *) &bufp[Pof_addr]);
 	Pof_addr += 2;
 	return INTEL_SHORT(s);
-	//	if (PHYSFS_read(f,&s,sizeof(s),1) != 1)
-	//		RT_LOGF(RT_LOGSERVERITY_HIGH, "Unexpected end-of-file while reading object");
-	//
-	//	return s;
+//	if (PHYSFS_read(f,&s,sizeof(s),1) != 1)
+//		Error("Unexpected end-of-file while reading object");
+//
+//	return s;
 }
 
-void pof_read_string(char* buf, int max, ubyte* bufp)
+void pof_read_string(char *buf,int max, ubyte *bufp)
 {
 	int	i;
 
-	for (i = 0; i < max; i++) {
+	for (i=0; i<max; i++) {
 		if ((*buf++ = bufp[Pof_addr++]) == 0)
 			break;
 	}
 
-	//	while (max-- && (*buf=PHYSFSX_fgetc(f)) != 0) buf++;
+//	while (max-- && (*buf=PHYSFSX_fgetc(f)) != 0) buf++;
 
 }
 
-void pof_read_vecs(vms_vector* vecs, int n, ubyte* bufp)
+void pof_read_vecs(vms_vector *vecs,int n,ubyte *bufp)
 {
 	int i;
-	//	PHYSFS_read(f,vecs,sizeof(vms_vector),n);
+//	PHYSFS_read(f,vecs,sizeof(vms_vector),n);
 
 	for (i = 0; i < n; i++)
 	{
@@ -156,11 +158,11 @@ void pof_read_vecs(vms_vector* vecs, int n, ubyte* bufp)
 	}
 }
 
-void pof_read_angvecs(vms_angvec* vecs, int n, ubyte* bufp)
+void pof_read_angvecs(vms_angvec *vecs,int n,ubyte *bufp)
 {
 	int i;
 	//	PHYSFS_read(f,vecs,sizeof(vms_vector),n);
-
+	
 	for (i = 0; i < n; i++)
 	{
 		vecs[i].p = pof_read_short(bufp);
@@ -183,24 +185,24 @@ vms_angvec anim_angs[N_ANIM_STATES][MAX_SUBMODELS];
 
 //set the animation angles for this robot.  Gun fields of robot info must
 //be filled in.
-void robot_set_angles(robot_info* r, polymodel* pm, vms_angvec angs[N_ANIM_STATES][MAX_SUBMODELS]);
+void robot_set_angles(robot_info *r,polymodel *pm,vms_angvec angs[N_ANIM_STATES][MAX_SUBMODELS]);
 #endif
 
 #ifdef WORDS_NEED_ALIGNMENT
-ubyte* old_dest(chunk o) // return where chunk is (in unaligned struct)
+ubyte * old_dest(chunk o) // return where chunk is (in unaligned struct)
 {
-	return o.old_base + INTEL_SHORT(*((short*)(o.old_base + o.offset)));
+	return o.old_base + INTEL_SHORT(*((short *)(o.old_base + o.offset)));
 }
 
-ubyte* new_dest(chunk o) // return where chunk is (in aligned struct)
+ubyte * new_dest(chunk o) // return where chunk is (in aligned struct)
 {
-	return o.new_base + INTEL_SHORT(*((short*)(o.old_base + o.offset))) + o.correction;
+	return o.new_base + INTEL_SHORT(*((short *)(o.old_base + o.offset))) + o.correction;
 }
 
 /*
  * find chunk with smallest address
  */
-int get_first_chunks_index(chunk* chunk_list, int no_chunks)
+int get_first_chunks_index(chunk *chunk_list, int no_chunks)
 {
 	int i, first_index = 0;
 	Assert(no_chunks >= 1);
@@ -211,16 +213,16 @@ int get_first_chunks_index(chunk* chunk_list, int no_chunks)
 }
 #define SHIFT_SPACE 500 // increase if insufficent
 
-void align_polygon_model_data(polymodel* pm)
+void align_polygon_model_data(polymodel *pm)
 {
 	int i, chunk_len;
 	int total_correction = 0;
-	ubyte* cur_old, * cur_new;
+	ubyte *cur_old, *cur_new;
 	chunk cur_ch;
 	chunk ch_list[MAX_CHUNKS];
 	int no_chunks = 0;
 	int tmp_size = pm->model_data_size + SHIFT_SPACE;
-	ubyte* tmp = d_malloc(tmp_size); // where we build the aligned version of pm->model_data
+	ubyte *tmp = d_malloc(tmp_size); // where we build the aligned version of pm->model_data
 
 	Assert(tmp != NULL);
 	//start with first chunk (is always aligned!)
@@ -248,9 +250,9 @@ void align_polygon_model_data(polymodel* pm)
 			Assert(total_correction <= SHIFT_SPACE); // if you get this, increase SHIFT_SPACE
 		}
 		//write (corrected) chunk for current chunk:
-		*((short*)(cur_ch.new_base + cur_ch.offset))
-			= INTEL_SHORT(cur_ch.correction
-				+ INTEL_SHORT(*((short*)(cur_ch.old_base + cur_ch.offset))));
+		*((short *)(cur_ch.new_base + cur_ch.offset))
+		  = INTEL_SHORT(cur_ch.correction
+				+ INTEL_SHORT(*((short *)(cur_ch.old_base + cur_ch.offset))));
 		//write (correctly aligned) chunk:
 		cur_old = old_dest(cur_ch);
 		cur_new = new_dest(cur_ch);
@@ -259,13 +261,13 @@ void align_polygon_model_data(polymodel* pm)
 		//correct submodel_ptr's for pm, too
 		for (i = 0; i < MAX_SUBMODELS; i++)
 			if (pm->model_data + pm->submodel_ptrs[i] >= cur_old
-				&& pm->model_data + pm->submodel_ptrs[i] < cur_old + chunk_len)
+			    && pm->model_data + pm->submodel_ptrs[i] < cur_old + chunk_len)
 				pm->submodel_ptrs[i] += (cur_new - tmp) - (cur_old - pm->model_data);
-	}
+ 	}
 	d_free(pm->model_data);
 	pm->model_data_size += total_correction;
-	pm->model_data =
-		d_malloc(pm->model_data_size);
+	pm->model_data = 
+	d_malloc(pm->model_data_size);
 	Assert(pm->model_data != NULL);
 	memcpy(pm->model_data, tmp, pm->model_data_size);
 	d_free(tmp);
@@ -440,16 +442,16 @@ polymodel* read_model_file(polymodel* pm, char* filename, robot_info* r, char***
 
 //reads the gun information for a model
 //fills in arrays gun_points & gun_dirs, returns the number of guns read
-int read_model_guns(char* filename, vms_vector* gun_points, vms_vector* gun_dirs, int* gun_submodels)
+int read_model_guns(char *filename,vms_vector *gun_points, vms_vector *gun_dirs, int *gun_submodels)
 {
-	PHYSFS_file* ifile;
+	PHYSFS_file *ifile;
 	short version;
-	int id, len;
-	int n_guns = 0;
+	int id,len;
+	int n_guns=0;
 	ubyte	model_buf[MODEL_BUF_SIZE];
 
-	if ((ifile = PHYSFSX_openReadBuffered(filename)) == NULL)
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Can't open file <%s>", filename);
+	if ((ifile=PHYSFSX_openReadBuffered(filename))==NULL)
+		Error("Can't open file <%s>",filename);
 
 	Assert(PHYSFS_fileLength(ifile) <= MODEL_BUF_SIZE);
 
@@ -459,17 +461,17 @@ int read_model_guns(char* filename, vms_vector* gun_points, vms_vector* gun_dirs
 
 	id = pof_read_int(model_buf);
 
-	if (id != 0x4f505350) /* 'OPSP' */
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Bad ID in model file <%s>", filename);
+	if (id!=0x4f505350) /* 'OPSP' */
+		Error("Bad ID in model file <%s>",filename);
 
 	version = pof_read_short(model_buf);
 
 	Assert(version >= 7);		//must be 7 or higher for this data
 
 	if (version < PM_COMPATIBLE_VERSION || version > PM_OBJFILE_VERSION)
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Bad version (%d) in model file <%s>", version, filename);
+		Error("Bad version (%d) in model file <%s>",version,filename);
 
-	while (new_pof_read_int(id, model_buf) == 1) {
+	while (new_pof_read_int(id,model_buf) == 1) {
 		id = INTEL_INT(id);
 		//id  = pof_read_int(model_buf);
 		len = pof_read_int(model_buf);
@@ -480,23 +482,23 @@ int read_model_guns(char* filename, vms_vector* gun_points, vms_vector* gun_dirs
 
 			n_guns = pof_read_int(model_buf);
 
-			for (i = 0; i < n_guns; i++) {
-				int id, sm;
+			for (i=0;i<n_guns;i++) {
+				int id,sm;
 
 				id = pof_read_short(model_buf);
 				sm = pof_read_short(model_buf);
 				if (gun_submodels)
 					gun_submodels[id] = sm;
-				else if (sm != 0)
-					RT_LOGF(RT_LOGSERVERITY_HIGH, "Invalid gun submodel in file <%s>", filename);
-				pof_read_vecs(&gun_points[id], 1, model_buf);
+				else if (sm!=0)
+					Error("Invalid gun submodel in file <%s>",filename);
+				pof_read_vecs(&gun_points[id],1,model_buf);
 
-				pof_read_vecs(&gun_dirs[id], 1, model_buf);
+				pof_read_vecs(&gun_dirs[id],1,model_buf);
 			}
 
 		}
 		else
-			pof_cfseek(model_buf, len, SEEK_CUR);
+			pof_cfseek(model_buf,len,SEEK_CUR);
 
 	}
 
@@ -504,126 +506,126 @@ int read_model_guns(char* filename, vms_vector* gun_points, vms_vector* gun_dirs
 }
 
 //free up a model, getting rid of all its memory
-void free_model(polymodel* po)
+void free_model(polymodel *po)
 {
 	d_free(po->model_data);
 }
 
-grs_bitmap* texture_list[MAX_POLYOBJ_TEXTURES];
+grs_bitmap *texture_list[MAX_POLYOBJ_TEXTURES];
 bitmap_index texture_list_index[MAX_POLYOBJ_TEXTURES];
+
+int alt_textures_to_ship_color(bitmap_index alt_textures[]) {
+	if (alt_textures &&
+		alt_textures >= multi_player_textures[0] && alt_textures < multi_player_textures[MAX_PLAYERS])
+		return multi_player_tex_color[(alt_textures - multi_player_textures[0]) / N_PLAYER_SHIP_TEXTURES];
+	return 0;
+}
 
 //draw a polygon model
 
-void draw_polygon_model(_RT_DRAW_POLY vms_vector* pos, vms_matrix* orient, vms_angvec* anim_angles, int model_num, int flags, g3s_lrgb light, fix* glow_values, bitmap_index alt_textures[])
+void draw_polygon_model(_RT_DRAW_POLY vms_vector *pos,vms_matrix *orient,vms_angvec *anim_angles,int model_num,int flags,g3s_lrgb light,fix *glow_values,bitmap_index alt_textures[])
 {
-	polymodel* po;
+	polymodel *po;
 	int i;
 
 	if (model_num < 0)
 		return;
 
+#ifdef OGL
+	if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures))
+		if (xmodel_show_if_loaded(XM_POLYOBJ, model_num, pos, orient, alt_textures_to_ship_color(alt_textures), &light))
+			return;
+#endif
+
 	Assert(model_num < N_polygon_models);
 
-	po = &Polygon_models[model_num];
+	po=&Polygon_models[model_num];
 
 	//check if should use simple model
-	if (po->simpler_model)					//must have a simpler model
-		if (flags == 0)							//can't switch if this is debris
+	if (po->simpler_model )					//must have a simpler model
+		if (flags==0)							//can't switch if this is debris
 			//!!if (!alt_textures) {				//alternate textures might not match
 			//alt textures might not match, but in the one case we're using this
 			//for on 11/14/94, they do match.  So we leave it in.
-		{
-			int cnt = 1;
-			fix depth;
+			{
+				int cnt=1;
+				fix depth;
+	
+				depth = g3_calc_point_depth(pos);		//gets 3d depth
 
-			depth = g3_calc_point_depth(pos);		//gets 3d depth
-
-			while (po->simpler_model && depth > cnt++ * Simple_model_threshhold_scale * po->rad)
-				po = &Polygon_models[po->simpler_model - 1];
-		}
+				while (po->simpler_model && depth > cnt++ * Simple_model_threshhold_scale * po->rad)
+					po = &Polygon_models[po->simpler_model-1];
+			}
 
 	if (alt_textures)
-		// TODO(daniel): When do these alt textures get used? Our renderer doesn't currently support anything like this.
-		for (i = 0; i < po->n_textures; i++) {
+		for (i=0;i<po->n_textures;i++)	{
 			texture_list_index[i] = alt_textures[i];
 			texture_list[i] = &GameBitmaps[alt_textures[i].index];
 		}
 	else
-		for (i = 0; i < po->n_textures; i++) {
-			texture_list_index[i] = ObjBitmaps[ObjBitmapPtrs[po->first_texture + i]];
-			texture_list[i] = &GameBitmaps[ObjBitmaps[ObjBitmapPtrs[po->first_texture + i]].index];
+		for (i=0;i<po->n_textures;i++)	{
+			texture_list_index[i] = ObjBitmaps[ObjBitmapPtrs[po->first_texture+i]];
+			texture_list[i] = &GameBitmaps[ObjBitmaps[ObjBitmapPtrs[po->first_texture+i]].index];
 		}
 
 	// Make sure the textures for this object are paged in...
 	piggy_page_flushed = 0;
-	for (i = 0; i < po->n_textures; i++)
-		PIGGY_PAGE_IN(texture_list_index[i]);
+	for (i=0;i<po->n_textures;i++)	
+		PIGGY_PAGE_IN( texture_list_index[i] );
 	// Hmmm... cache got flushed in the middle of paging all these in,
 	// so we need to reread them all in.
-	if (piggy_page_flushed) {
+	if (piggy_page_flushed)	{
 		piggy_page_flushed = 0;
-		for (i = 0; i < po->n_textures; i++)
-			PIGGY_PAGE_IN(texture_list_index[i]);
+		for (i=0;i<po->n_textures;i++)	
+			PIGGY_PAGE_IN( texture_list_index[i] );
 	}
 	// Make sure that they can all fit in memory.
-	Assert(piggy_page_flushed == 0);
+	Assert( piggy_page_flushed == 0 );
 
-	g3_start_instance_matrix(pos, orient);
+	g3_start_instance_matrix(pos,orient);
 
 	g3_set_interp_points(robot_points);
 
 	if (flags == 0)		//draw entire object
 	{
 #ifndef RT_DX12
-		g3_draw_polygon_model(po->model_data, texture_list, anim_angles, light, glow_values);
+		g3_draw_polygon_model(po->model_data,texture_list,anim_angles,light,glow_values);
 #else
-		//RT_DrawPolyModel(model_num, objNum, object_type, pos, orient);
-
 		RT_DrawPolyModelTree(model_num, signature, object_type, pos, orient, anim_angles, object_type == OBJ_ROBOT && alt_textures ? alt_textures[0].index : 0);
-#endif //RT_DX12
+#endif
 	}
 	else {
 		int i;
-
-		for (i = 0; flags; flags >>= 1, i++)
+	
+		for (i=0;flags;flags>>=1,i++)
 			if (flags & 1) {
 				vms_vector ofs;
 
 				Assert(i < po->n_models);
 
 				//if submodel, rotate around its center point, not pivot point
-
-				vm_vec_avg(&ofs, &po->submodel_mins[i], &po->submodel_maxs[i]);
+	
+				vm_vec_avg(&ofs,&po->submodel_mins[i],&po->submodel_maxs[i]);
 				vm_vec_negate(&ofs);
-				g3_start_instance_matrix(&ofs, NULL);
+				g3_start_instance_matrix(&ofs,NULL);
+	
 #ifndef RT_DX12
-				g3_draw_polygon_model(&po->model_data[po->submodel_ptrs[i]], texture_list, anim_angles, light, glow_values);
+				g3_draw_polygon_model(&po->model_data[po->submodel_ptrs[i]],texture_list,anim_angles,light,glow_values);
 #else
-				// Get matrix from local position offset
-				const vms_vector offset_vms = *pos;
-				const RT_Vec3 offset_vec3 = RT_Vec3Fromvms_vector(&offset_vms);
-				RT_Mat4 offset_mat4 = RT_Mat4FromTranslation(offset_vec3);
-
-				// Get matrix from rotation offset
-				RT_Mat4 rotation_mat4 = RT_Mat4Fromvms_matrix(orient);
-
-				// Combine them into one big matrix
-				RT_Mat4 combined_matrix = RT_Mat4Mul(offset_mat4, rotation_mat4);
-				// RT_Mat4 prev_transform = g_rt_prev_submodel_transforms[objNum].transforms[i];
-
-				RT_RenderKey key =
 				{
-					.signature      = signature,
-					.submodel_index = i,
-				};
-
-				RT_DrawSubPolyModel(po->submodel[i], &combined_matrix, key);
-
-				// g_rt_prev_submodel_transforms[objNum].transforms[i] = combined_matrix;
-#endif //RT_DX12
-
+					// Matrix from the local position and rotation offsets
+					const vms_vector offset_vms = *pos;
+					const RT_Vec3 offset_vec3 = RT_Vec3Fromvms_vector(&offset_vms);
+					RT_Mat4 offset_mat4 = RT_Mat4FromTranslation(offset_vec3);
+					RT_Mat4 rotation_mat4 = RT_Mat4Fromvms_matrix(orient);
+					RT_Mat4 combined_matrix = RT_Mat4Mul(offset_mat4, rotation_mat4);
+					RT_RenderKey key = { .signature = signature, .submodel_index = i };
+					RT_DrawSubPolyModel(po->submodel[i], &combined_matrix, key);
+				}
+#endif
+	
 				g3_done_instance();
-			}
+			}	
 	}
 
 	g3_done_instance();
@@ -634,65 +636,65 @@ void free_polygon_models()
 {
 	int i;
 
-	for (i = 0; i < N_polygon_models; i++) {
+	for (i=0;i<N_polygon_models;i++) {
 		free_model(&Polygon_models[i]);
 	}
 
 }
 
-void polyobj_find_min_max(polymodel* pm)
+void polyobj_find_min_max(polymodel *pm)
 {
 	ushort nverts;
-	vms_vector* vp;
-	ushort* data, type;
+	vms_vector *vp;
+	ushort *data,type;
 	int m;
-	vms_vector* big_mn, * big_mx;
-
+	vms_vector *big_mn,*big_mx;
+	
 	big_mn = &pm->mins;
 	big_mx = &pm->maxs;
 
-	for (m = 0; m < pm->n_models; m++) {
-		vms_vector* mn, * mx, * ofs;
+	for (m=0;m<pm->n_models;m++) {
+		vms_vector *mn,*mx,*ofs;
 
 		mn = &pm->submodel_mins[m];
 		mx = &pm->submodel_maxs[m];
-		ofs = &pm->submodel_offsets[m];
+		ofs= &pm->submodel_offsets[m];
 
-		data = (ushort*)&pm->model_data[pm->submodel_ptrs[m]];
-
+		data = (ushort *)&pm->model_data[pm->submodel_ptrs[m]];
+	
 		type = *data++;
-
+	
 		Assert(type == 7 || type == 1);
-
+	
 		nverts = *data++;
-
-		if (type == 7)
-			data += 2;		//skip start & pad
-
-		vp = (vms_vector*)data;
-
+	
+		if (type==7)
+			data+=2;		//skip start & pad
+	
+		vp = (vms_vector *) data;
+	
 		*mn = *mx = *vp++; nverts--;
 
-		if (m == 0)
+		if (m==0)
 			*big_mn = *big_mx = *mn;
-
+	
 		while (nverts--) {
 			if (vp->x > mx->x) mx->x = vp->x;
 			if (vp->y > mx->y) mx->y = vp->y;
 			if (vp->z > mx->z) mx->z = vp->z;
-
+	
 			if (vp->x < mn->x) mn->x = vp->x;
 			if (vp->y < mn->y) mn->y = vp->y;
 			if (vp->z < mn->z) mn->z = vp->z;
-
-			if (vp->x + ofs->x > big_mx->x) big_mx->x = vp->x + ofs->x;
-			if (vp->y + ofs->y > big_mx->y) big_mx->y = vp->y + ofs->y;
-			if (vp->z + ofs->z > big_mx->z) big_mx->z = vp->z + ofs->z;
-
-			if (vp->x + ofs->x < big_mn->x) big_mn->x = vp->x + ofs->x;
-			if (vp->y + ofs->y < big_mn->y) big_mn->y = vp->y + ofs->y;
-			if (vp->z + ofs->z < big_mn->z) big_mn->z = vp->z + ofs->z;
-
+	
+			if (vp->x+ofs->x > big_mx->x) big_mx->x = vp->x+ofs->x;
+			if (vp->y+ofs->y > big_mx->y) big_mx->y = vp->y+ofs->y;
+			if (vp->z+ofs->z > big_mx->z) big_mx->z = vp->z+ofs->z;
+	
+			if (vp->x+ofs->x < big_mn->x) big_mn->x = vp->x+ofs->x;
+			if (vp->y+ofs->y < big_mn->y) big_mn->y = vp->y+ofs->y;
+			if (vp->z+ofs->z < big_mn->z) big_mn->z = vp->z+ofs->z;
+	
 			vp++;
 		}
 	}
@@ -702,39 +704,40 @@ char Pof_names[MAX_POLYGON_MODELS][13];
 
 //returns the number of this model
 #ifndef DRIVE
-int load_polygon_model(char* filename, int n_textures, int first_texture, robot_info* r)
+int load_polygon_model(char *filename,int n_textures,int first_texture,robot_info *r)
 #else
-int load_polygon_model(char* filename, int n_textures, grs_bitmap*** textures)
+int load_polygon_model(char *filename,int n_textures,grs_bitmap ***textures)
 #endif
 {
-#ifdef DRIVE
-#define r NULL
-#endif
+	#ifdef DRIVE
+	#define r NULL
+	#endif
 
 	Assert(N_polygon_models < MAX_POLYGON_MODELS);
 	Assert(n_textures < MAX_POLYOBJ_TEXTURES);
 
 	Assert(strlen(filename) <= 12);
-	strcpy(Pof_names[N_polygon_models], filename);
+	strcpy(Pof_names[N_polygon_models],filename);
 
-	read_model_file(&Polygon_models[N_polygon_models], filename, r, NULL);
+	read_model_file(&Polygon_models[N_polygon_models],filename,r,NULL);
 
 	polyobj_find_min_max(&Polygon_models[N_polygon_models]);
 
 	g3_init_polygon_model(Polygon_models[N_polygon_models].model_data);
 
-	//Don't need this log, because we don't use highest_texture_num on dx12
-	//if (highest_texture_num + 1 != n_textures)
-	//	RT_LOGF(RT_LOGSERVERITY_HIGH, "Model <%s> references %d textures but specifies %d.", filename, highest_texture_num + 1, n_textures);
+	if (highest_texture_num+1 != n_textures)
+		Error("Model <%s> references %d textures but specifies %d.",filename,highest_texture_num+1,n_textures);
 
 	Polygon_models[N_polygon_models].n_textures = n_textures;
 	Polygon_models[N_polygon_models].first_texture = first_texture;
 	Polygon_models[N_polygon_models].simpler_model = 0;
 
-	//Assert(polygon_models[N_polygon_models]!=NULL);
+//	Assert(polygon_models[N_polygon_models]!=NULL);
 
 	N_polygon_models++;
-	return N_polygon_models - 1;
+
+	return N_polygon_models-1;
+
 }
 
 
@@ -752,51 +755,39 @@ void init_polygon_models()
 //more-or-less fill the canvas.  Note that this routine actually renders
 //into an off-screen canvas that it creates, then copies to the current
 //canvas.
-void draw_model_picture(int mn, vms_angvec* orient_angles)
+void draw_model_picture(int mn,vms_angvec *orient_angles)
 {
-	vms_vector	temp_pos = ZERO_VECTOR;
+	vms_vector	temp_pos=ZERO_VECTOR;
 	vms_matrix	temp_orient = IDENTITY_MATRIX;
 	g3s_lrgb	lrgb = { f1_0, f1_0, f1_0 };
 
-	Assert(mn >= 0 && mn < N_polygon_models);
+	Assert(mn>=0 && mn<N_polygon_models);
 
-	gr_clear_canvas(BM_XRGB(0, 0, 0));
+	gr_clear_canvas( BM_XRGB(0,0,0) );
 	g3_start_frame();
-	g3_set_view_matrix(&temp_pos, &temp_orient, 0x9000);
+	g3_set_view_matrix(&temp_pos,&temp_orient,0x9000);
 
-#ifndef RT_DX12
 	if (Polygon_models[mn].rad != 0)
-		temp_pos.z = fixmuldiv(DEFAULT_VIEW_DIST, Polygon_models[mn].rad, BASE_MODEL_SIZE);
+		temp_pos.z = fixmuldiv(DEFAULT_VIEW_DIST,Polygon_models[mn].rad,BASE_MODEL_SIZE);
 	else
 		temp_pos.z = DEFAULT_VIEW_DIST;
 
 	vm_angles_2_matrix(&temp_orient, orient_angles);
-	draw_polygon_model(&temp_pos, &temp_orient, NULL, mn, 0, lrgb, NULL, NULL, OBJ_NONE);
-#else
-
-	if (Polygon_models[mn].rad != 0)
-		temp_pos.z = fixmuldiv(DEFAULT_VIEW_DIST, Polygon_models[mn].rad, BASE_MODEL_SIZE);
-	else
-		temp_pos.z = DEFAULT_VIEW_DIST;
-	vm_angles_2_matrix(&temp_orient, orient_angles);
-	draw_polygon_model(0, 2, &temp_pos, &temp_orient, NULL, mn, 0, lrgb, NULL, NULL);
-#endif //RT_DX12
-
+	draw_polygon_model(_RT_DRAW_POLY_SEND_NULL &temp_pos,&temp_orient,NULL,mn,0,lrgb,NULL,NULL);
 	g3_end_frame();
 }
-
 
 /*
  * reads n polymodel structs from a PHYSFS_file
  */
-extern int polymodel_read_n(polymodel* pm, int n, PHYSFS_file* fp)
+extern int polymodel_read_n(polymodel *pm, int n, PHYSFS_file *fp)
 {
 	int i, j;
 
 	for (i = 0; i < n; i++) {
 		pm[i].n_models = PHYSFSX_readInt(fp);
 		pm[i].model_data_size = PHYSFSX_readInt(fp);
-		pm[i].model_data = (ubyte*)(size_t)PHYSFSX_readInt(fp);
+		pm[i].model_data = (ubyte *) (size_t)PHYSFSX_readInt(fp);
 		for (j = 0; j < MAX_SUBMODELS; j++)
 			pm[i].submodel_ptrs[j] = PHYSFSX_readInt(fp);
 		for (j = 0; j < MAX_SUBMODELS; j++)
@@ -822,10 +813,11 @@ extern int polymodel_read_n(polymodel* pm, int n, PHYSFS_file* fp)
 	return i;
 }
 
+
 /*
  * routine which allocates, reads, and inits a polymodel's model_data
  */
-void polygon_model_data_read(polymodel* pm, PHYSFS_file* fp)
+void polygon_model_data_read(polymodel *pm, PHYSFS_file *fp)
 {
 	pm->model_data = d_malloc(pm->model_data_size);
 	Assert(pm->model_data != NULL);

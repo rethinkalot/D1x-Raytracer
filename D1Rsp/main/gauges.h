@@ -34,8 +34,8 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 extern bitmap_index Gauges[MAX_GAUGE_BMS_MAC];   // Array of all gauge bitmaps.
 
-extern void add_points_to_score();
-extern void add_bonus_points_to_score();
+extern void add_points_to_score(int points);
+extern void add_bonus_points_to_score(int points);
 
 void render_gauges(void);
 void init_gauges(void);
@@ -44,6 +44,10 @@ void cockpit_decode_alpha(grs_bitmap *bm);
 void show_mousefs_indicator(int mx, int my, int mz, int x, int y, int size);
 
 extern void draw_hud();     // draw all the HUD stuff
+
+extern int hud_stack_y(void);  // bottom-right readout stack baseline (gamerend.c)
+
+extern void hud_show_vel(); // draw current velocity / max / rotation readout
 
 extern void player_dead_message(void);
 //extern void say_afterburner_status(void);
@@ -92,3 +96,4 @@ extern span weapon_window_left[],weapon_window_left_hires[],weapon_window_right[
 
 #endif
  
+extern int Observer_message_y_start;

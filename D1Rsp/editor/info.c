@@ -39,7 +39,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "objpage.h"		// Object selection paging stuff
 #include "wall.h"
 #include "switch.h"
-#include "logger.h"
 
 int init_info;
 
@@ -198,7 +197,7 @@ void info_display_segsize(int show_all)
 			case SEGSIZEMODE_EDGE:		strcpy(name, "edge   ");	break;
 			case SEGSIZEMODE_VERTEX:	strcpy(name, "vertex ");	break;
 			default:
-				RT_LOG(RT_LOGSERVERITY_HIGH, "Illegal value for SegSizeMode in info.c/info_display_segsize\n");
+				Error("Illegal value for SegSizeMode in info.c/info_display_segsize\n");
 		}
 
 		gr_uprintf( 0, 0, "Mode: %s\n", name);
@@ -312,7 +311,7 @@ void clear_pad_display(void)
 }
 
 //	------------------------------------------------------------------------------------
-int info_display_all(window *wind, d_event *event, char *userdata)
+int info_display_all(window *wind, d_event *event, void *userdata)
 {
 	static int old_padnum = -1;
 	int        padnum,show_all = 1;		// always redraw

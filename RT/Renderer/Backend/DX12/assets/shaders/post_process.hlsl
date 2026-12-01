@@ -375,10 +375,7 @@ void PostProcessCS(COMPUTE_ARGS)
 	int2 co_render = int2(float2(pixel_pos) * (float2(g_global_cb.render_dim) / float2(g_global_cb.output_dim)));
 
 	float3 color = tex_taa_result[co].rgb;
-	// VR edge AA only for native rendering. When FSR upscales (render size
-	// differs from output size) it has already anti-aliased the image.
-	if ((g_global_cb.debug_flags & 0x80000000u) != 0 &&
-		all(g_global_cb.render_dim == g_global_cb.output_dim))
+	if ((g_global_cb.debug_flags & 0x80000000u) != 0)
 		color = VREdgeAA(uv,color);
 
 	// Adding the color overlay for picking stuff up/damaged to the final color.
@@ -476,7 +473,16 @@ void PostProcessCS(COMPUTE_ARGS)
 	// NOTE(daniel): Moved up here from where it was before, because it was being applied
 	// over top the debug display which isn't helpful. Adding it after tonemap/srgb conversion
 	// is maybe questionable but it probably matches the game's original rendering better
-	color += g_global_cb.screen_color_overlay.xyz;
+	// Match the classic 2D cockpit behavior: palette flashes tint the world seen
+	// through the windows, but the foreground cockpit overlay itself stays at its
+	// normally lit color.
+	uint overlay_instance_idx = img_visibility_prim[co_render].x;
+	bool foreground_cockpit_pixel = overlay_instance_idx != ~0 &&
+		(g_instance_data_buffer[overlay_instance_idx].instance_mask & RT_RENDER_MASK_COCKPIT) != 0;
+	if (!foreground_cockpit_pixel)
+	{
+		color += g_global_cb.screen_color_overlay.xyz;
+	}
 
 	//------------------------------------------------------------------------
 	// Debug texture view
@@ -638,4 +644,4 @@ void PostProcessCS(COMPUTE_ARGS)
 
 	float3 final_color = lerp(color, debug_color, debug_blend_factor);
 	img_postfx[co] = float4(final_color, 1.0);
-}
+}

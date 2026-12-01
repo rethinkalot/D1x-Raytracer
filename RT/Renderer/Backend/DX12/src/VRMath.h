@@ -44,24 +44,26 @@ inline Pose ToLeftHanded(const Pose& p) {
     }
     return r;
 }
-// Seated recenter: keep the headset's position and heading (yaw about +Y)
-// but discard pitch and roll, so the world horizon stays level no matter how
-// the head was tilted when the origin was captured. OpenVR space: +Y up, -Z forward.
+// Seated recentering keeps the head's position and heading only. Pitch and roll
+// at the moment of recentering (looking down at the keyboard, or a headset not
+// yet worn) must not tilt the world horizon. OpenVR is right-handed, +Y up,
+// and the head looks along -Z.
 inline Pose YawOnly(const Pose& p) {
-    // Heading from the -Z (forward) axis projected onto the floor plane.
-    float zx=p.m[0][2], zz=p.m[2][2];
-    float len=std::sqrt(zx*zx+zz*zz);
-    if(len<1e-4f) {
-        // Looking straight up/down: derive heading from the right (+X) axis.
-        const float rx=p.m[0][0], rz=p.m[2][0];
-        const float rlen=std::sqrt(rx*rx+rz*rz);
-        if(rlen<1e-4f || !std::isfinite(rlen)) { Pose r=Identity(); for(int i=0;i<3;++i) r.m[i][3]=p.m[i][3]; return r; }
-        zx=-rz/rlen; zz=rx/rlen;   // Z = X x Y
-    } else { zx/=len; zz/=len; }
-    // Columns: X=(zz,0,-zx), Y=(0,1,0), Z=(zx,0,zz) -- a pure rotation about +Y.
-    return {{{ zz,0,zx,p.m[0][3]},
-             {  0,1, 0,p.m[1][3]},
-             {-zx,0,zz,p.m[2][3]}}};
+    float fx=-p.m[0][2],fz=-p.m[2][2];
+    float len=std::sqrt(fx*fx+fz*fz);
+    if(len<1e-3f) {
+        // Straight down: head-up points along the heading. Straight up: opposite.
+        const float sign=-p.m[1][2]>0 ? -1.0f : 1.0f;
+        fx=sign*p.m[0][1];fz=sign*p.m[2][1];len=std::sqrt(fx*fx+fz*fz);
+    }
+    Pose r=Identity();
+    if(len>=1e-3f && std::isfinite(len)) {
+        const float s=-fx/len,c=-fz/len;
+        r.m[0][0]=c; r.m[0][2]=s;
+        r.m[2][0]=-s; r.m[2][2]=c;
+    }
+    for(int i=0;i<3;++i) r.m[i][3]=p.m[i][3];
+    return r;
 }
 // A bad/lost tracking sample must not create a non-finite or extreme camera.
 inline Pose RelativeEye(const Pose& origin, const Pose& head, const Pose& eye) {

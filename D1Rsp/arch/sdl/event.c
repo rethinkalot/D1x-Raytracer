@@ -14,9 +14,11 @@
 #include "window.h"
 #include "timer.h"
 #include "config.h"
+#include "args.h"
 #include "playsave.h"
 
 #include "joy.h"
+#include "vr.h"
 //I do not like doing ifdef's here.... ah well it is what it is.
 #ifdef RT_DX12
 #include "RTgr.h"
@@ -31,6 +33,40 @@ extern void mouse_motion_handler(SDL_MouseMotionEvent *mme);
 extern void mouse_cursor_autohide();
 
 static int initialised=0;
+
+// Mouse hook. Windowed and borderless: the game only takes the mouse after it is clicked on, and lets
+// go as soon as it loses focus (a click elsewhere, alt-tab), never pulling the mouse back by itself.
+// Fullscreen exclusive keeps the mouse trapped.
+static int mouse_hooked = 1;  // clicked onto the game since it last lost focus
+static int focus_wanted = 0;  // the game wants the mouse (playing, not in a menu)
+
+static int event_exclusive_fullscreen(void)
+{
+	SDL_Surface *s = SDL_GetVideoSurface();
+	return s && (s->flags & SDL_FULLSCREEN);
+}
+
+static void event_apply_grab(void)
+{
+	int grab = event_exclusive_fullscreen() || (focus_wanted && GameCfg.Grabinput && mouse_hooked);
+#ifdef RT_DX12
+	// VR: while playing, the mouse stays locked to the game window no matter what, so it
+	// can't drift onto the desktop. Alt-Tab or the Windows key still force it out, and it
+	// is locked again as soon as the game window gets focus back.
+	if (RT_VRActive() && focus_wanted)
+		grab = 1;
+	// The raytracer debug menus (Shift+Alt+F1) need a free mouse.
+	if (g_rt_enable_debug_menu)
+		grab = 0;
+#endif
+	SDL_WM_GrabInput(grab ? SDL_GRAB_ON : SDL_GRAB_OFF);
+}
+
+// Re-applies the mouse grab after something it depends on changed (e.g. the debug menus toggled).
+void event_refresh_grab(void)
+{
+	event_apply_grab();
+}
 
 #ifdef RT_DX12
 
@@ -157,7 +193,7 @@ static void RT_SDL_UpdateKeyModifier(ImGuiIO* io, SDLMod keyMods)
 	ImGuiIO_AddKeyEvent(io, ImGuiMod_Alt, (keyMods & KMOD_ALT) != 0);
 	ImGuiIO_AddKeyEvent(io, ImGuiMod_Super, (keyMods & KMOD_META) != 0);
 }
-
+	
 void RT_Event_Poll(ImGuiIO* io, SDL_Event* ev, int* clean_uniframe, int* idle)
 {
 	SDL_Event event = *ev;
@@ -169,7 +205,6 @@ void RT_Event_Poll(ImGuiIO* io, SDL_Event* ev, int* clean_uniframe, int* idle)
 				memset(unicode_frame_buffer,'\0',sizeof(unsigned char)*KEY_BUFFER_SIZE);
 			*clean_uniframe = 0;
 			*idle = 0;
-
 			//Only do input on true
 			{
 #if 0
@@ -185,7 +220,6 @@ void RT_Event_Poll(ImGuiIO* io, SDL_Event* ev, int* clean_uniframe, int* idle)
 				{
 					ImGuiIO_AddKeyEvent(io, mod, (event.key.type == SDL_KEYDOWN));
 				}
-
 				ImGuiIO_AddKeyEvent(io, key, (event.key.type == SDL_KEYDOWN));
 
 				if (event.key.type == SDL_KEYDOWN) {
@@ -228,7 +262,8 @@ void RT_Event_Poll(ImGuiIO* io, SDL_Event* ev, int* clean_uniframe, int* idle)
 			idle = 0;
 			
 			ImGuiIO_AddMousePosEvent(io, (float)event.motion.x, (float)event.motion.y);
-			if (!igIsWindowFocused(ImGuiFocusedFlags_AnyWindow))
+			// With the debug menus open the mouse belongs to the menus, not the ship.
+			if (!g_rt_enable_debug_menu && !igIsWindowFocused(ImGuiFocusedFlags_AnyWindow))
 				mouse_motion_handler((SDL_MouseMotionEvent*)&event);
 			
 			break;
@@ -236,6 +271,9 @@ void RT_Event_Poll(ImGuiIO* io, SDL_Event* ev, int* clean_uniframe, int* idle)
 		case SDL_ACTIVEEVENT:
 		{
 			Uint8 window_event = event.active.state;
+			// Game window got focus back (e.g. after Alt-Tab): lock the mouse again in VR.
+			if ((window_event & SDL_APPINPUTFOCUS) && event.active.gain == 1 && RT_VRActive())
+				event_apply_grab();
 			if (window_event == SDL_APPMOUSEFOCUS && event.active.gain == 1)
 				ImGuiIO_AddFocusEvent(io, true);
 			else if (window_event == SDL_APPMOUSEFOCUS && event.active.gain == 0)
@@ -293,25 +331,59 @@ void event_poll()
 				key_handler((SDL_KeyboardEvent *)&event);
 				idle = 0;
 				break;
+			case SDL_ACTIVEEVENT:
+				if (event.active.state & SDL_APPINPUTFOCUS)
+				{
+					if (!event.active.gain) // clicked off the game or alt-tabbed away: let the mouse go
+						mouse_hooked = 0;
+					else if (event_exclusive_fullscreen()) // back in fullscreen exclusive: trap it again
+						mouse_hooked = 1;
+					event_apply_grab();
+				}
+				break;
 			case SDL_MOUSEBUTTONDOWN:
 			case SDL_MOUSEBUTTONUP:
+				if (GameArg.CtlNoMouse)
+					break;
+				if (!mouse_hooked)
+				{
+					if (event.type == SDL_MOUSEBUTTONDOWN) // clicked onto the game: it takes the mouse again
+					{
+						mouse_hooked = 1;
+						event_apply_grab();
+					}
+					if (focus_wanted) // while playing, that click only takes the mouse back; it doesn't fire
+						break;
+				}
 				mouse_button_handler((SDL_MouseButtonEvent *)&event);
 				idle = 0;
 				break;
 			case SDL_MOUSEMOTION:
+				if (GameArg.CtlNoMouse)
+					break;
+				if (!mouse_hooked && focus_wanted) // playing but not clicked onto: the ship ignores the mouse
+					break;
 				mouse_motion_handler((SDL_MouseMotionEvent *)&event);
 				idle = 0;
 				break;
 			case SDL_JOYBUTTONDOWN:
 			case SDL_JOYBUTTONUP:
+				if (GameArg.CtlNoJoystick)
+					break;
 				joy_button_handler((SDL_JoyButtonEvent *)&event);
 				idle = 0;
 				break;
 			case SDL_JOYAXISMOTION:
+				if (GameArg.CtlNoJoystick)
+					break;
+				if (joy_axisbutton_handler((SDL_JoyAxisEvent *)&event))
+					idle = 0;
 				if (joy_axis_handler((SDL_JoyAxisEvent *)&event))
 					idle = 0;
 				break;
 			case SDL_JOYHATMOTION:
+				if (GameArg.CtlNoJoystick)
+					break;
 				joy_hat_handler((SDL_JoyHatEvent *)&event);
 				idle = 0;
 				break;
@@ -375,6 +447,8 @@ void event_send(d_event *event)
 	window *wind;
 	int handled = 0;
 
+	vr_handle_event(event);	// -OpenVR: the "Recenter VR" control works everywhere, menus included
+
 	for (wind = window_get_front(); wind != NULL && !handled; wind = window_get_prev(wind))
 		if (window_is_visible(wind))
 		{
@@ -396,7 +470,7 @@ void event_send(d_event *event)
 void event_process(void)
 {
 	d_event event;
-	window* wind = window_get_front();
+	window *wind = window_get_front();
 
 	timer_update();
 
@@ -411,7 +485,7 @@ void event_process(void)
 	wind = window_get_first();
 	while (wind != NULL)
 	{
-		window* prev = window_get_prev(wind);
+		window *prev = window_get_prev(wind);
 		if (window_is_visible(wind))
 			window_send_event(wind, &event);
 
@@ -430,12 +504,8 @@ void event_process(void)
 
 void event_toggle_focus(int activate_focus)
 {
-	//SAM: Old code is commented below, we will just show the cursor and not grab it when we are not using mouse controls.
-	if (activate_focus && PlayerCfg.ControlType & CONTROL_USING_MOUSE)
-		SDL_WM_GrabInput(SDL_GRAB_ON);
-	else
-		SDL_WM_GrabInput(SDL_GRAB_OFF);
-
+	focus_wanted = activate_focus;
+	event_apply_grab();
 	mouse_toggle_cursor(!activate_focus);
 }
 

@@ -23,7 +23,10 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "physfsx.h"
 #include "digi.h"
 #include "sounds.h"
-#include <gr.h>
+#include "inferno.h"
+#include "gr.h"
+
+void piggy_get_bitmap_name(int i, char *name); // name of bitmap i, as in the PIG
 
 #define D1_SHARE_BIG_PIGSIZE    5092871 // v1.0 - 1.4 before RLE compression
 #define D1_SHARE_10_PIGSIZE     2529454 // v1.0 - 1.2
@@ -52,6 +55,8 @@ extern ubyte bogus_bitmap_initialized;
 
 extern digi_sound bogus_sound;
 
+extern int Num_bitmap_files;
+
 
 int properties_init();
 
@@ -71,8 +76,6 @@ void piggy_read_bitmap_data(grs_bitmap * bmp);
 
 void piggy_read_sound_data(digi_sound *snd);
 
-void piggy_get_bitmap_name( int i, char * name );
-void piggy_get_sound_name( int i, char * name );
 
 void piggy_load_level_data();
 
@@ -135,6 +138,8 @@ int bitmap_index_read_n(bitmap_index *bi, int n, PHYSFS_file *fp);
 #define REMOVE_EOL(s)		remove_char((s),'\n')
 #define REMOVE_COMMENTS(s)	remove_char((s),';')
 #define REMOVE_DOTS(s)  	remove_char((s),'.')
+
+char* piggy_game_bitmap_name(grs_bitmap *bmp);
 
 #endif // _PIGGY_H
 

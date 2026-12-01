@@ -21,6 +21,7 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include <stdlib.h>
 #include <string.h>
 
+#include "dxxerror.h"
 #include "3d.h"
 #include "inferno.h"
 #include "u_mem.h"
@@ -66,10 +67,13 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "window.h"
 #include "playsave.h"
 #include "args.h"
-#include "logger.h"
 
 #ifdef OGL
 #include "ogl_init.h"
+#endif
+
+#ifdef RT_DX12
+#include "RTgr.h"
 #endif
 
 #define LEAVE_TIME 0x4000
@@ -334,6 +338,7 @@ static void automap_apply_input(automap *am)
 	}
 }
 
+
 void draw_automap(automap *am)
 {
 	int i;
@@ -399,7 +404,7 @@ void draw_automap(automap *am)
 	// Draw player(s)...
 #ifdef NETWORK
 	if ( (Game_mode & (GM_TEAM | GM_MULTI_COOP)) || (Netgame.game_flags & NETGAME_FLAG_SHOW_MAP) )	{
-		for (i=0; i<N_players; i++)		{
+		for (i=(Netgame.host_is_obs ? 1 : 0); i<N_players; i++)		{
 			if ( (i != Player_num) && ((Game_mode & GM_MULTI_COOP) || (get_team(Player_num) == get_team(i)) || (Netgame.game_flags & NETGAME_FLAG_SHOW_MAP)) )	{
 				if ( Objects[Players[i].objnum].type == OBJ_PLAYER )	{
 					if (Game_mode & GM_TEAM)
@@ -430,7 +435,7 @@ void draw_automap(automap *am)
 					case POW_KEY_BLUE:	gr_setcolor(BM_XRGB(5, 5, 63)); break;
 					case POW_KEY_GOLD:	gr_setcolor(BM_XRGB(63, 63, 10)); break;
 					default:
-						RT_LOGF(RT_LOGSERVERITY_HIGH, "Illegal key type: %i", objp->id);
+						Error("Illegal key type: %i", objp->id);
 					}
 					g3_rotate_point(&sphere_point,&objp->pos);
 					g3_draw_sphere(&sphere_point,objp->size*4);	
@@ -448,9 +453,16 @@ void draw_automap(automap *am)
 		show_mousefs_indicator(am->controls.raw_mouse_axis[0], am->controls.raw_mouse_axis[1], am->controls.raw_mouse_axis[2], GWIDTH-(GHEIGHT/8), GHEIGHT-(GHEIGHT/8), GHEIGHT/5);
 
 	am->t2 = timer_query();
-	while (am->t2 - am->t1 < F1_0 / (GameCfg.VSync?MAXIMUM_FPS:GameArg.SysMaxFPS)) // ogl is fast enough that the automap can read the input too fast and you start to turn really slow.  So delay a bit (and free up some cpu :)
+	// Throttle automap input sampling to the user's configured framerate cap.
+	//
+	// GameCfg.VSync used to select between MAXIMUM_FPS and SysMaxFPS here, but it
+	// never affected vsync (it was never passed to the driver), so it only made
+	// the automap sample faster than the cap the user had actually chosen. It now
+	// always honours SysMaxFPS. The delay exists because the automap can otherwise
+	// read input fast enough that turning becomes sluggish.
+	while (am->t2 - am->t1 < F1_0 / GameArg.SysMaxFPS)
 	{
-		if (GameArg.SysUseNiceFPS && !GameCfg.VSync)
+		if (GameArg.SysUseNiceFPS)
 			timer_delay(f1_0 / GameArg.SysMaxFPS - (am->t2 - am->t1));
 		timer_update();
 		am->t2 = timer_query();
@@ -603,6 +615,8 @@ int automap_handler(window *wind, d_event *event, automap *am)
 		case EVENT_WINDOW_CLOSE:
 			if (!am->pause_game)
 				ConsoleObject->mtype.phys_info.flags |= am->old_wiggle;		// Restore wiggle
+			if (am->pause_game)
+				reset_time();
 			event_toggle_focus(0);
 			key_toggle_repeat(1);
 #ifdef OGL
@@ -624,7 +638,7 @@ int automap_handler(window *wind, d_event *event, automap *am)
 	return 1;
 }
 
-void do_automap( int key_code )
+void do_automap()
 {
 	int pcx_error;
 	ubyte pal[256*3];
@@ -641,7 +655,7 @@ void do_automap( int key_code )
 
 	if (automap_wind == NULL)
 	{
-		RT_LOG(RT_LOGSERVERITY_MEDIUM, "Out of memory");
+		Warning("Out of memory");
 		return;
 	}
 
@@ -661,7 +675,7 @@ void do_automap( int key_code )
 		if (am->drawingListBright)
 			d_free(am->drawingListBright);
 
-		RT_LOG(RT_LOGSERVERITY_MEDIUM, "Out of memory");
+		Warning("Out of memory");
 		return;
 	}
 	
@@ -670,8 +684,6 @@ void do_automap( int key_code )
 	am->viewDist = 0;
 
 	init_automap_colors(am);
-
-	key_code = key_code;	// disable warning...
 
 	if ((Game_mode & GM_MULTI) && (!Endlevel_sequence))
 		am->pause_game = 0;
@@ -716,7 +728,7 @@ void do_automap( int key_code )
 	gr_init_bitmap_data (&am->automap_background);
 	pcx_error = pcx_read_bitmap(MAP_BACKGROUND_FILENAME, &am->automap_background, BM_LINEAR, pal);
 	if (pcx_error != PCX_ERROR_NONE)
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "File %s - PCX error: %s", MAP_BACKGROUND_FILENAME, pcx_errormsg(pcx_error));
+		Error("File %s - PCX error: %s", MAP_BACKGROUND_FILENAME, pcx_errormsg(pcx_error));
 	gr_remap_bitmap_good(&am->automap_background, pal, -1, -1);
 	if (!MacHog)
 		gr_init_sub_canvas(&am->automap_view, &grd_curscreen->sc_canvas, (SWIDTH/23), (SHEIGHT/6), (SWIDTH/1.1), (SHEIGHT/1.45));
@@ -894,7 +906,7 @@ static int automap_find_edge(automap *am, int v0,int v1,Edge_info **edge_ptr)
 		else if (evv == vv) ret=1;
 		else {
 			if (++hash==am->max_edges) hash=0;
-			if (hash==oldhash) RT_LOG(RT_LOGSERVERITY_HIGH, "Edge list full!");
+			if (hash==oldhash) Error("Edge list full!");
 		}
 	}
 
@@ -1043,7 +1055,7 @@ void add_segment_edges(automap *am, segment *seg)
 								case KEY_BLUE:	color = am->wall_door_blue;	no_fade = 1; break;
 								case KEY_GOLD:	color = am->wall_door_gold;	no_fade = 1; break;
 								case KEY_RED:	color = am->wall_door_red;	no_fade = 1; break;
-								default:	RT_LOG(RT_LOGSERVERITY_HIGH, "Inconsistent data.  Supposed to be a colored wall, but not blue, gold or red.\n");
+								default:	Error("Inconsistent data.  Supposed to be a colored wall, but not blue, gold or red.\n");
 							}
 						}
 

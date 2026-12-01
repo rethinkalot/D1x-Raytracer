@@ -24,8 +24,7 @@ void shieldfx_player_hit(object *playerobj, object *weapon, vms_vector *hit_poin
 // Another player's shield state from the network.
 void shieldfx_remote_state(int pnum, fix shields, int invulnerable, int converting, fix invul_elapsed, fix invul_remaining);
 
-// The local pilot is transferring energy to shields this frame (Descent 2
-// only; nothing calls it in Descent 1).
+// The local pilot is transferring energy to shields this frame (gamecntl.c).
 void shieldfx_local_converting(void);
 // Whether the local pilot transferred energy to shields very recently.
 int shieldfx_is_local_converting(void);

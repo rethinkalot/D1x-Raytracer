@@ -6,12 +6,13 @@
 
 #include "ApiTypes.h"
 #include "Core/MiniMath.h"
+#include "Core/Arena.h"
 
 // ------------------------------------------------------------------
 
 #define RT_MAX_TEXTURES  (3*2010)
-#define RT_MAX_BITMAP_FILES (1800) // mirrored from the game to avoid dependency on game headers 
-#define RT_MAX_OBJ_BITMAPS (210) // mirrored from the game to avoid dependency on game headers 
+#define RT_MAX_BITMAP_FILES (2620) // mirrored from the game to avoid dependency on game headers 
+#define RT_MAX_OBJ_BITMAPS (700) // mirrored from the game to avoid dependency on game headers 
 #define RT_EXTRA_BITMAP_COUNT (100) // for GLTF loading and such, some extra headroom
 #define RT_EXTRA_BITMAPS_START (RT_MAX_BITMAP_FILES + RT_MAX_OBJ_BITMAPS)
 #define RT_MAX_MATERIALS (RT_MAX_BITMAP_FILES + RT_MAX_OBJ_BITMAPS + RT_EXTRA_BITMAP_COUNT)
@@ -20,17 +21,13 @@
 #define RT_TRIANGLES_PER_SIDE (2)
 #define RT_MAX_MATERIAL_EDGES (RT_MAX_SEGMENTS*RT_SIDES_PER_SEGMENT)
 #define RT_MAX_TRIANGLES (RT_MAX_SEGMENTS*RT_SIDES_PER_SEGMENT*RT_TRIANGLES_PER_SIDE)
-#define RT_MAX_LIGHTS (100)
+#define RT_MAX_LIGHTS (150)
 #define RT_RENDER_MASK_LEVELGEOMETRY (1)
 #define RT_RENDER_MASK_PORTALS (2)
 #define RT_RENDER_MASK_TERRAIN (4)
 #define RT_RENDER_MASK_OBJECTS (8)
 #define RT_RENDER_MASK_COCKPIT (16)
-// Camera-facing sprites. Every ray uses an exclusion mask (~...), so this bit
-// is traced exactly like OBJECTS unless a ray explicitly leaves it out.
-#define RT_RENDER_MASK_SPRITES (32)
-
-
+#define RT_RENDER_MASK_PROJECTILES (32) // weapon objects (Projectiles Cast Shadows)
 // OR this in for triangle->material_edge_index for poly objects and have them
 // skip the material edges array...
 #define RT_TRIANGLE_HOLDS_MATERIAL_EDGE  (1 << 31)
@@ -43,6 +40,7 @@
 #define RT_MATERIAL_ENDLEVEL_TERRAIN (RT_MAX_MATERIALS - 3)
 #define RT_MATERIAL_COCKPIT_UI       (RT_MAX_MATERIALS - 4)
 #define RT_MATERIAL_SATELLITE        (RT_MAX_MATERIALS - 5)
+#define RT_MATERIAL_BLACK            (RT_MAX_MATERIALS - 6)
 
 typedef struct RT_Arena RT_Arena;
 typedef struct RT_Config RT_Config;
@@ -51,6 +49,7 @@ typedef struct RT_MaterialEdge
 {
 	uint16_t mat1; // equivalent to tmap_num1
 	uint16_t mat2; // equivalent to tmap_num2
+	float u, v;
 } RT_MaterialEdge;
 
 typedef struct RT_Camera
@@ -143,6 +142,20 @@ typedef struct RT_RendererIO
 
 	// out:
 	bool frame_frozen;
+
+	// in: the render profile the game is on (file name in assets/render_presets, "" = none yet),
+	// shown at the top of the Save Settings "Save to profile:" popup.
+	char active_profile[64];
+
+	// in: the pilot's own adjustments from the game's Raytracing Options, put on top of the renderer's
+	// values only when they go to the GPU, so the renderer window and the profiles keep their plain
+	// values. Scales are 0..1 of the renderer's value; offsets only ever darken. Off until pilot_set.
+	bool  pilot_set;
+	float pilot_bloom, pilot_sharpen, pilot_vignette, pilot_specular, pilot_roughness;
+	float pilot_exposure; // added, -2..0
+	float pilot_gamma;    // added, 0..1 (higher gamma = darker)
+	float pilot_surface_glow;            // the faint self-glow, as a strength (0.15 = as authored), capped by surface_glow
+	float pilot_light_glow, pilot_effect_glow; // 0..1 of the renderer's light_glow / effect_glow
 } RT_RendererIO;
 
 static char g_rt_texture_format_bpp[] =
@@ -154,7 +167,8 @@ static char g_rt_texture_format_bpp[] =
 
 typedef enum RT_TextureFlag
 {
-	RT_TextureFlag_None
+	RT_TextureFlag_None,
+	RT_TextureFlag_NoMips = 1
 } RT_TextureFlag;
 
 typedef struct RT_UploadTextureParams
@@ -214,15 +228,13 @@ typedef struct RT_Triangle
 
 	uint32_t color;
 	uint32_t material_edge_index;
-	
-	// level geometry
-	bool portal;				// is this triangle a portal to another segment
-	int32_t segment;			// what segment does this triangle belong too (if world geo)
-	int32_t segment_adjacent;	// if this is a portal what segment does it lead to
 
-	// terrain
-	bool terrain;				// is this triangle a terrain triangle
-    uint32_t baked_lighting; // Three 10-bit original Descent vertex light values.
+	// Level/portal ownership used by Retrace Rays. Non-level geometry must use -1.
+	bool portal;
+	int32_t segment;
+	int32_t segment_adjacent;
+	bool terrain;
+    uint32_t baked_lighting; // Three 10-bit original mine vertex light values.
 } RT_Triangle;
 
 typedef struct RT_UploadMeshParams
@@ -245,7 +257,8 @@ typedef enum RT_MaterialFlags
 	RT_MaterialFlag_NoCastingShadow   = 0x2,
 	RT_MaterialFlag_Light             = 0x4,
 	RT_MaterialFlag_Fsr2ReactiveMask  = 0x8,
-    RT_MaterialFlag_OriginalBitmap = 0x10
+	RT_MaterialFlag_GameBitmap        = 0x10,
+	RT_MaterialFlag_Flicker           = 0x40  // .material "flicker = 1": glow flickers (reactor walls); 0x20 is taken by the VR opaque path
 } RT_MaterialFlags;
 
 typedef enum RT_MaterialTextureSlot
@@ -255,14 +268,14 @@ typedef enum RT_MaterialTextureSlot
     RT_MaterialTextureSlot_Metalness,
     RT_MaterialTextureSlot_Roughness,
     RT_MaterialTextureSlot_Emissive,
-	RT_MaterialTextureSlot_Height,
     RT_MaterialTextureSlot_COUNT
 } RT_MaterialTextureSlot;
 
 typedef enum RT_MaterialTextureLoadState
 {
 	RT_MaterialTextureLoadState_Unloaded,
-	RT_MaterialTextureLoadState_Loaded
+	RT_MaterialTextureLoadState_Loaded,
+	RT_MaterialTextureLoadState_Obsolete
 } RT_MaterialTextureLoadState;
 
 typedef struct RT_Material
@@ -276,7 +289,6 @@ typedef struct RT_Material
 			RT_ResourceHandle metalness_texture;
 			RT_ResourceHandle roughness_texture;
 			RT_ResourceHandle emissive_texture;
-			RT_ResourceHandle height_texture;
 		};
 		RT_ResourceHandle textures[RT_MaterialTextureSlot_COUNT];
 	};
@@ -341,10 +353,20 @@ RT_API RT_VRGraphicsState RT_VRGetGraphicsState(void);
 RT_API bool RT_VRSaveGraphicsSettings(const RT_VRGraphicsSettings* settings);
 
 RT_API bool RT_VRActive(void);
-// True while SteamVR's WaitGetPoses is pacing frames (game frame cap not needed).
+// True while the headset compositor is pacing frames; false means use the normal frame cap.
 RT_API bool RT_VRCompositorPaced(void);
-RT_API void RT_VRStart(void);
-RT_API bool RT_VRValidate(void);
+// Cockpit camera monitors (desktop and VR): gives view 0 or 1 its own scene
+// data, render targets and history, so it never waits for another view's GPU
+// work or blends in the other monitor's image.
+//   RT_CAMERA_VIEW_UNAVAILABLE: render the old way (wait for shared data).
+//   RT_CAMERA_VIEW_RENDER: render the view, then blit it.
+//   RT_CAMERA_VIEW_REUSE: skip rendering (VR half-rate); blit its last image.
+// RT_EndCameraView must follow anything but UNAVAILABLE, after the blit.
+#define RT_CAMERA_VIEW_UNAVAILABLE 0
+#define RT_CAMERA_VIEW_RENDER 1
+#define RT_CAMERA_VIEW_REUSE 2
+RT_API int RT_BeginCameraView(int view);
+RT_API void RT_EndCameraView(void);
 RT_API float RT_VRObjectScale(void);
 RT_API void RT_EndFrame(void);
 RT_API void RT_SwapBuffers(void);
@@ -356,6 +378,7 @@ RT_API uint16_t        *RT_GetMaterialIndicesArray(void);
 RT_API void RT_DoRendererDebugMenus(const RT_DoRendererDebugMenuParams *params);
 
 RT_API RT_ResourceHandle RT_UploadTexture(const RT_UploadTextureParams* params);
+RT_API void RT_UploadTextureData(const RT_ResourceHandle texture_handle, const RT_UploadTextureParams* params);
 // Updates the material on the GPU at the given index, so long as it is less than RT_MAX_MATERIALS.
 // Returns the material_index you passed in, or UINT16_MAX if it was out of bounds.
 RT_API uint16_t RT_UpdateMaterial(uint16_t material_index, const RT_Material *material);
@@ -375,17 +398,21 @@ RT_API int RT_CheckWindowMinimized(void);
 // Raytracing functions
 
 RT_API uint32_t RT_RaytraceSetRenderFlagsOverride(uint32_t flags);
+// Instance mask for objects submitted until reset (0 = normal objects); returns the previous one.
+RT_API uint32_t RT_RaytraceSetInstanceMaskOverride(uint32_t mask);
 RT_API void RT_RaytraceMeshEx(RT_RenderMeshParams* render_mesh_params);
-RT_API void RT_RaytraceMeshColor(RT_ResourceHandle mesh, RT_Vec4 color, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t render_mask);
-RT_API void RT_RaytraceMesh(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t render_mask);
-RT_API void RT_RaytraceMeshOverrideMaterial(RT_ResourceHandle mesh, uint16_t material_override, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t render_mask);
+RT_API void RT_RaytraceMeshColor(RT_ResourceHandle mesh, RT_Vec4 color, const RT_Mat4* transform, const RT_Mat4* prev_transform);
+RT_API void RT_RaytraceMesh(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform);
+RT_API void RT_RaytraceMeshMasked(RT_ResourceHandle mesh, const RT_Mat4* transform, const RT_Mat4* prev_transform, uint32_t instance_mask);
+RT_API void RT_RaytraceMeshOverrideMaterial(RT_ResourceHandle mesh, uint16_t material_override, const RT_Mat4* transform, const RT_Mat4* prev_transform);
 // NOTE(daniel): I'd prefer it if these functions were not part of the "core" renderer, but instead the core call was just
 // RT_RenderQuad or something and then that can just be used to draw a billboard. But drawing a billboard requires knowledge
 // of the camera, and right now the camera isn't that well organized, so meh. Imma figure out the billboards in RenderBackend.cpp
 // first.
-RT_API void RT_RaytraceBillboard(uint16_t material_index, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos, uint32_t render_mask);
-RT_API void RT_RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos, uint32_t render_mask);
-RT_API void RT_RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width, uint32_t render_mask);
+RT_API void RT_RaytraceBillboard(uint16_t material_index, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos);
+RT_API void RT_RaytraceBillboardColored(uint16_t material_index, RT_Vec3 color, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos);
+RT_API void RT_RaytraceBillboardColoredAlpha(uint16_t material_index, RT_Vec3 color, float alpha, RT_Vec2 dim, RT_Vec3 pos, RT_Vec3 prev_pos);
+RT_API void RT_RaytraceRod(uint16_t material_index, RT_Vec3 bot_p, RT_Vec3 top_p, float width);
 RT_API void RT_RaytraceRender();
 RT_API void RT_RaytraceSubmitLights(size_t light_count, const RT_Light *lights); 
 static inline void RT_RaytraceSubmitLight(RT_Light light)
@@ -404,8 +431,8 @@ RT_API void RT_VREndReticle(void);
 RT_API void RT_RaytraceSetSkyColors(RT_Vec3 sky_top, RT_Vec3 sky_bottom);
 
 // Player shield bubbles and the first-person shield sweep, drawn over the
-// ray-traced image in every view (desktop, VR eyes; the sweep only in the
-// first-person view). Set once per frame before the main view is
+// ray-traced image in every view (desktop, VR eyes, cockpit monitors; the sweep
+// only in the first-person view). Set once per frame before the main view is
 // rendered; the values stay in effect until the next call. The layout matches
 // the shader's constant buffer (post_process.hlsl), so keep both in step.
 #define RT_MAX_SHIELD_BUBBLES 8
@@ -447,6 +474,7 @@ RT_API void RT_SetShieldEffects(const RT_ShieldEffects* effects);
 RT_API void RT_RasterSetViewport(float x, float y, float width, float height);
 // Sets the render target for the upcoming rasterization submissions. Also clears the render target
 RT_API void RT_RasterSetRenderTarget(RT_ResourceHandle texture);
+RT_API void RT_RasterSetRenderTargetNoClear(RT_ResourceHandle texture);
 // Used to rasterize triangles to the currently set render target
 RT_API void RT_RasterTriangles(RT_RasterTrianglesParams* params, uint32_t num_params);
 // Used to rasterize lines to the currently set render target
@@ -470,6 +498,13 @@ RT_API void RT_RenderImGui();
 
 RT_API void RT_QueueScreenshot(const char *file_name);
 RT_API bool RT_GetRetraceRays();
+
+RT_API void RT_Flush();
+// Before rendering another view (e.g. a cockpit camera) that reuses this frame's
+// scene data. Same as RT_Flush on desktop; in VR it does not wait for the eyes.
+RT_API void RT_WaitForSharedSceneData(void);
+
+RT_API RT_Arena *RT_ArenaGetThreadArena();
 
 // Don't forget to pop.
 #pragma pack(pop)

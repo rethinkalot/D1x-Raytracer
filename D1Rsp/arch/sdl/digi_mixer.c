@@ -12,11 +12,12 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <SDL/SDL.h>
-#include <SDL/SDL_audio.h>
-#include <SDL/SDL_mixer.h>
+#include <SDL.h>
+#include <SDL_audio.h>
+#include <SDL_mixer.h>
 
 #include "pstypes.h"
+#include "dxxerror.h"
 #include "sounds.h"
 #include "digi.h"
 #include "digi_mixer.h"
@@ -24,8 +25,6 @@
 #include "console.h"
 #include "config.h"
 #include "args.h"
-#include "physfsrwops.h"
-#include "logger.h"
 
 #include "fix.h"
 #include "gr.h" // needed for piggy.h
@@ -36,32 +35,50 @@
 #define MIX_OUTPUT_CHANNELS	2
 
 #define MAX_SOUND_SLOTS 64
-#define SOUND_BUFFER_SIZE 512
+#define SOUND_BUFFER_SIZE 2048 // about 46 ms at 44.1 kHz
 #define MIN_VOLUME 10
 
 static int digi_initialised = 0;
 static int digi_max_channels = MAX_SOUND_SLOTS;
-static inline int fix2byte(fix f) { return (f / 256) % 256; }
+static inline int fix2byte(fix f) { return f < 0 ? 0 : f >= 65536 ? 255 : f / 256; }
 Mix_Chunk SoundChunks[MAX_SOUNDS];
 ubyte channels[MAX_SOUND_SLOTS];
+
+#ifdef __linux__
+static int digi_mixer_check_soundfont(const char *path, void *data)
+{
+	FILE *file = fopen(path, "r");
+	if (!file)
+		return 0;
+	fclose(file);
+	return 1;
+}
+#endif
 
 /* Initialise audio */
 int digi_mixer_init()
 {
 	digi_sample_rate = SAMPLE_RATE_44K;
 
-	if (MIX_DIGI_DEBUG)
-		RT_LOGF(RT_LOGSERVERITY_INFO, "digi_init %d (SDL_Mixer)\n", MAX_SOUNDS);
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
+	if (MIX_DIGI_DEBUG) con_printf(CON_DEBUG,"digi_init %d (SDL_Mixer)\n", MAX_SOUNDS);
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) Error("SDL audio initialisation failed: %s.", SDL_GetError());
+
+	#ifdef __linux__
+	// Use the soundfont in the AppImage if no other sound font specified
+	Mix_Init(0); // hack to set soundfont_paths on Debian patched SDL-mixer
+	if (!Mix_EachSoundFont(digi_mixer_check_soundfont, NULL) && getenv("APPDIR"))
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "SDL audio initialisation failed: %s.", SDL_GetError());
-		exit(1);
+		char soundfonts[PATH_MAX];
+		snprintf(soundfonts, sizeof(soundfonts),
+			"%s/usr/share/sounds/sf3/default-GM.sf3", getenv("APPDIR"));
+		Mix_SetSoundFonts(soundfonts);
 	}
+	#endif
 
 	if (Mix_OpenAudio(digi_sample_rate, MIX_OUTPUT_FORMAT, MIX_OUTPUT_CHANNELS, SOUND_BUFFER_SIZE))
 	{
 		//edited on 10/05/98 by Matt Mueller - should keep running, just with no sound.
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "\nError: Couldn't open audio: %s\n", SDL_GetError());
+		con_printf(CON_URGENT,"\nError: Couldn't open audio: %s\n", SDL_GetError());
 		GameArg.SndNoSound = 1;
 		return 1;
 	}
@@ -79,8 +96,7 @@ int digi_mixer_init()
 
 /* Shut down audio */
 void digi_mixer_close() {
-	if (MIX_DIGI_DEBUG)
-		RT_LOG(RT_LOGSERVERITY_INFO, "digi_close (SDL_Mixer)\n");
+	if (MIX_DIGI_DEBUG) con_printf(CON_DEBUG,"digi_close (SDL_Mixer)\n");
 	if (!digi_initialised) return;
 	digi_initialised = 0;
 	Mix_CloseAudio();
@@ -101,31 +117,6 @@ void digi_mixer_free_channel(int channel_num)
 	channels[channel_num] = 0;
 }
 
-#ifdef USE_RESAMPLER
-#include "resample.h"
-struct resample *resampler;
-#endif
-
-Mix_Chunk *load_sound(const char *filename)
-{
-	PHYSFS_File *f;
-	SDL_RWops *rw;
-	Mix_Chunk *sound;
-
-	if (!(f = PHYSFSX_openReadBuffered(filename)))
-		return NULL;
-	if (!(rw = PHYSFSRWOPS_makeRWops(f))) {
-		PHYSFS_close(f);
-		return NULL;
-	}
-
-	sound = Mix_LoadWAV_RW(rw, 0);
-
-	SDL_RWclose(rw);
-
-	return sound;
-}
-
 /*
  * Play-time conversion. Performs output conversion only once per sound effect used.
  * Once the sound sample has been converted, it is cached in SoundChunks[]
@@ -137,64 +128,24 @@ void mixdigi_convert_sound(int i)
 	Uint32 dlen = GameSounds[i].length;
 	int freq = GameSounds[i].freq;
 	//int bits = GameSounds[i].bits;
-	Mix_Chunk *sound;
-	char name[32];
 
 	if (SoundChunks[i].abuf) return; //proceed only if not converted yet
 
-	piggy_get_sound_name(i, name);
-	strcat(name, ".wav");
-	if ((sound = load_sound(name))) {
-		SoundChunks[i] = *sound;
-		free(sound);
-		return;
-	}
-
 	if (data)
 	{
-		if (dlen >= 2 && data[0] == 0 && data[1] == 0) {
-			dlen -= 2;
-			data += 2;
-		}
-#ifdef USE_RESAMPLER
-		if (!resampler)
-			resampler = resample_init(freq, digi_sample_rate);
-
-		int outlen = dlen * (digi_sample_rate + freq - 1) / freq;
-		Sint16 *srcbuf = malloc(dlen * sizeof(Sint16));
-		Sint16 *dstbuf = malloc(outlen * sizeof(Sint16));
-		Sint16 *out = malloc(outlen * sizeof(Sint16) * 2);
-
-		for (int i = 0; i < dlen; i++)
-			srcbuf[i] = (data[i] - 128) * 232;
-		resample_process(resampler, dlen, srcbuf, outlen, dstbuf);
-
-		for (int i = 0; i < outlen; i++)
-			out[i * 2] = out[i * 2 + 1] = dstbuf[i];
-
-		free(dstbuf);
-		free(srcbuf);
-
-		SoundChunks[i].abuf = out;
-		SoundChunks[i].alen = outlen * sizeof(Sint16) * 2;
-		SoundChunks[i].allocated = 1;
-		SoundChunks[i].volume = 128; // Max volume = 128
-#else
-		if (MIX_DIGI_DEBUG)
-			RT_LOGF(RT_LOGSERVERITY_INFO, "converting %d (%d)\n", i, dlen);
-		SDL_BuildAudioCVT(&cvt, AUDIO_U8, 1, freq, MIX_OUTPUT_FORMAT, MIX_OUTPUT_CHANNELS, digi_sample_rate);
+		if (MIX_DIGI_DEBUG) con_printf(CON_DEBUG,"converting %d (%d)\n", i, dlen);
+		// 8-bit unsigned (the original sounds) or 16-bit signed (HD replacements), mono, at the sound's own rate
+		SDL_BuildAudioCVT(&cvt, GameSounds[i].bits == 16 ? AUDIO_S16LSB : AUDIO_U8, 1, freq, MIX_OUTPUT_FORMAT, MIX_OUTPUT_CHANNELS, digi_sample_rate);
 
 		cvt.buf = malloc(dlen * cvt.len_mult);
 		cvt.len = dlen;
 		memcpy(cvt.buf, data, dlen);
-		if (SDL_ConvertAudio(&cvt))
-			RT_LOGF(RT_LOGSERVERITY_INFO, "conversion of %d failed\n", i);
+		if (SDL_ConvertAudio(&cvt)) con_printf(CON_DEBUG,"conversion of %d failed\n", i);
 
 		SoundChunks[i].abuf = cvt.buf;
-		SoundChunks[i].alen = dlen * cvt.len_mult;
+		SoundChunks[i].alen = cvt.len_cvt;
 		SoundChunks[i].allocated = 1;
 		SoundChunks[i].volume = 128; // Max volume = 128
-#endif
 	}
 }
 
@@ -211,10 +162,11 @@ int digi_mixer_start_sound(short soundnum, fix volume, int pan, int looping, int
 
 	mixdigi_convert_sound(soundnum);
 
-	if (MIX_DIGI_DEBUG)
-		RT_LOGF(RT_LOGSERVERITY_INFO, "digi_start_sound %d, volume %d, pan %d (start=%d, end=%d)\n", soundnum, mix_vol, mix_pan, loop_start, loop_end);
+	if (MIX_DIGI_DEBUG) con_printf(CON_DEBUG,"digi_start_sound %d, volume %d, pan %d (start=%d, end=%d)\n", soundnum, mix_vol, mix_pan, loop_start, loop_end);
 
 	channel = digi_mixer_find_channel();
+	if (channel == -1)
+		return -1;
 
 	Mix_PlayChannel(channel, &(SoundChunks[soundnum]), mix_loop);
 	Mix_SetPanning(channel, 255-mix_pan, mix_pan);
@@ -244,8 +196,7 @@ void digi_mixer_set_channel_pan(int channel, int pan)
 void digi_mixer_stop_sound(int channel)
 {
 	if (!digi_initialised) return;
-	if (MIX_DIGI_DEBUG)
-		RT_LOGF(RT_LOGSERVERITY_INFO, "digi_stop_sound %d\n", channel);
+	if (MIX_DIGI_DEBUG) con_printf(CON_DEBUG,"digi_stop_sound %d\n", channel);
 	Mix_HaltChannel(channel);
 	channels[channel] = 0;
 }
@@ -267,6 +218,21 @@ int digi_mixer_is_sound_playing(int soundno) { return 0; }
 int digi_mixer_is_channel_playing(int channel) { return 0; }
 
 void digi_mixer_reset() {}
+
+// Stop every sound and drop the converted copies, so the next play converts GameSounds[] again
+void digi_mixer_flush_sounds()
+{
+	int i;
+
+	if (!digi_initialised) return;
+	digi_mixer_stop_all_channels();
+	for (i = 0; i < MAX_SOUNDS; i++)
+		if (SoundChunks[i].abuf)
+		{
+			free(SoundChunks[i].abuf);
+			SoundChunks[i].abuf = NULL;
+		}
+}
 void digi_mixer_stop_all_channels()
 {
 	Mix_HaltChannel(-1);

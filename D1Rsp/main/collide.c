@@ -49,6 +49,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "sounds.h"
 #include "robot.h"
 #include "weapon.h"
+#include "gauss.h"
 #include "player.h"
 #include "gauges.h"
 #include "powerup.h"
@@ -64,7 +65,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "piggy.h"
 #include "text.h"
 #include "maths.h"
-#include "logger.h"
 #ifdef EDITOR
 #include "editor/editor.h"
 #endif
@@ -171,9 +171,9 @@ void apply_force_damage(object *obj,fix force,object *other_obj)
 				damage = fixmul(damage, FrameTime*2);
 
 			#ifdef NETWORK
-			if (Game_mode & GM_MULTI)
+			if (obj->id == Player_num && Game_mode & GM_MULTI)
 			{
-				RT_LOGF(RT_LOGSERVERITY_MEDIUM, "You took %0.1f damage from colliding with a ship!\n", (double)(damage) / (double)(F1_0));
+				con_printf(CON_NORMAL, "You took %.1f damage from colliding with a ship, shields now %.1f\n", f2fl(damage), f2fl(Players[Player_num].shields - damage));
 
 				multi_send_damage(damage, Players[Player_num].shields, OBJ_PLAYER, other_obj->id, DAMAGE_COLLISION, NULL);
 			}
@@ -286,7 +286,7 @@ void collide_player_and_wall( object * player, fix hitspeed, short hitseg, short
 	if (player->id != Player_num) // Execute only for local player
 		return;
 
-	if(Game_mode & GM_OBSERVER) { return; }
+    if (is_observer()) { return; }
 
 	//	If this wall does damage, don't make *BONK* sound, we'll be making another sound.
 	if (TmapInfo[Segments[hitseg].sides[hitwall].tmap_num].damage > 0)
@@ -320,9 +320,9 @@ void collide_player_and_wall( object * player, fix hitspeed, short hitseg, short
 				#ifdef NETWORK
 				if (Game_mode & GM_MULTI)
 				{
-					RT_LOGF(RT_LOGSERVERITY_MEDIUM, "You took %0.1f damage from hitting a wall!\n", (double)(damage) / (double)(F1_0));
+					con_printf(CON_NORMAL, "You took %.1f damage from hitting a wall, shields now %.1f\n", f2fl(damage), f2fl(Players[Player_num].shields - damage));
 
-					multi_send_damage(damage, Players[Player_num].shields, NULL, NULL, DAMAGE_WALL, NULL);
+					multi_send_damage(damage, Players[Player_num].shields, OBJ_WALL, 0, DAMAGE_WALL, NULL);
 				}
 			  	#endif
 			  	apply_damage_to_player( player, player, damage, 0 );			  	
@@ -354,9 +354,9 @@ void scrape_player_on_wall(object *obj, short hitseg, short hitside, vms_vector 
 			#ifdef NETWORK
 			if (Game_mode & GM_MULTI)
 			{
-				RT_LOGF(RT_LOGSERVERITY_MEDIUM, "You took %0.1f damage from lava!\n", (double)(damage) / (double)(F1_0));
+				con_printf(CON_NORMAL, "You took %.1f damage from lava, shields now %.1f\n", f2fl(damage), f2fl(Players[Player_num].shields - damage));
 
-				multi_send_damage(damage, Players[Player_num].shields, NULL, NULL, DAMAGE_LAVA, NULL);
+				multi_send_damage(damage, Players[Player_num].shields, OBJ_WALL, 0, DAMAGE_LAVA, NULL);
 			}
 			#endif
 			  	
@@ -496,7 +496,7 @@ void collide_weapon_and_wall( object * weapon, fix hitspeed, short hitseg, short
 
 	//if ((seg->sides[hitwall].tmap_num2==0) && (TmapInfo[seg->sides[hitwall].tmap_num].flags & TMI_VOLATILE)) {
 
-	fix volume = ((Game_mode & GM_OBSERVER) != 0 && Objects[weapon->ctype.laser_info.parent_num].type == OBJ_CNTRLCEN) ? F1_0 / 4 : F1_0;
+	fix volume = (is_observer() && Objects[weapon->ctype.laser_info.parent_num].type == OBJ_CNTRLCEN) ? F1_0 / 4 : F1_0;
 		
 	if (Objects[weapon->ctype.laser_info.parent_num].type == OBJ_PLAYER)
 		playernum = Objects[weapon->ctype.laser_info.parent_num].id;
@@ -657,7 +657,7 @@ void collide_robot_and_controlcen( object * obj1, object * obj2, vms_vector *col
 //##}
 
 void collide_robot_and_player( object * robot, object * player, vms_vector *collision_point ) {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -768,7 +768,7 @@ void apply_damage_to_controlcen(object *controlcen, fix damage, short who)
 
 void collide_player_and_controlcen( object * controlcen, object * player, vms_vector *collision_point )
 {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -840,8 +840,10 @@ void collide_weapon_and_controlcen( object * weapon, object *controlcen, vms_vec
 
 		if ( Weapon_info[weapon->id].damage_radius )
 			explode_badass_weapon(weapon);
-		else
+		else {
 			object_create_explosion( controlcen->segnum, collision_point, ((controlcen->size/3)*3)/4, VCLIP_SMALL_EXPLOSION );
+			gauss_fireball(weapon, collision_point);
+		}
 
 		digi_link_sound_to_pos( SOUND_CONTROL_CENTER_HIT, controlcen->segnum, 0, collision_point, 0, F1_0 );
 
@@ -892,6 +894,8 @@ int apply_damage_to_robot(object *robot, fix damage, int killer_objnum)
 	robot->shields -= damage;
 
 	if (robot->shields < 0) {
+		Players[Player_num].num_kills_level++;
+		Players[Player_num].num_kills_total++;
 
 #ifndef SHAREWARE
 #ifdef NETWORK
@@ -910,9 +914,6 @@ int apply_damage_to_robot(object *robot, fix damage, int killer_objnum)
 		}
 #endif
 #endif
-
-		Players[Player_num].num_kills_level++;
-		Players[Player_num].num_kills_total++;
 
 		if (Robot_info[robot->id].boss_flag) {
 			start_boss_death_sequence(robot);	//do_controlcen_destroyed_stuff(NULL);
@@ -1027,7 +1028,7 @@ void collide_robot_and_weapon( object * robot, object * weapon, vms_vector *coll
 //##}
 
 void collide_hostage_and_player( object * hostage, object * player, vms_vector *collision_point ) {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -1087,7 +1088,7 @@ void collide_hostage_and_player( object * hostage, object * player, vms_vector *
 
 void collide_player_and_player( object * player1, object * player2, vms_vector *collision_point )
 {
-	if ((player1->id == Player_num || player2->id == Player_num) && Game_mode & GM_OBSERVER) {
+	if ((player1->id == Player_num || player2->id == Player_num) && is_observer()) {
 		return;
 	}
 
@@ -1215,6 +1216,13 @@ void drop_player_eggs_remote(object *playerobj, ubyte remote)
 		{
 			min_vulcan_ammo = VULCAN_WEAPON_AMMO_AMOUNT /2;
 		}
+		if( (Game_mode & GM_MULTI) && ! (Game_mode & GM_MULTI_COOP)) {
+			if( (Netgame.GaussAmmoStyle == GAUSS_STYLE_STEADY_RECHARGING) ||
+			    (Netgame.GaussAmmoStyle == GAUSS_STYLE_STEADY_RESPAWNING) )
+			{
+				vulcan_ammo = min_vulcan_ammo;
+			}
+		}
 		if (vulcan_ammo < min_vulcan_ammo)
 			vulcan_ammo = min_vulcan_ammo;	//make sure gun has at least as much as a powerup
 		objnum = maybe_drop_primary_weapon_egg(playerobj, VULCAN_INDEX);
@@ -1238,15 +1246,37 @@ void drop_player_eggs_remote(object *playerobj, ubyte remote)
 		drop_missile_1_or_4(playerobj,HOMING_INDEX, remote);
 		drop_missile_1_or_4(playerobj,CONCUSSION_INDEX, remote);
 
-		//	If player has vulcan ammo, but no vulcan cannon, drop the ammo.
-		if (!(Players[playerobj->id].primary_weapon_flags & HAS_VULCAN_FLAG)) {
-			int	amount = Players[playerobj->id].primary_ammo[VULCAN_INDEX];
-			if (amount > 200) {
-				amount = 200;
+		if( (! (Game_mode & GM_MULTI))  ||
+			  (  Game_mode & GM_MULTI_COOP)   ||
+			  ( Netgame.GaussAmmoStyle == GAUSS_STYLE_DEPLETING)) {
+			if (!(Players[playerobj->id].primary_weapon_flags & HAS_VULCAN_FLAG)) {
+				int	amount = Players[playerobj->id].primary_ammo[VULCAN_INDEX];
+				if (amount > 200) {
+					amount = 200;
+				}
+				while (amount > 0) {
+					call_object_create_egg(playerobj, 1, OBJ_POWERUP, POW_VULCAN_AMMO);
+					amount -= VULCAN_AMMO_AMOUNT;
+				}
 			}
-			while (amount > 0) {
+		} else if (Netgame.GaussAmmoStyle == GAUSS_STYLE_DUPLICATING) {
+			if (! (Players[playerobj->id].primary_weapon_flags & HAS_FLAG(VULCAN_INDEX)) ) {
+				int	amount = Players[playerobj->id].primary_ammo[VULCAN_INDEX];
+				if (amount > 200) {
+					amount = 200;
+				}
+				while (amount > 0) {
+					call_object_create_egg(playerobj, 1, OBJ_POWERUP, POW_VULCAN_AMMO);
+					amount -= VULCAN_AMMO_AMOUNT;
+				}
+			}
+		} else if ( (Netgame.GaussAmmoStyle == GAUSS_STYLE_STEADY_RECHARGING) ||
+			        (Netgame.GaussAmmoStyle == GAUSS_STYLE_STEADY_RESPAWNING) )
+		{
+			int boxes = VulcanAmmoBoxesOnBoard[playerobj->id];
+			while (boxes > 0) {
 				call_object_create_egg(playerobj, 1, OBJ_POWERUP, POW_VULCAN_AMMO);
-				amount -= VULCAN_AMMO_AMOUNT;
+				boxes -= 1;
 			}
 		}
 
@@ -1314,7 +1344,7 @@ void apply_damage_to_player(object *player, object *killer, fix damage, ubyte po
 	if (Endlevel_sequence)
 		return;
 
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}	
 
@@ -1330,6 +1360,8 @@ void apply_damage_to_player(object *player, object *killer, fix damage, ubyte po
 		PALETTE_FLASH_ADD(f2i(damage)*4,-f2i(damage/2),-f2i(damage/2));	//flash red
 
 		if (Players[Player_num].shields < 0)	{
+			// Don't auto select when you're dead.
+			reset_auto_select();
 
   			Players[Player_num].killer_objnum = killer-Objects;
 
@@ -1357,7 +1389,7 @@ char* weapon_id_to_name(int weapon_id) {
 		case 2:
 		case 3:
 			return "laser";
-		case VULCAN_ID: return "vulcan";
+		case VULCAN_ID: return gauss_mode() ? "gauss" : "vulcan";
 		case XSPREADFIRE_ID:
 		case SPREADFIRE_ID: return "spreadfire";
 		case PLASMA_ID: return "plasma";
@@ -1369,9 +1401,7 @@ char* weapon_id_to_name(int weapon_id) {
 		case PLAYER_SMART_HOMING_ID: return "smart blob"; 
 		case MEGA_ID: return "mega";
 		case FLARE_ID: return "flare"; 
-		default:
-			RT_LOGF(RT_LOGSERVERITY_MEDIUM, "Unknown weapon: %d\n", weapon_id);
-			return "unknown weapon";
+		default: con_printf(CON_NORMAL, "Unknown weapon: %d\n", weapon_id); return "unknown weapon"; 
 	}
 }
 
@@ -1380,7 +1410,7 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 	fix		damage = weapon->shields;
 	object * killer=NULL;
 
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -1435,7 +1465,14 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 		}
 	}
 
-	object_create_explosion( player->segnum, collision_point, i2f(10)/2, VCLIP_PLAYER_HIT );
+	// Send to other players that the local player got hit
+	if ((Game_mode & GM_MULTI) && Netgame.RemoteHitSpark && player->id == Player_num)
+		multi_send_create_explosion2(player->segnum, collision_point, i2f(10)/2, VCLIP_PLAYER_HIT);
+
+	// Show local hit if it won't be received from player
+	if (!(Game_mode & GM_MULTI) || !Netgame.RemoteHitSpark || player->id == Player_num)
+		object_create_explosion( player->segnum, collision_point, i2f(10)/2, VCLIP_PLAYER_HIT );
+
 	if ( Weapon_info[weapon->id].damage_radius ) {
 		vms_vector player2weapon;
 		vm_vec_sub(&player2weapon, collision_point, &player->pos);
@@ -1449,6 +1486,8 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 
 		explode_badass_weapon(weapon);
 	}
+	else
+		gauss_fireball(weapon, collision_point);
 
 	maybe_kill_weapon(weapon,player);
 
@@ -1492,10 +1531,10 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 				#ifdef NETWORK
 				if (Game_mode & GM_MULTI)
 				{
-						RT_LOGF(RT_LOGSERVERITY_MEDIUM, "You took %0.1f damage from %s's %s!\n",
-							   (double)(damage) / (double)(F1_0), killer_name, weapon_name);
+					con_printf(CON_NORMAL, "You took %.1f damage from %s's %s, shields now %.1f\n",
+						f2fl(damage), killer_name, weapon_name, f2fl(Players[Player_num].shields - damage));
 
-						multi_send_damage(damage, Players[Player_num].shields, killer->type, killer->id, DAMAGE_WEAPON, NULL);
+					multi_send_damage(damage, Players[Player_num].shields, killer->type, killer->id, DAMAGE_WEAPON, weapon);
 				}
 				#endif
 			}
@@ -1514,7 +1553,7 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 //	Nasty robots are the ones that attack you by running into you and doing lots of damage.
 void collide_player_and_nasty_robot( object * player, object * robot, vms_vector *collision_point )
 {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -1529,9 +1568,9 @@ void collide_player_and_nasty_robot( object * player, object * robot, vms_vector
 	#ifdef NETWORK
 		if (Game_mode & GM_MULTI)
 		{
-			RT_LOGF(RT_LOGSERVERITY_MEDIUM, "You took %0.1f damage from bumping a robot!\n", (double)(damage) / (double)(F1_0));
+			con_printf(CON_NORMAL, "You took %.1f damage from bumping a robot, shields now %.1f\n", f2fl(damage), f2fl(Players[Player_num].shields - damage));
 
-			multi_send_damage(damage, Players[Player_num].shields, OBJ_ROBOT, NULL, DAMAGE_COLLISION, NULL);
+			multi_send_damage(damage, Players[Player_num].shields, OBJ_ROBOT, 0, DAMAGE_COLLISION, NULL);
 		}
 	#endif
 	apply_damage_to_player( player, robot, damage, 0);
@@ -1541,7 +1580,7 @@ void collide_player_and_nasty_robot( object * player, object * robot, vms_vector
 
 void collide_player_and_materialization_center(object *objp)
 {
-	if (Game_mode & GM_OBSERVER) {
+	if (is_observer()) {
 		return;
 	}
 
@@ -1614,7 +1653,7 @@ void collide_robot_and_materialization_center(object *objp)
 extern int Network_got_powerup; // HACK!!!
 
 void collide_player_and_powerup( object * player, object * powerup, vms_vector *collision_point ) {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -1647,6 +1686,7 @@ void collide_player_and_powerup( object * player, object * powerup, vms_vector *
 			default:
 				break;
 		}
+
 	}
 #endif
 	return;
@@ -1657,7 +1697,7 @@ void collide_player_and_powerup( object * player, object * powerup, vms_vector *
 //##}
 
 void collide_player_and_clutter( object * player, object * clutter, vms_vector *collision_point ) {
-	if (player->id == Player_num && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(player)) {
 		return;
 	}
 
@@ -1729,6 +1769,8 @@ void collide_weapon_and_debris( object * weapon, object * debris, vms_vector *co
 		explode_object(debris,0);
 		if ( Weapon_info[weapon->id].damage_radius )
 			explode_badass_weapon(weapon);
+		else
+			gauss_fireball(weapon, collision_point);
 		maybe_kill_weapon(weapon,debris);
 		if (!(weapon->mtype.phys_info.flags & PF_PERSISTENT))
 			weapon->flags |= OF_SHOULD_BE_DEAD;
@@ -1780,10 +1822,10 @@ void collide_weapon_and_debris( object * weapon, object * debris, vms_vector *co
 
 #define ERROR_COLLISION(type1,type2,collision_function)					\
 	case COLLISION_OF( (type1), (type2) ):										\
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error in collision type!" );									\
+		Error( "Error in collision type!" );									\
 		break;																			\
 	case COLLISION_OF( (type2), (type1) ):										\
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Error in collision type!" );									\
+		Error( "Error in collision type!" );									\
 		break;
 #endif
 
@@ -1791,7 +1833,7 @@ void collide_two_objects( object * A, object * B, vms_vector *collision_point )
 {
 	int collision_type;
 
-	if ((A->id == Player_num || B->id == Player_num) && Game_mode & GM_OBSERVER) {
+	if (object_is_observer(A) || object_is_observer(B)) {
 		return;
 	}
 
@@ -1840,7 +1882,7 @@ void collide_two_objects( object * A, object * B, vms_vector *collision_point )
 	DO_COLLISION( OBJ_ROBOT, OBJ_CNTRLCEN, collide_robot_and_controlcen )
 	DO_COLLISION( OBJ_WEAPON, OBJ_CLUTTER, collide_weapon_and_clutter )
 	default:
-		Int3();	//RT_LOGF(RT_LOGSERVERITY_HIGH, "Unhandled collision_type in collide.c!\n" );
+		Int3();	//Error( "Unhandled collision_type in collide.c!\n" );
 	}
 }
 
@@ -1909,7 +1951,7 @@ void collide_object_with_wall( object * A, fix hitspeed, short hitseg, short hit
 
 	switch( A->type )	{
 	case OBJ_NONE:
-		RT_LOG(RT_LOGSERVERITY_HIGH, "A object of type NONE hit a wall!\n");
+		Error( "A object of type NONE hit a wall!\n");
 		break;
 	case OBJ_PLAYER:		collide_player_and_wall(A,hitspeed,hitseg,hitwall,hitpt); break;
 	case OBJ_WEAPON:		collide_weapon_and_wall(A,hitspeed,hitseg,hitwall,hitpt); break;
@@ -1923,6 +1965,6 @@ void collide_object_with_wall( object * A, fix hitspeed, short hitseg, short hit
 	case OBJ_GHOST:		break;	//do nothing
 
 	default:
-		RT_LOG(RT_LOGSERVERITY_HIGH, "Unhandled object type hit wall in collide.c\n" );
+		Error( "Unhandled object type hit wall in collide.c\n" );
 	}
 }

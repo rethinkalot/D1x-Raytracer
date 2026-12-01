@@ -916,7 +916,7 @@ static int fvi_sub(vms_vector *intp,int *ints,const vms_vector *p0,int startseg,
 
 						//if what we have hit is a door, check the adjoining seg
 
-						if ( (thisobjnum == Players[Player_num].objnum) && (cheats.ghostphysics || Game_mode & GM_OBSERVER) )	{
+						if ( (thisobjnum == Players[Player_num].objnum) && (cheats.ghostphysics || is_observer()) )	{
 							wid_flag = WALL_IS_DOORWAY(seg, side);
 							if (seg->children[side] >= 0 )
  								wid_flag |= WID_FLY_FLAG;
@@ -1027,7 +1027,7 @@ static int fvi_sub(vms_vector *intp,int *ints,const vms_vector *p0,int startseg,
 
 //      Assert(centermask==0 || hit_seg!=startseg);
 
-//      Assert(sidemask==0);            //RT_LOGF(RT_LOGSERVERITY_HIGH, "Didn't find side we went though");
+//      Assert(sidemask==0);            //Error("Didn't find side we went though");
 
 quit_looking:
 	;

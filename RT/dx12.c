@@ -1,7 +1,6 @@
 #include "dx12.h"
 #include "Core/Arena.h"
 #include "Core/MiniMath.h"
-#include "ImageReadWrite.h"
 
 #include "internal.h"
 #include "config.h"
@@ -10,6 +9,9 @@
 #include "gamefont.h"
 #include "grdef.h"
 #include "globvars.h"
+//#include "logger.h"
+#include "console.h"
+#include "ImageReadWrite.h"
 
 // ------------------------------------------------------------------
 
@@ -40,6 +42,9 @@ void dx12_start_frame()
 	// Set viewport to current canvas
 	RT_RasterSetViewport(grd_curcanv->cv_bitmap.bm_x, grd_curcanv->cv_bitmap.bm_y, Canvas_width, Canvas_height);
 
+	// The legacy 3D library already applies the current canvas and pixel
+	// aspect through Window_scale/View_matrix.  Applying it again here
+	// squashes rasterized 3D views such as the automap as they rotate.
 	projection_matrix = RT_Mat4Perspective(RT_RadiansFromDegrees(90.0f), 1.0f, 0.1f, 5000.0f);
 }
 
@@ -60,13 +65,22 @@ void dx12_set_render_target(RT_ResourceHandle texture)
 	RT_RasterSetRenderTarget(texture);
 }
 
+void dx12_set_render_target_no_clear(RT_ResourceHandle texture)
+{
+	RT_RasterRender();
+	RT_RasterSetRenderTargetNoClear(texture);
+}
+
 void dx12_init_texture(grs_bitmap* bm)
 {
-	bm->dxtexture = RT_ArenaAllocStruct(&g_arena, dx_texture);
+	bm->dxtexture = malloc(sizeof(dx_texture)); //RT_ArenaAllocStruct(&g_arena, dx_texture);
+	if (!bm->dxtexture)
+		abort();
 
 	bm->dxtexture->handle = RT_RESOURCE_HANDLE_NULL;
 	bm->dxtexture->lw = bm->dxtexture->w = bm->dxtexture->tw = bm->bm_w;
 	bm->dxtexture->h = bm->dxtexture->th = bm->bm_h;
+	bm->dxtexture->is_png = 0;
 
 	//calculate u/v values that would make the resulting texture correctly sized
 	bm->dxtexture->u = (float)((double)bm->dxtexture->w / (double)bm->dxtexture->tw);
@@ -272,11 +286,52 @@ void dx12_loadbmtexture_f(grs_bitmap* bm, int texfilt)
 			.image.width = bm->dxtexture->w,
 			.image.height = bm->dxtexture->h,
 			.image.pixels = pixels,
-			.name = "UI texture"
+			.flags = RT_TextureFlag_NoMips,
+			.name = "UI texture",
 		};
 
 		bm->dxtexture->handle = RT_UploadTexture(&tex_upload_params);
 	}
+}
+
+char *RT_TexturePath(struct RT_Arena *arena, const char *rel); // RTmaterials.c: texture pack file if the pack has it, else Original
+
+void dx12_load_png(grs_bitmap *bm, const char *basename)
+{
+	RT_ArenaMemoryScope(&g_thread_arena)
+	{
+		char *file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s_basecolor.png", basename));
+
+		RT_Image image = RT_LoadImageFromDisk(&g_thread_arena, file, 4, false);
+
+		if (image.pixels)
+		{
+			if (!bm->dxtexture)
+				dx12_init_texture(bm);
+			//dx_texture *dt = bm->dxtexture;
+			//dt->w = dt->lw = dt->tw = image.width;
+			//dt->h = dt->th = image.height;
+			if (RT_RESOURCE_HANDLE_VALID(bm->dxtexture->handle))
+				RT_ReleaseTexture(bm->dxtexture->handle);
+			bm->dxtexture->handle = RT_UploadTexture(&(RT_UploadTextureParams) {
+				.image = image,
+				.name  = file,
+				.flags = RT_TextureFlag_NoMips
+			});
+			bm->dxtexture->is_png = 1;
+		}
+	}
+}
+
+void dx12_freebmtexture(grs_bitmap *bm)
+{
+	if (!bm->dxtexture)
+		return;
+	if (RT_RESOURCE_HANDLE_VALID(bm->dxtexture->handle))
+		RT_ReleaseTexture(bm->dxtexture->handle);
+	bm->dxtexture->handle = RT_RESOURCE_HANDLE_NULL;
+	free(bm->dxtexture);
+	bm->dxtexture = NULL;
 }
 
 int pow2ize(int x) {
@@ -318,7 +373,7 @@ int get_font_total_width(grs_font* font) {
 		int i, w = 0, c = font->ft_minchar;
 		for (i = 0; c <= font->ft_maxchar; i++, c++) {
 			if (font->ft_widths[i] < 0)
-				RT_LOG(RT_LOGSERVERITY_HIGH, "heh?\n");
+				con_printf(CON_URGENT, "heh?\n");
 			w += font->ft_widths[i];
 		}
 		return w;
@@ -394,7 +449,7 @@ void dx12_font_choose_size(grs_font* font, int gap, int* rw, int* rh) {
 		}
 	}
 	if (smallr <= 0)
-		RT_LOG(RT_LOGSERVERITY_HIGH, "couldn't fit font?\n");
+		con_printf(CON_URGENT, "couldn't fit font?\n");
 }
 
 void dx12_init_font(grs_font* font)
@@ -440,7 +495,7 @@ void dx12_init_font(grs_font* font)
 		}
 
 		if (cury + h > th)
-			RT_LOGF(RT_LOGSERVERITY_HIGH, "font doesn't really fit (%i/%i)?\n", i, nchars);
+			con_printf(CON_URGENT, "font doesn't really fit (%i/%i)?\n", i, nchars);
 
 		if (font->ft_flags & FT_COLOR)
 		{
@@ -686,7 +741,7 @@ int g3_draw_sphere(g3s_point* pnt, fix rad)
 	RT_RasterTrianglesParams raster_tri_params = { 0 };
 	raster_tri_params.texture_handle = RT_RESOURCE_HANDLE_NULL;
 	raster_tri_params.num_vertices = 63;
-	raster_tri_params.vertices = RT_ArenaAllocArray(&g_thread_arena, raster_tri_params.num_vertices, RT_RasterTriVertex);
+	raster_tri_params.vertices = RT_ArenaAllocArray(RT_ArenaGetThreadArena(), raster_tri_params.num_vertices, RT_RasterTriVertex);
 
 	circle_array_init(raster_tri_params.vertices, 20);
 
@@ -800,7 +855,7 @@ int dx12_internal_string(int x, int y, const char* s)
 	yy = y;
 
 	if (grd_curscreen->sc_canvas.cv_bitmap.bm_type != BM_OGL)
-		RT_LOG(RT_LOGSERVERITY_HIGH, "carp.\n");
+		con_printf(CON_URGENT, "carp.\n");
 	while (next_row != NULL)
 	{
 		text_ptr1 = next_row;
@@ -857,7 +912,7 @@ int dx12_internal_string(int x, int y, const char* s)
 				if (grd_curcanv->cv_bitmap.bm_type == BM_OGL)
 					dx12_ubitmapm_cs(xx, yy, ft_w * (FONTSCALE_X(grd_curcanv->cv_font->ft_w) / grd_curcanv->cv_font->ft_w), FONTSCALE_Y(grd_curcanv->cv_font->ft_h), &grd_curcanv->cv_font->ft_bitmaps[letter], grd_curcanv->cv_font_fg_color, F1_0);
 				else
-					RT_LOG(RT_LOGSERVERITY_HIGH, "ogl_internal_string: non-color string to non-ogl dest\n");
+					con_printf(CON_URGENT, "ogl_internal_string: non-color string to non-ogl dest\n");
 			}
 
 			xx += spacing;
@@ -944,17 +999,43 @@ uint32_t* dx12_load_bitmap_pixel_data(RT_Arena* arena, grs_bitmap* bitmap)
 	return pixels;
 }
 
+#include "RTmaterials.h"
+
 // Set by dx12_ubitmapm_cs_mask: replaces the bitmap's colour with a flat
 // colour masked by its alpha (see raster_tri.hlsl, negative vertex alpha).
 static int dx12_mask_active = 0;
 static RT_Vec4 dx12_mask_color;
 
+bool dx12_ubitmapm_cs_mask(int x, int y, int dw, int dh, grs_bitmap* bm, float r, float g, float b, float a, int scale)
+{
+	bool result;
+	if (a <= 0.0f)
+		return true;
+	dx12_mask_active = 1;
+	dx12_mask_color = RT_Vec4Make(r, g, b, -a);
+	result = dx12_ubitmapm_cs(x, y, dw, dh, bm, -1, scale);
+	dx12_mask_active = 0;
+	return result;
+}
+
 bool dx12_ubitmapm_cs(int x, int y, int dw, int dh, grs_bitmap* bm, int c, int scale)
 {
+	struct _dx_texture tmp;
 	if (!bm->dxtexture)
 	{
-		dx12_init_texture(bm);
-		dx12_loadbmtexture_f(bm, GameCfg.TexFilt);
+		if (0 && bm >= GameBitmaps && bm < GameBitmaps + MAX_BITMAP_FILES) { //} && (g_rt_materials[bm - GameBitmaps].flags & RT_MaterialFlag_GameBitmap)) {
+			bm->dxtexture = &tmp;
+			bm->dxtexture->handle = g_rt_materials[bm - GameBitmaps].albedo_texture;
+			bm->dxtexture->lw = bm->dxtexture->w = bm->dxtexture->tw = bm->bm_w;
+			bm->dxtexture->h = bm->dxtexture->th = bm->bm_h;
+
+			//calculate u/v values that would make the resulting texture correctly sized
+			bm->dxtexture->u = 1; //(float)((double)bm->dxtexture->w / (double)bm->dxtexture->tw);
+			bm->dxtexture->v = 1; //(float)((double)bm->dxtexture->h / (double)bm->dxtexture->th);
+		} else {
+			dx12_init_texture(bm);
+			dx12_loadbmtexture_f(bm, GameCfg.TexFilt);
+		}
 	}
 
 	float xo, yo, xf, yf, u1, u2, v1, v2, color_r, color_g, color_b, color_a, h;
@@ -1044,46 +1125,19 @@ bool dx12_ubitmapm_cs(int x, int y, int dw, int dh, grs_bitmap* bm, int c, int s
 	raster_tri_params.vertices = vertices;
 
 	RT_RasterTriangles(&raster_tri_params, 1);
-	return true;
-}
 
-bool dx12_ubitmapm_cs_mask(int x, int y, int dw, int dh, grs_bitmap* bm, float r, float g, float b, float a, int scale)
-{
-	if (a <= 0.0f)
-		return true;
-	dx12_mask_active = 1;
-	dx12_mask_color = RT_Vec4Make(r, g, b, -a);
-	dx12_ubitmapm_cs(x, y, dw, dh, bm, -1, scale);
-	dx12_mask_active = 0;
+	if (bm->dxtexture == &tmp)
+		bm->dxtexture = NULL;
 	return true;
 }
 
 bool dx12_ubitblt(int dw, int dh, int dx, int dy, int sw, int sh, int sx, int sy, grs_bitmap* src, grs_bitmap* dst, int texfilt)
 {
 	// One of the use-cases of this function is to render a preview of a savegame in the load menu
+	(void)dw; (void)dh; (void)dx; (void)dy; (void)sw; (void)sh; (void)sx; (void)sy; (void)src; (void)dst; (void)texfilt;
+	return false; // not implemented
 }
 
-void dx12_load_png(grs_bitmap *bm, const char *basename)
-{
-	RT_ArenaMemoryScope(&g_thread_arena)
-	{
-		char *file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s_basecolor.png", basename);
-
-		RT_Image image = RT_LoadImageFromDisk(&g_thread_arena, file, 4, false);
-
-		if (image.pixels)
-		{
-			if (!bm->dxtexture)
-				dx12_init_texture(bm);
-			//dx_texture *dt = bm->dxtexture;
-			//dt->w = dt->lw = dt->tw = image.width;
-			//dt->h = dt->th = image.height;
-			if (RT_RESOURCE_HANDLE_VALID(bm->dxtexture->handle))
-				RT_ReleaseTexture(bm->dxtexture->handle);
-			bm->dxtexture->handle = RT_UploadTexture(&(RT_UploadTextureParams) {
-				.image = image,
-				.name  = file,
-			});
-		}
-	}
+void dx12_mark_gamebitmap_obsolete(int index) {
+	RT_MarkMaterialObsolete(index);
 }

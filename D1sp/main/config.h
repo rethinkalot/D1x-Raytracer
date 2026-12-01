@@ -71,6 +71,7 @@ int VSync;
 	int FPSIndicator;
 	int Grabinput;
 	int ClassicDepth;
+	int FOV; // horizontal field of view, 90-120 (Graphics menu)
 	int BorderlessWindow;
 	int GamePort; // Join Manually GAME PORT: the port games are searched on; 0 = use -udp_gameport or the default
 	// Screen Resolution menu "use custom values": while on, the list shows only the ResFilterW:ResFilterH

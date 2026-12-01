@@ -1,6 +1,7 @@
 #include "gr.h"
 #include "internal.h"
 #include "RTgr.h"
+#include "strutil.h"
 #include "u_mem.h"
 #include "config.h"
 #include "args.h"
@@ -11,8 +12,10 @@
 #include "maths.h"
 #include "dxxerror.h"
 #include "polyobj.h"
-#include "logger.h"
-#include "console.h"
+#include "robot.h"
+#include "bm.h"
+#include "RTmaterials.h"
+//#include "logger.h"
 #include "maths.h"
 #include "hudmsg.h"
 #include "text.h"
@@ -20,6 +23,7 @@
 #include "gamefont.h"
 #include "piggy.h"
 #include "playsave.h"
+#include "wall.h"
 
 #include "Core/Arena.h"
 #include "Core/MiniMath.h"
@@ -56,14 +60,20 @@ int sdl_video_flags = 0;
 bool g_rt_enable_debug_menu;
 
 CockpitSettings g_rt_cockpit_settings = {
-	// Approved DMAX layout for fresh installs. cockpit_3d.cfg is loaded
-	// afterward and continues to override these values for user customization.
+	// Fresh-install defaults match the approved DMAX cockpit layout. Values
+	// loaded from cockpit_3d.cfg still override these so user adjustments work.
 	.front_cockpit_rotation = {0.237f, -RT_PI32, 0.000f},
 	.front_cockpit_offset = {0.000f, -0.071f, -1.614f},
 	.front_cockpit_scale = {1.165f, 0.969f, 0.728f},
+		.front_mini_cam_offset = {0.0f, 0.0f, 0.0f},
+		.front_mini_cam_fov = 0.0f,
+		.front_mini_cam_use_override = false,
 	.back_cockpit_rotation = {-0.196f, -RT_PI32, 0.000f},
 	.back_cockpit_offset = {0.000f, -0.759f, -3.442333f},
 	.back_cockpit_scale = {1.000f, 1.040f, 0.884f},
+		.back_mini_cam_offset = {0.0f, 0.0f, 0.0f},
+		.back_mini_cam_fov = 0.0f,
+		.back_mini_cam_use_override = false,
 };
 
 RT_GLTFNode* g_rt_cockpit_gltf;
@@ -92,6 +102,120 @@ uint64_t g_rt_frame_index;
 #define BM_RTDX12 5 //whatever value, replaces BM_OGL.
 
 RT_ResourceHandle mesh_handles[MAX_POLYGON_MODELS];
+static uint32_t mesh_model_hash[MAX_POLYGON_MODELS];
+static uint32_t mesh_sub_hash[MAX_POLYGON_MODELS][MAX_SUBMODELS];
+static int mesh_sub_count[MAX_POLYGON_MODELS][MAX_SUBMODELS];
+static uint32_t last_sub_hash;
+static int last_sub_count;
+
+static uint32_t RT_AuditHashBytes(uint32_t hash,const void* data,size_t size)
+{
+    const unsigned char* bytes=data;
+    for(size_t i=0;i<size;++i) hash=(hash^bytes[i])*16777619u;
+    return hash;
+}
+
+static uint32_t RT_AuditTriangleHash(const RT_TriangleBuffer* buffer)
+{
+    uint32_t hash=2166136261u;
+    for(int i=0;i<buffer->count;++i) {
+        const RT_Triangle* t=&buffer->triangles[i];
+        hash=RT_AuditHashBytes(hash,t->positions,sizeof(t->positions));
+        hash=RT_AuditHashBytes(hash,t->normals,sizeof(t->normals));
+        // Flat-color POF faces have no UV data; the legacy point buffer may
+        // retain coordinates from a previous face. Compare UVs only where
+        // the rendered material actually uses a texture.
+        if(t->material_edge_index!=(RT_MATERIAL_FLAT_WHITE|RT_TRIANGLE_HOLDS_MATERIAL_EDGE) &&
+           t->material_edge_index!=(RT_MATERIAL_EMISSIVE_WHITE|RT_TRIANGLE_HOLDS_MATERIAL_EDGE) &&
+           t->material_edge_index!=(RT_MATERIAL_BLACK|RT_TRIANGLE_HOLDS_MATERIAL_EDGE))
+            hash=RT_AuditHashBytes(hash,t->uvs,sizeof(t->uvs));
+        hash=RT_AuditHashBytes(hash,&t->color,sizeof(t->color));
+        hash=RT_AuditHashBytes(hash,&t->material_edge_index,sizeof(t->material_edge_index));
+    }
+    return hash;
+}
+
+static uint32_t RT_PolyModelHash(const polymodel* pm)
+{
+    uint32_t hash=2166136261u;
+    for(int i=0;i<pm->model_data_size;++i) hash=(hash^pm->model_data[i])*16777619u;
+    return hash;
+}
+
+int RT_AuditPolyModelCache(const char* path)
+{
+    FILE* report=fopen(path,"wb");
+    if(!report) return 0;
+    int valid=1;
+    fprintf(report,"model,cpu_hash,cached_hash,cached,submodels,texture_hash,dying,dead,lod,submesh_hash,triangles\n");
+    for(int i=0;i<N_polygon_models;++i) {
+        const int cached=RT_RESOURCE_HANDLE_VALID(mesh_handles[i]);
+        const uint32_t hash=RT_PolyModelHash(&Polygon_models[i]);
+        polymodel* pm=&Polygon_models[i];
+        uint32_t textures=2166136261u,submesh=2166136261u;
+        int triangles=0;
+        if(pm->n_models<1 || pm->n_models>MAX_SUBMODELS) valid=0;
+        if(pm->first_texture<0 || pm->first_texture+pm->n_textures>MAX_OBJ_BITMAPS) valid=0;
+        else for(int t=0;t<pm->n_textures;++t) {
+            int pointer=ObjBitmapPtrs[pm->first_texture+t];
+            if(pointer<0 || pointer>=MAX_OBJ_BITMAPS) {valid=0;continue;}
+            int bitmap=ObjBitmaps[pointer].index;
+            if(bitmap<=0 || bitmap>=MAX_BITMAP_FILES || !GameBitmaps[bitmap].bm_w) valid=0;
+            textures=RT_AuditHashBytes(textures,&bitmap,sizeof(bitmap));
+        }
+        if(cached) for(int s=0;s<pm->n_models;++s) {
+            submesh=RT_AuditHashBytes(submesh,&mesh_sub_hash[i][s],sizeof(uint32_t));
+            triangles+=mesh_sub_count[i][s];
+            if(mesh_sub_count[i][s]>0 && !RT_RESOURCE_HANDLE_VALID(pm->submodel[s])) valid=0;
+            int ancestor=s,steps=0;
+            while(ancestor!=0 && ancestor!=255 && steps++<=MAX_SUBMODELS) {
+                if(ancestor<0 || ancestor>=pm->n_models) {valid=0;break;}
+                ancestor=pm->submodel_parents[ancestor];
+            }
+            if(s>0 && (ancestor!=0 || steps>MAX_SUBMODELS)) valid=0;
+        }
+        if(Dying_modelnums[i]<-1 || Dying_modelnums[i]>=N_polygon_models ||
+           Dead_modelnums[i]<-1 || Dead_modelnums[i]>=N_polygon_models || pm->simpler_model>N_polygon_models) valid=0;
+        fprintf(report,"%d,%u,%u,%d,%d,%u,%d,%d,%d,%u,%d\n",i,hash,mesh_model_hash[i],cached,pm->n_models,textures,Dying_modelnums[i],Dead_modelnums[i],pm->simpler_model,submesh,triangles);
+        if(cached && hash!=mesh_model_hash[i]) valid=0;
+    }
+    fclose(report);
+    return valid;
+}
+
+int RT_AuditRobotDefinitions(const char* path)
+{
+    FILE* report=fopen(path,"wb");
+    if(!report) return 0;
+    int valid=1;
+    fprintf(report,"robot,model,guns,definition_hash,animation_hash,errors\n");
+    for(int r=0;r<N_robot_types;++r) {
+        const robot_info* ri=&Robot_info[r];
+        int errors=0;
+        uint32_t animation=2166136261u;
+        if(ri->model_num<0 || ri->model_num>=N_polygon_models || ri->model_num==Player_ship->model_num) errors++;
+        else {
+            const polymodel* pm=&Polygon_models[ri->model_num];
+            if(ri->n_guns<0 || ri->n_guns>MAX_GUNS) errors++;
+            else {
+                for(int g=0;g<ri->n_guns;++g) if(ri->gun_submodels[g]>=pm->n_models) errors++;
+                for(int g=0;g<=ri->n_guns;++g) for(int state=0;state<N_ANIM_STATES;++state) {
+                    const jointlist* list=&ri->anim_states[g][state];
+                    if(list->n_joints<0 || (list->n_joints>0 && (list->offset<0 || list->offset+list->n_joints>N_robot_joints))) {errors++;continue;}
+                    for(int j=0;j<list->n_joints;++j) {
+                        const jointpos* joint=&Robot_joints[list->offset+j];
+                        if(joint->jointnum<0 || joint->jointnum>=pm->n_models) errors++;
+                        animation=RT_AuditHashBytes(animation,joint,sizeof(*joint));
+                    }
+                }
+            }
+        }
+        fprintf(report,"%d,%d,%d,%u,%u,%d\n",r,ri->model_num,ri->n_guns,RT_AuditHashBytes(2166136261u,ri,sizeof(*ri)),animation,errors);
+        if(errors) valid=0;
+    }
+    fclose(report);
+    return valid;
+}
 
 RT_Mat4 old_poly_matrix[MAX_OBJECTS];
 
@@ -172,23 +296,6 @@ int gr_check_mode(u_int32_t mode)
 	}
 }
 
-SDL_Surface *SetVideoMode(int w, int h)
-{
-	int flags = sdl_video_flags;
-	int winw = w, winh = h;
-
-	if (flags & SDL_FULLSCREEN) {
-		int sw = GetSystemMetrics(SM_CXSCREEN);
-		int sh = GetSystemMetrics(SM_CYSCREEN);
-		if (w * sh / sw == h) { // same aspect ratio
-			flags |= SDL_NOFRAME;
-			winw = sw;
-			winh = sh;
-		}
-	}
-	return SDL_SetVideoMode(winw, winh, 32, flags);
-}
-
 int gr_set_mode(u_int32_t mode)
 {
 	unsigned int w, h;
@@ -205,7 +312,7 @@ int gr_set_mode(u_int32_t mode)
 
 	if (!gr_check_mode(mode))
 	{
-		RT_LOGF(RT_LOGSERVERITY_HIGH, "Cannot set %ix%i. Fallback to 640x480\n", w, h);
+		con_printf(CON_URGENT, "Cannot set %ix%i. Fallback to 640x480\n", w, h);
 		w = 640;
 		h = 480;
 		Game_screen_mode = mode = SM(w, h);
@@ -230,7 +337,7 @@ int gr_set_mode(u_int32_t mode)
 	}
 
 	//Set the video or resize it. The renderer handles the resize event.
-	SetVideoMode(window_w, window_h);
+	SDL_SetVideoMode(window_w, window_h, 32, sdl_video_flags);
 	RT_RasterSetViewport(0.0f, 0.0f, w, h);
 	gamefont_choose_game_font(w, h);
 
@@ -247,8 +354,7 @@ bool g3_draw_bitmap_full(vms_vector* pos, fix width, fix height, grs_bitmap* bm,
 
 	RT_Vec2 rt_dim = { f2fl(width), f2fl(height) };
 	RT_Vec3 rt_pos = RT_Vec3Fromvms_vector(pos);
-
-	RT_RaytraceBillboardColored(material_index, RT_Vec3Make(r, g, b), rt_dim, rt_pos, rt_pos, RT_RENDER_MASK_OBJECTS);
+	RT_RaytraceBillboardColored(material_index, RT_Vec3Make(r, g, b), rt_dim, rt_pos, rt_pos);
 
 	return 0;
 }
@@ -269,7 +375,7 @@ void draw_object_tmap_rod(object *obj, bitmap_index bmi, int lighted)
 	RT_Vec3 bot_p = RT_Vec3Fromvms_vector(&bot_v);
 	RT_Vec3 top_p = RT_Vec3Fromvms_vector(&top_v);
 
-	RT_RaytraceRod(bmi.index, bot_p, top_p, f2fl(obj->size), RT_RENDER_MASK_OBJECTS);
+	RT_RaytraceRod(bmi.index, bot_p, top_p, f2fl(obj->size));
 }
 
 bool g3_draw_bitmap_colorwarp(vms_vector* pos, fix width, fix height, grs_bitmap* bm,
@@ -319,11 +425,31 @@ void gr_palette_read(ubyte* pal)
 	}
 }
 
-int screen_flash_mul = 1;
+// FOV is the renderer's "fov" setting (Raytracing Options and the renderer window share it).
+// Single player and co-op only: every other multiplayer mode is standard 90.
+extern int Game_mode; // game.c
+#define RT_GM_MULTI      38 // GM_MULTI (game.h)
+#define RT_GM_MULTI_COOP 16 // GM_MULTI_COOP (game.h)
+static float RT_PilotFov(float fov)
+{
+	return (!(Game_mode & RT_GM_MULTI) || (Game_mode & RT_GM_MULTI_COOP)) ? fov : 90.0f;
+}
+
+// Flash screen multiplier (Ingame Tools > Miscellaneous). Kept in the render settings as
+// "screen_flash_mul", so it is saved with render_settings.vars and the render profile.
+static int RT_ScreenFlashMul(void)
+{
+	RT_RendererIO *io = RT_GetRendererIO();
+	int mul = 1;
+	if (io && io->config)
+		RT_ConfigReadInt(io->config, RT_StringLiteral("screen_flash_mul"), &mul);
+	return RT_CLAMP(mul, 0, 100); // 0 = no screen flash
+}
 
 void gr_palette_step_up(int r, int g, int b)
 {
 	RT_Vec4 screen_flash_color = { 0, 0, 0, 1 };
+	int screen_flash_mul = RT_ScreenFlashMul();
 
 	r = r * screen_flash_mul;
 	g = g * screen_flash_mul;
@@ -341,6 +467,8 @@ void gr_palette_step_up(int r, int g, int b)
 	io->screen_overlay_color = screen_flash_color;
 }
 
+fix rt_uv_ofs[MAX_SEGMENTS * MAX_SIDES_PER_SEGMENT][2];
+extern short render_pos[MAX_SEGMENTS];
 void RT_UpdateMaterialEdges(void)
 {
 	RT_MaterialEdge* g_rt_material_edges = RT_GetMaterialEdgesArray();
@@ -356,8 +484,12 @@ void RT_UpdateMaterialEdges(void)
 			int absolute_side_index = MAX_SIDES_PER_SEGMENT * segment_index + side_index;
 
 			RT_MaterialEdge* side_edge = &g_rt_material_edges[absolute_side_index];
-			side_edge->mat1 = sd->tmap_num;
+			// NOT: use render_pos to make not-rendered sides transparent, to support overlapping geometry ('4D') such as the D2L2 blue key tunnel
+			// causes missing light sources
+			side_edge->mat1 = /*render_pos[segment_index] == -1 ||*/ (sd->wall_num != -1 && (Walls[sd->wall_num].type == WALL_OPEN || (Walls[sd->wall_num].type == WALL_ILLUSION && (Walls[sd->wall_num].flags & WALL_ILLUSION_OFF)))) ? 32767 : sd->tmap_num;
 			side_edge->mat2 = sd->tmap_num2;
+			side_edge->u = f2fl(rt_uv_ofs[absolute_side_index][0]);
+			side_edge->v = f2fl(rt_uv_ofs[absolute_side_index][1]);
 		}
 	}
 }
@@ -366,6 +498,10 @@ void RT_UpdateMaterialIndices(void)
 {
 	uint16_t* g_rt_material_indices = RT_GetMaterialIndicesArray();
 
+	//#undef MAX_TEXTURES
+	//#undef MAX_OBJ_BITMAPS
+	//#define MAX_TEXTURES 1200
+	//#define MAX_OBJ_BITMAPS     610
 	for (int texture_index = 0; texture_index < MAX_TEXTURES; texture_index++)
 	{
 		g_rt_material_indices[texture_index] = Textures[texture_index].index;
@@ -380,6 +516,8 @@ void RT_UpdateMaterialIndices(void)
 	// use these special built in materials in other code.
 	g_rt_material_indices[RT_MATERIAL_FLAT_WHITE] = RT_MATERIAL_FLAT_WHITE;
 	g_rt_material_indices[RT_MATERIAL_EMISSIVE_WHITE] = RT_MATERIAL_EMISSIVE_WHITE;
+	g_rt_material_indices[RT_MATERIAL_BLACK] = RT_MATERIAL_BLACK;
+	g_rt_material_indices[RT_MATERIAL_ENDLEVEL_TERRAIN] = RT_MATERIAL_ENDLEVEL_TERRAIN;
 }
 
 void gr_flip(void)
@@ -404,7 +542,7 @@ int gr_toggle_fullscreen(void)
 	else
 		sdl_video_flags |= SDL_FULLSCREEN;
 
-	if (!SetVideoMode(SM_W(Game_screen_mode), SM_H(Game_screen_mode)))
+	if (!SDL_SetVideoMode(SM_W(Game_screen_mode), SM_H(Game_screen_mode), GameArg.DbgBpp, sdl_video_flags))
 	{
 		// Setting video mode went wrong
 	}
@@ -416,13 +554,13 @@ int gr_toggle_fullscreen(void)
 void gr_upoly_tmap(int nverts, int* vert) 
 {
 	//never call this, maybe log this like DXX-Retro does in arch/ogl.c?
-	RT_LOG(RT_LOGSERVERITY_HIGH, "gr_upoly_tmap: unhandled");
+	con_printf(CON_URGENT, "gr_upoly_tmap: unhandled");
 }
 
 void draw_tmap_flat(grs_bitmap* bm, int nv, g3s_point** vertlist) 
 {
 	//never call this, maybe log this like DXX-Retro does in arch/ogl.c?
-	RT_LOG(RT_LOGSERVERITY_HIGH, "draw_tmap_flat: unhandled");
+	con_printf(CON_URGENT, "draw_tmap_flat: unhandled");
 }
 
 //
@@ -506,7 +644,6 @@ int gr_init(int mode)
 
 	//Init video here, sadly it's wrong but it will be resized in gr_set_mode.
 	SDL_Surface* surf = SDL_SetVideoMode(w, h, 32, SDL_DOUBLEBUF | SDL_HWSURFACE | SDL_ANYFORMAT);
-	RT_RasterSetViewport(0.0f, 0.0f, w, h);
 	
 	SDL_EventState(SDL_IGNORE, NULL);
 	RT_RendererInitParams initParams;
@@ -526,12 +663,13 @@ int gr_init(int mode)
 
 	igInitWin32(info.window);
 	RT_RendererInit(&initParams);
+	snprintf(RT_GetRendererIO()->active_profile, sizeof(RT_GetRendererIO()->active_profile), "%s", GameCfg.RenderProfile);
 
 	float horizontal_fov;
 	RT_ConfigReadFloat(RT_GetRendererIO()->config, RT_StringLiteral("fov"), &horizontal_fov);
 	horizontal_fov = RT_CLAMP(horizontal_fov, 90.0f, 120.0f);
 	RT_ConfigWriteFloat(RT_GetRendererIO()->config, RT_StringLiteral("fov"), horizontal_fov);
-	g_cam.vfov = g_free_cam.vfov = RT_HorizontalToVerticalFov(horizontal_fov);
+	g_cam.vfov = g_free_cam.vfov = RT_HorizontalToVerticalFov(RT_PilotFov(horizontal_fov));
 
 	// Awkward place to do this, but I need to do it somewhere
 	memcpy(&g_rt_default_dynamic_light_info, &g_rt_dynamic_light_info, sizeof(g_rt_dynamic_light_info));
@@ -546,6 +684,8 @@ int gr_init(int mode)
 void RT_VertexFixToFloat_Fan(RT_TriangleBuffer *buf, int nv, g3s_point** pointlist, uint32_t texture_id, uint32_t triangle_color)
 {
 	RT_Triangle first_triangle = {0};
+	first_triangle.segment = -1;
+	first_triangle.segment_adjacent = -1;
 
 	first_triangle.pos0.x = f2fl(pointlist[0]->p3_vec.x);
 	first_triangle.pos0.y = f2fl(pointlist[0]->p3_vec.y);
@@ -559,10 +699,6 @@ void RT_VertexFixToFloat_Fan(RT_TriangleBuffer *buf, int nv, g3s_point** pointli
 	RT_ASSERT(texture_id & RT_TRIANGLE_HOLDS_MATERIAL_EDGE);
 
     first_triangle.material_edge_index = texture_id;
-
-	first_triangle.portal = false;
-	first_triangle.segment = -1;
-	first_triangle.segment_adjacent = -1;
 
 	int start_count = buf->count;
 
@@ -585,10 +721,6 @@ void RT_VertexFixToFloat_Fan(RT_TriangleBuffer *buf, int nv, g3s_point** pointli
 		triangle.uv2.y = f2fl(pointlist[point_index + 1]->p3_v);
 
         triangle.material_edge_index = texture_id;
-
-		triangle.portal = false;
-		triangle.segment = -1;
-		triangle.segment_adjacent = -1;
 		
 		//Now do the normals
 		RT_Vec3 p10 = RT_Vec3Normalize(RT_Vec3Sub(triangle.pos1, triangle.pos0));
@@ -669,11 +801,18 @@ static void RT_GetPolyData(RT_TriangleBuffer *buf,
 
 				short color = w(p + 28);
 
+#ifdef D2
+				ubyte r = ((color >> 10) & 31) * 33 / 4;
+				ubyte g = ((color >> 5) & 31) * 33 / 4;
+				ubyte b = (color & 31) * 33 / 4;
+				ubyte a = 255;
+#else
 				// NOTE(daniel): I hope the palette is initialized correctly!
 				ubyte r = gr_palette[color*3 + 0]*4;
 				ubyte g = gr_palette[color*3 + 1]*4;
 				ubyte b = gr_palette[color*3 + 2]*4;
 				ubyte a = 255;
+#endif
 
 				// RGBA!
 				uint32_t color_packed = (r << 0)|(g << 8)|(b << 16)|(a << 24);
@@ -682,8 +821,17 @@ static void RT_GetPolyData(RT_TriangleBuffer *buf,
 
 				// wow. good code.
 
-				bool should_be_emissive = false;
+				bool should_be_emissive = false, is_black = false, is_gray = false;
 
+#ifdef D2
+				is_black = r == b && r == g && r < 32;
+				is_gray = r == b && r == g && r < 144;
+				should_be_emissive = !is_gray;
+				if (should_be_emissive && !is_black)
+					for (int i = 0; i < N_polygon_models; i++)
+						if (jank_currently_loading_poly_model == Dead_modelnums[i])
+							should_be_emissive = false;
+#else
 				if (PCSharePig)
 				{
 					// pointy melee guy
@@ -722,10 +870,15 @@ static void RT_GetPolyData(RT_TriangleBuffer *buf,
 						should_be_emissive = true;
 					}
 				}
+#endif
 
 				if (should_be_emissive)
 				{
 					material_index = RT_MATERIAL_EMISSIVE_WHITE|RT_TRIANGLE_HOLDS_MATERIAL_EDGE;
+				}
+				if (is_black)
+				{
+					material_index = RT_MATERIAL_BLACK|RT_TRIANGLE_HOLDS_MATERIAL_EDGE;
 				}
 
 				RT_VertexFixToFloat_Fan(buf, nv, point_list, material_index, color_packed);
@@ -855,6 +1008,12 @@ static void RT_SaveCockpitConfig(void)
 	RT_ConfigWriteVec3(&cfg, RT_StringLiteral("back_cockpit_rotation"), g_rt_cockpit_settings.back_cockpit_rotation);
 	RT_ConfigWriteVec3(&cfg, RT_StringLiteral("back_cockpit_offset"), g_rt_cockpit_settings.back_cockpit_offset);
 	RT_ConfigWriteVec3(&cfg, RT_StringLiteral("back_cockpit_scale"), g_rt_cockpit_settings.back_cockpit_scale);
+	RT_ConfigWriteVec3(&cfg, RT_StringLiteral("front_mini_cam_offset"), g_rt_cockpit_settings.front_mini_cam_offset);
+	RT_ConfigWriteFloat(&cfg, RT_StringLiteral("front_mini_cam_fov"), g_rt_cockpit_settings.front_mini_cam_fov);
+	RT_ConfigWriteInt(&cfg, RT_StringLiteral("front_mini_cam_use_override"), g_rt_cockpit_settings.front_mini_cam_use_override ? 1 : 0);
+	RT_ConfigWriteVec3(&cfg, RT_StringLiteral("back_mini_cam_offset"), g_rt_cockpit_settings.back_mini_cam_offset);
+	RT_ConfigWriteFloat(&cfg, RT_StringLiteral("back_mini_cam_fov"), g_rt_cockpit_settings.back_mini_cam_fov);
+	RT_ConfigWriteInt(&cfg, RT_StringLiteral("back_mini_cam_use_override"), g_rt_cockpit_settings.back_mini_cam_use_override ? 1 : 0);
 	RT_SerializeConfigToFile(&cfg, "cockpit_3d.cfg");
 }
 
@@ -888,13 +1047,25 @@ void RT_InitglTFModels(void)
 	RT_Config cfg;
 	RT_InitializeConfig(&cfg, &g_thread_arena);
 	if (RT_DeserializeConfigFromFile(&cfg, "cockpit_3d.cfg")) {
+		int front_mini_cam_use_override = g_rt_cockpit_settings.front_mini_cam_use_override ? 1 : 0;
+		int back_mini_cam_use_override = g_rt_cockpit_settings.back_mini_cam_use_override ? 1 : 0;
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("front_cockpit_rotation"), &g_rt_cockpit_settings.front_cockpit_rotation);
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("front_cockpit_offset"), &g_rt_cockpit_settings.front_cockpit_offset);
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("front_cockpit_scale"), &g_rt_cockpit_settings.front_cockpit_scale);
+		RT_ConfigReadVec3(&cfg, RT_StringLiteral("front_mini_cam_offset"), &g_rt_cockpit_settings.front_mini_cam_offset);
+		RT_ConfigReadFloat(&cfg, RT_StringLiteral("front_mini_cam_fov"), &g_rt_cockpit_settings.front_mini_cam_fov);
+		RT_ConfigReadInt(&cfg, RT_StringLiteral("front_mini_cam_use_override"), &front_mini_cam_use_override);
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("back_cockpit_rotation"), &g_rt_cockpit_settings.back_cockpit_rotation);
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("back_cockpit_offset"), &g_rt_cockpit_settings.back_cockpit_offset);
 		RT_ConfigReadVec3(&cfg, RT_StringLiteral("back_cockpit_scale"), &g_rt_cockpit_settings.back_cockpit_scale);
+		RT_ConfigReadVec3(&cfg, RT_StringLiteral("back_mini_cam_offset"), &g_rt_cockpit_settings.back_mini_cam_offset);
+		RT_ConfigReadFloat(&cfg, RT_StringLiteral("back_mini_cam_fov"), &g_rt_cockpit_settings.back_mini_cam_fov);
+		RT_ConfigReadInt(&cfg, RT_StringLiteral("back_mini_cam_use_override"), &back_mini_cam_use_override);
+		g_rt_cockpit_settings.front_mini_cam_use_override = front_mini_cam_use_override != 0;
+		g_rt_cockpit_settings.back_mini_cam_use_override = back_mini_cam_use_override != 0;
 	} else {
+		// Persist the approved defaults on first launch so the file is ready for
+		// users to inspect or customize without opening the developer controls.
 		RT_SaveCockpitConfig();
 	}
 }
@@ -960,6 +1131,8 @@ RT_ResourceHandle RT_InitSubPolyModel(g3s_point* interp_point_list, void* model_
 		View_matrix   = vmd_identity_matrix;
 
 		RT_GetPolyData(&triangles, interp_point_list, model_ptr, anim_angles, first_texture);
+		last_sub_hash=RT_AuditTriangleHash(&triangles);
+		last_sub_count=triangles.count;
 
 		if (triangles.count > 0) 
 		{
@@ -974,18 +1147,40 @@ RT_ResourceHandle RT_InitSubPolyModel(g3s_point* interp_point_list, void* model_
 	return result;
 }
 
+void RT_ReleasePolyModel(int pm_index)
+{
+	polymodel *pm = &Polygon_models[pm_index];
+	// Release before the CPU model slot is overwritten. A replacement may
+	// have fewer submodels, so clear every cached submodel slot.
+	for (size_t i = 0; i < MAX_SUBMODELS; i++)
+		if (RT_RESOURCE_HANDLE_VALID(pm->submodel[i])) {
+			RT_ReleaseMesh(pm->submodel[i]);
+			pm->submodel[i] = RT_RESOURCE_HANDLE_NULL;
+		}
+	if (RT_RESOURCE_HANDLE_VALID(mesh_handles[pm_index]))
+		RT_ReleaseMesh(mesh_handles[pm_index]);
+	mesh_handles[pm_index] = RT_RESOURCE_HANDLE_NULL;
+	mesh_model_hash[pm_index]=0;
+	memset(mesh_sub_hash[pm_index],0,sizeof(mesh_sub_hash[pm_index]));
+	memset(mesh_sub_count[pm_index],0,sizeof(mesh_sub_count[pm_index]));
+}
+
 void RT_InitPolyModelAndSubModels(int pm_index)
 {
 	polymodel *pm = &Polygon_models[pm_index];
+	RT_ReleasePolyModel(pm_index);
 
 	// TODO(daniel): Figure out something better
 	jank_currently_loading_poly_model = pm_index;
 
 	RT_InitBasePolyModel(pm_index, robot_points, pm->model_data, NULL, pm->first_texture);
+    mesh_model_hash[pm_index]=RT_PolyModelHash(pm);
 	for (size_t i = 0; i < pm->n_models; i++)
 	{
 		int t_ModelPtr = pm->submodel_ptrs[i];
 		pm->submodel[i] = RT_InitSubPolyModel(robot_points, pm->model_data + t_ModelPtr, NULL, pm->first_texture);
+		mesh_sub_hash[pm_index][i]=last_sub_hash;
+		mesh_sub_count[pm_index][i]=last_sub_count;
 	}
 
 	// TODO(daniel): Figure out something better
@@ -1051,7 +1246,6 @@ void RT_DrawPolyModel(const int meshnumber, const int signature, ubyte object_ty
 			.mesh_handle = handle,
 			.transform   = &mat,
 			.color       = 0xFFFFFFFF,
-			.instance_mask = RT_RENDER_MASK_OBJECTS,
 		};
 		RT_RaytraceMeshEx(&params);
 	}
@@ -1066,7 +1260,7 @@ void RT_DrawSubPolyModel(RT_ResourceHandle submodel, const RT_Mat4* const submod
 		if (grd_curcanv->cv_fade_level < GR_FADE_OFF)
 		{
 			component = 0.0f;	// cloaked ships should have black materials
-			alpha = 1.0f - (float)grd_curcanv->cv_fade_level / ((float)GR_FADE_LEVELS - 1.0f);
+			alpha = 1.0f - (float)grd_curcanv->cv_fade_level / ((float)GR_FADE_LEVELS - 1.0f) + 0.5f; // 0.5f hack for common.hlsl adjusted distribution
 		}
 
 		RT_Vec4 color = { component, component, component, alpha };
@@ -1076,9 +1270,7 @@ void RT_DrawSubPolyModel(RT_ResourceHandle submodel, const RT_Mat4* const submod
 			.key = key,
 			.mesh_handle = submodel,
 			.transform = submodel_transform,
-			.prev_transform = submodel_transform,
 			.color = RT_PackRGBA(color),
-			.instance_mask = RT_RENDER_MASK_OBJECTS,
 			.material_override = material_override
 		};
 		RT_RaytraceMeshEx(&params);
@@ -1160,7 +1352,67 @@ void RT_DrawPolyModelTree(const int meshnumber, const int signature, ubyte objec
     RT_DrawPolySubModelTree(model, anim_angles, 0, signature, combined_matrix, material_override);
 }
 
+int RT_RenderAllRobotStates(void)
+{
+    FILE* report=fopen("vr-robot-render-states.csv","wb");
+    if(!report) return 0;
+    fprintf(report,"robot,state,variant,model,gun,x,y,z\n");
+    // Load every model's material instead of only those visible at a level start.
+    for(int m=0;m<N_polygon_models;++m) for(int t=0;t<Polygon_models[m].n_textures;++t) {
+        int bitmap=ObjBitmaps[ObjBitmapPtrs[Polygon_models[m].first_texture+t]].index;
+        g_rt_materials[bitmap].texture_load_state_next=RT_MaterialTextureLoadState_Loaded;
+    }
+    RT_SyncMaterialStates();
+    const int savedFade=grd_curcanv->cv_fade_level;
+    grd_curcanv->cv_fade_level=GR_FADE_OFF;
+    for(int r=0;r<N_robot_types;++r) {
+        const robot_info* ri=&Robot_info[r];
+        int variants[4]={ri->model_num,Dying_modelnums[ri->model_num],Dead_modelnums[ri->model_num],Polygon_models[ri->model_num].simpler_model-1};
+        for(int variant=0;variant<4;++variant) {
+            int model=variants[variant]; if(model<0) continue;
+            for(int state=0;state<(variant ? 1 : N_ANIM_STATES);++state) {
+                object bot={0};bot.type=OBJ_ROBOT;bot.id=r;bot.render_type=RT_POLYOBJ;
+                bot.orient=vmd_identity_matrix;
+                if(!variant) for(int g=0;g<=ri->n_guns;++g) {
+                    const jointlist* list=&ri->anim_states[g][state];
+                    for(int j=0;j<list->n_joints;++j) {
+                        const jointpos* joint=&Robot_joints[list->offset+j];
+                        bot.rtype.pobj_info.anim_angles[joint->jointnum]=joint->angles;
+                    }
+                }
+                int guns=variant ? 0 : ri->n_guns;
+                for(int g=0;g<(guns ? guns : 1);++g) {
+                    vms_vector muzzle={0};if(guns) calc_gun_point(&muzzle,&bot,g);
+                    fprintf(report,"%d,%d,%d,%d,%d,%d,%d,%d\n",r,state,variant,model,guns ? g : -1,muzzle.x,muzzle.y,muzzle.z);
+                }
+                float radius=RT_MAX(1.0f,f2fl(Polygon_models[model].rad)*RT_VRObjectScale());
+                RT_Camera camera={0};camera.position.z=-3.5f*radius;
+                camera.forward.z=1;camera.right.x=1;camera.up.y=1;camera.vfov=60;
+                camera.near_plane=0.001f;camera.far_plane=10000;
+                RT_SceneSettings scene={0};scene.camera=&camera;scene.render_segment=-1;
+                RT_BeginFrame();RT_StartImGuiFrame();
+                RT_GetRendererIO()->scene_transition=true;
+                RT_BeginScene(&scene);
+                RT_UpdateMaterialEdges();RT_UpdateMaterialIndices();
+                RT_RaytraceSubmitLight(RT_MakeSphericalLight(RT_Vec3Make(10,10,10),RT_Vec3Make(-radius,radius,-2*radius),0.2f*radius));
+                RT_RaytraceSubmitLight(RT_MakeSphericalLight(RT_Vec3Make(4,5,7),RT_Vec3Make(radius,-radius,-radius),0.2f*radius));
+                RT_DrawPolyModelTree(model,1,OBJ_ROBOT,&bot.pos,&bot.orient,bot.rtype.pobj_info.anim_angles,0);
+                RT_EndScene();
+                if(!variant && state==0) {
+                    char image[80];snprintf(image,sizeof(image),"vr-robot-%02d.png",r);
+                    RT_QueueScreenshot(image);
+                }
+                RT_EndImguiFrame();RT_EndFrame();gr_flip();
+            }
+        }
+    }
+    grd_curcanv->cv_fade_level=savedFade;
+    fclose(report);
+    return 1;
+}
+
 void RT_DrawGLTF(const RT_GLTFNode* node, RT_Mat4 transform, RT_Mat4 prev_transform)
+
 {
 	RT_DrawGLTFMasked(node, transform, prev_transform, RT_RENDER_MASK_OBJECTS);
 }
@@ -1176,7 +1428,7 @@ void RT_DrawGLTFMasked(const RT_GLTFNode* node, RT_Mat4 transform, RT_Mat4 prev_
 	if (node->model)
 	{
 		RT_GLTFModel* model = node->model;
-		RT_RaytraceMesh(model->handle, &transform, &prev_transform, instance_mask);
+		RT_RaytraceMeshMasked(model->handle, &transform, &prev_transform, instance_mask);
 	}
 
 	for (size_t i = 0; i < node->children_count; i++)
@@ -1189,7 +1441,7 @@ void RT_DrawGLTFMasked(const RT_GLTFNode* node, RT_Mat4 transform, RT_Mat4 prev_
 void RT_EnableFreeCam()
 {
 	g_rt_free_cam_info.g_free_cam_enabled = true;
-	g_rt_free_cam_info.g_old_cockpit = PlayerCfg.CockpitMode[1];
+	g_rt_free_cam_info.g_old_cockpit = PlayerCfg.CurrentCockpitMode;
 
 	g_rt_free_cam_info.g_free_cam_obj = obj_create(OBJ_CAMERA, 0,
 		ConsoleObject->segnum, &ConsoleObject->pos, &ConsoleObject->orient, 0,
@@ -1206,7 +1458,7 @@ void RT_EnableFreeCam()
 
 	PlayerCfg.HudMode = 3; // NO HUD mode
 	select_cockpit(CM_FULL_SCREEN);
-	PlayerCfg.CockpitMode[0] = CM_FULL_SCREEN;
+	PlayerCfg.PreferredCockpitMode = CM_FULL_SCREEN;
 }
 
 void RT_DisableFreeCam()
@@ -1219,14 +1471,18 @@ void RT_DisableFreeCam()
 
 	PlayerCfg.HudMode = 0; // Standard HUD mode
 	select_cockpit(g_rt_free_cam_info.g_old_cockpit);
-	PlayerCfg.CockpitMode[0] = g_rt_free_cam_info.g_old_cockpit;
+	PlayerCfg.PreferredCockpitMode = g_rt_free_cam_info.g_old_cockpit;
 
 	obj_delete(g_rt_free_cam_info.g_free_cam_obj);
 }
 
 void RT_ResetLightEmission()
 {
+#ifdef D2
+	int lightTexture = Piggy_hamfile_version < 3 ? 719 : 910;
+#else
 	int lightTexture = PCSharePig ? 774 : 997;
+#endif
 	RT_Material* material = &g_rt_materials[lightTexture];
 	material->emissive_strength = 3.5f;
 	RT_UpdateMaterial(lightTexture, material);
@@ -1247,7 +1503,12 @@ static void RT_DoDynamicLightEditorMenus(void)
 
 		if (igButton("Save Settings", (ImVec2){0, 0}))
 		{
+			igOpenPopup_Str("SaveDynamicLightsTo", 0);
+		}
+		if (RT_LightsSaveToProfilePopup("SaveDynamicLightsTo"))
+		{
 			RT_SaveDynamicLightSettings();
+			RT_SetLightsSaveTarget(NULL);
 		}
 
 		igSameLine(0.0f, -1.0f);
@@ -1270,7 +1531,7 @@ static void RT_DoDynamicLightEditorMenus(void)
 		for (size_t i = 0; i < RT_LIGHT_ADJUST_ARRAY_SIZE; i++)
 		{
 			RT_WeaponLightAdjusts* adj = &rt_light_adjusts[i];
-			if (igTreeNode_Str(adj->weapon_name))
+			if (adj->weapon_name && igTreeNode_Str(adj->weapon_name))
 			{
 				igSliderFloat("Brightness", &adj->brightMul, 0, 100.f, "%.3f", 0);
 				igSliderFloat("Radius", &adj->radiusMul, 0, 10.f, "%.3f", 0);
@@ -1314,7 +1575,7 @@ static RT_String RT_FormatString(RT_Arena *arena, const char *fmt, ...)
 	va_list args;
 	va_start(args, fmt);
 
-	const char *formatted = RT_ArenaPrintF(arena, fmt, args);
+	const char *formatted = RT_ArenaPrintFV(arena, fmt, args);
 
 	va_end(args);
 
@@ -1338,7 +1599,7 @@ void RT_LoadDynamicLightSettings(void)
 		RT_Config *cfg = RT_ArenaAllocStruct(&g_thread_arena, RT_Config);
 		RT_InitializeConfig(cfg, &g_thread_arena);
 
-		if (RT_DeserializeConfigFromFile(cfg, "lights/dynamic_lights.vars"))
+		if (RT_DeserializeConfigFromFile(cfg, RT_LightsLoadPath(&g_thread_arena, "dynamic_lights.vars")))
 		{
 			RT_ConfigReadInt(cfg, RT_StringLiteral("weapon_flare_lights"), &info->weaponFlareLights);
 			RT_ConfigReadFloat(cfg, RT_StringLiteral("weapon_brightness"), &info->weaponBrightMod);
@@ -1347,6 +1608,8 @@ void RT_LoadDynamicLightSettings(void)
 			for (size_t i = 0; i < RT_LIGHT_ADJUST_ARRAY_SIZE; i++)
 			{
 				RT_WeaponLightAdjusts *adj = &rt_light_adjusts[i];
+				if (!adj->weapon_name)
+					continue;
 
 				RT_ConfigReadFloat(cfg, RT_FormatString(&g_thread_arena, "%s_brightness", adj->weapon_name), &adj->brightMul);
 				RT_ConfigReadFloat(cfg, RT_FormatString(&g_thread_arena, "%s_radius", adj->weapon_name), &adj->radiusMul);
@@ -1397,6 +1660,8 @@ void RT_SaveDynamicLightSettings(void)
 		for (size_t i = 0; i < RT_LIGHT_ADJUST_ARRAY_SIZE; i++)
 		{
 			RT_WeaponLightAdjusts *adj = &rt_light_adjusts[i];
+			if (!adj->weapon_name)
+				continue;
 
 			RT_ConfigWriteFloat(cfg, RT_FormatString(&g_thread_arena, "%s_brightness", adj->weapon_name), adj->brightMul);
 			RT_ConfigWriteFloat(cfg, RT_FormatString(&g_thread_arena, "%s_radius", adj->weapon_name), adj->radiusMul);
@@ -1411,7 +1676,7 @@ void RT_SaveDynamicLightSettings(void)
 		RT_ConfigWriteFloat(cfg, RT_StringLiteral("muzzle_brightness"), info->muzzleBrightMod);
 		RT_ConfigWriteFloat(cfg, RT_StringLiteral("muzzle_radius"), info->muzzleRadiusMod);
 
-		if (!RT_SerializeConfigToFile(cfg, "lights/dynamic_lights.vars"))
+		if (!RT_SerializeConfigToFile(cfg, RT_LightsSavePath(&g_thread_arena, "dynamic_lights.vars")))
 		{
 			success = false;
 		}
@@ -1434,6 +1699,26 @@ void RT_ResetDynamicLightSettings(void)
 	RT_SetSettingsNotification(&g_dynamic_lights_notification, "Reset dynamic light settings", (ImVec4){0.5f, 0.7f, 1.0f, 1.0f});
 }
 
+// Switches to a render profile's lights (lights/<profile>/, else the shared lights/ files):
+// level lights, headlights and dynamic lights are reset to defaults and reloaded, so nothing
+// from the previous profile carries over.
+void RT_SetLightsProfile(const char *render_profile)
+{
+	char before[64];
+	snprintf(before, sizeof(before), "%s", RT_LightsProfile());
+	RT_SetLightsProfileName(render_profile);
+	if (!strcmp(before, RT_LightsProfile()))
+		return;
+
+	RT_ResetLightSettings();
+	RT_LoadLightSettings();
+	RT_ResetHeadLightSettings();
+	RT_LoadHeadLightSettings();
+	RT_ResetDynamicLightSettings();
+	RT_LoadDynamicLightSettings();
+	con_printf(CON_NORMAL, "Lights profile: %s\n", RT_LightsProfile()[0] ? RT_LightsProfile() : "shared");
+}
+
 void RT_StartImGuiFrame(void)
 {
     if(GameArg.SysOpenVR) igGetIO()->ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
@@ -1444,13 +1729,33 @@ void RT_StartImGuiFrame(void)
     }
 	igNewFrame();
 
+	// A profile loaded from the renderer's Load preset becomes the game's Render Profile (and its lights).
+	{
+		RT_RendererIO *rio = RT_GetRendererIO();
+		if (rio->active_profile[0] && d_stricmp(rio->active_profile, GameCfg.RenderProfile))
+		{
+			snprintf(GameCfg.RenderProfile, sizeof(GameCfg.RenderProfile), "%s", rio->active_profile);
+			RT_SetLightsProfile(GameCfg.RenderProfile);
+			RT_ApplyGameLightKeys(rio->config);
+		}
+		// First frame: take the light levels saved in render_settings.vars (after the light files and
+		// defaults have loaded); from then on keep the game_* keys current, so any save carries them.
+		static bool game_light_keys_applied = false;
+		if (!game_light_keys_applied)
+		{
+			RT_ApplyGameLightKeys(rio->config);
+			game_light_keys_applied = true;
+		}
+		RT_StoreGameLightKeys(rio->config);
+	}
+
 	// NOTE(Justin): It is times like these you realize that you are under a lot of time pressure
 	// and write code like this. There is definitely a quite simple mathematical way to solve this, but whatever.
 	bool value_changed = false;
 	float horizontal_fov;
 	RT_ConfigReadFloat(RT_GetRendererIO()->config, RT_StringLiteral("fov"), &horizontal_fov);
 	horizontal_fov = RT_CLAMP(horizontal_fov, 90.0f, 120.0f);
-	float fov = RT_HorizontalToVerticalFov(horizontal_fov);
+	float fov = RT_HorizontalToVerticalFov(RT_PilotFov(horizontal_fov));
 	float fov_delta = fov - g_cam.vfov;
 	if (fov_delta != 0.0)
 	{
@@ -1477,9 +1782,40 @@ void RT_StartImGuiFrame(void)
 			value_changed |= igDragFloat3("Front View Rotation", &g_rt_cockpit_settings.front_cockpit_rotation, 0.001f, -RT_PI32, +RT_PI32, "%.3f", ImGuiTreeNodeFlags_None);
 			value_changed |= igDragFloat3("Front View Offset", &g_rt_cockpit_settings.front_cockpit_offset, 0.001f, -10.0, 10.0, "%.3f", ImGuiTreeNodeFlags_None);
 			value_changed |= igDragFloat3("Front View Scale", &g_rt_cockpit_settings.front_cockpit_scale, 0.001f, -10.0, 10.0, "%.3f", ImGuiTreeNodeFlags_None);
-			value_changed |= igDragFloat3("Rear View Rotation", &g_rt_cockpit_settings.back_cockpit_rotation, 0.001f, -RT_PI32, +RT_PI32, "%.3f", ImGuiTreeNodeFlags_None);		
+
+			/* Additional per-axis sliders for finer tuning (useful for centering mini cockpit cameras) */
+			igSeparator();
+			igText("Front View - Fine Adjust");
+			value_changed |= igSliderFloat("Front Offset X", &g_rt_cockpit_settings.front_cockpit_offset.x, -5.0f, 5.0f, "%.4f", 0);
+			value_changed |= igSliderFloat("Front Offset Y", &g_rt_cockpit_settings.front_cockpit_offset.y, -5.0f, 5.0f, "%.4f", 0);
+			value_changed |= igSliderFloat("Front Offset Z", &g_rt_cockpit_settings.front_cockpit_offset.z, -10.0f, 0.0f, "%.4f", 0);
+			value_changed |= igSliderFloat("Front Scale X", &g_rt_cockpit_settings.front_cockpit_scale.x, 0.1f, 3.0f, "%.4f", 0);
+			value_changed |= igSliderFloat("Front Scale Y", &g_rt_cockpit_settings.front_cockpit_scale.y, 0.1f, 3.0f, "%.4f", 0);
+
+			value_changed |= igDragFloat3("Rear View Rotation", &g_rt_cockpit_settings.back_cockpit_rotation, 0.001f, -RT_PI32, +RT_PI32, "%.3f", ImGuiTreeNodeFlags_None);
 			value_changed |= igDragFloat3("Rear View Offset", &g_rt_cockpit_settings.back_cockpit_offset, 0.001f, -10.0, 10.0, "%.3f", ImGuiTreeNodeFlags_None);
 			value_changed |= igDragFloat3("Rear View Scale", &g_rt_cockpit_settings.back_cockpit_scale, 0.001f, -10.0, 10.0, "%.3f", ImGuiTreeNodeFlags_None);
+
+			igSeparator();
+			igText("Rear View - Fine Adjust");
+		value_changed |= igSliderFloat("Rear Offset X", &g_rt_cockpit_settings.back_cockpit_offset.x, -5.0f, 5.0f, "%.4f", 0);
+		value_changed |= igSliderFloat("Rear Offset Y", &g_rt_cockpit_settings.back_cockpit_offset.y, -5.0f, 5.0f, "%.4f", 0);
+		value_changed |= igSliderFloat("Rear Offset Z", &g_rt_cockpit_settings.back_cockpit_offset.z, -10.0f, 0.0f, "%.4f", 0);
+		value_changed |= igSliderFloat("Rear Scale X", &g_rt_cockpit_settings.back_cockpit_scale.x, 0.1f, 3.0f, "%.4f", 0);
+		value_changed |= igSliderFloat("Rear Scale Y", &g_rt_cockpit_settings.back_cockpit_scale.y, 0.1f, 3.0f, "%.4f", 0);
+
+		igSeparator();
+		igText("Mini Window Camera Adjust");
+		value_changed |= igDragFloat3("Front Mini Offset", &g_rt_cockpit_settings.front_mini_cam_offset, 0.01f, -2.0f, 2.0f, "%.4f", ImGuiTreeNodeFlags_None);
+		value_changed |= igCheckbox("Front Mini FOV Override", &g_rt_cockpit_settings.front_mini_cam_use_override);
+		if (!g_rt_cockpit_settings.front_mini_cam_use_override) { igBeginDisabled(true); }
+		value_changed |= igSliderFloat("Front Mini FOV", &g_rt_cockpit_settings.front_mini_cam_fov, 0.0f, 120.0f, "%.2f", 0);
+		if (!g_rt_cockpit_settings.front_mini_cam_use_override) { igEndDisabled(); }
+		value_changed |= igDragFloat3("Back Mini Offset", &g_rt_cockpit_settings.back_mini_cam_offset, 0.01f, -2.0f, 2.0f, "%.4f", ImGuiTreeNodeFlags_None);
+		value_changed |= igCheckbox("Back Mini FOV Override", &g_rt_cockpit_settings.back_mini_cam_use_override);
+		if (!g_rt_cockpit_settings.back_mini_cam_use_override) { igBeginDisabled(true); }
+		value_changed |= igSliderFloat("Back Mini FOV", &g_rt_cockpit_settings.back_mini_cam_fov, 0.0f, 120.0f, "%.2f", 0);
+		if (!g_rt_cockpit_settings.back_mini_cam_use_override) { igEndDisabled(); }
 
 			igPopID();
 		} igEnd();
@@ -1500,7 +1836,15 @@ void RT_StartImGuiFrame(void)
 				igPushID_Str("Miscellaneous");
 				igIndent(0);
 
-				igSliderInt("Flash screen multiplier", &screen_flash_mul, 1, 100, "%d", 0);
+				int screen_flash_mul = RT_ScreenFlashMul();
+				if (igSliderInt("Flash screen multiplier", &screen_flash_mul, 0, 100, "%d", 0))
+					RT_ConfigWriteInt(RT_GetRendererIO()->config, RT_StringLiteral("screen_flash_mul"), screen_flash_mul);
+				if (igIsItemDeactivatedAfterEdit()) // saved to the current settings and the active profile
+				{
+					RT_SerializeConfigToFile(RT_GetRendererIO()->config, "render_settings.vars");
+					if (GameCfg.RenderProfile[0])
+						RT_SerializeConfigToFile(RT_GetRendererIO()->config, RT_ArenaPrintF(&g_thread_arena, "assets/render_presets/%s", GameCfg.RenderProfile));
+				}
 
 				igPopID();
 				igUnindent(0);

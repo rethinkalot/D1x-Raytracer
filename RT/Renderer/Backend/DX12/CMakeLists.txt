@@ -1,4 +1,4 @@
-# CMakeList.txt : Cmake project for the DirectX12DLL
+﻿# CMakeList.txt : Cmake project for the DirectX12DLL
 cmake_minimum_required (VERSION 3.8)
 
 if (MSVC)
@@ -38,7 +38,6 @@ set (Renderer_HEADER
 "CGLTF/cgltf.h"
 "src/DescriptorArena.hpp"
 "src/mikktspace.h"
-"DirectXTK12/src/DDSc.h"
 "src/FSR2.h")
 
 #I hate cmake for not allowing me to link interface libs. Ah well, now we do this indirection!
@@ -123,7 +122,6 @@ target_include_directories(Renderer PUBLIC
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/cimgui
-    ${CMAKE_CURRENT_SOURCE_DIR}/DirectXTK12/src
     ${CMAKE_CURRENT_SOURCE_DIR}/FSR3/include
 )
 target_include_directories(
@@ -152,15 +150,16 @@ add_custom_command(TARGET Renderer POST_BUILD
         $<TARGET_FILE_DIR:Renderer>)
 
 add_custom_command(TARGET Renderer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/FSR3/bin/x64/amd_fidelityfx_dx12.dll"
-        $<TARGET_FILE_DIR:Renderer>)
-
-add_custom_command(TARGET Renderer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
         "${CMAKE_CURRENT_SOURCE_DIR}/DXC/bin/x64/dxil.dll"
         $<TARGET_FILE_DIR:Renderer>)
 
+add_custom_command(TARGET Renderer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/FSR3/bin/x64/amd_fidelityfx_dx12.dll"
+        $<TARGET_FILE_DIR:Renderer>)
+
+if (false)
 add_executable(Showcase_Renderer
 "src/main.cpp")
 
@@ -170,6 +169,7 @@ Renderer)
 set_target_properties ( Showcase_Renderer PROPERTIES
 	RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:descent1>
 )
+endif()
 
 #copies over external assets if they are changed.
 add_subdirectory("assets")

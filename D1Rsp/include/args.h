@@ -44,16 +44,16 @@ typedef struct Arg
 	int SysUseNiceFPS;
 	int SysMaxFPS;
 	char *SysHogDir;
+	char *SysTextureDir;
 	int SysNoHogDir;
 	int SysUsePlayersDir;
 	int SysLowMem;
 	char *SysPilot;
 	int SysWindow;
-	int SysOpenVR;
-    int SysVRLevelTest;
 	int SysNoBorders;
 	int SysAutoDemo;
 	int SysNoTitles;
+	int SysOpenVR;      // -OpenVR: render to a SteamVR headset
 	int CtlNoCursor;
 	int CtlNoMouse;
 	int CtlNoJoystick;
@@ -69,11 +69,14 @@ typedef struct Arg
 	const char *MplUdpHostAddr;
 	int MplUdpHostPort;
 	int MplUdpMyPort;
+	int MplUdpGamePort;
+	int MplSlikenetNoLink;
 #ifdef USE_TRACKER
 	const char *MplTrackerAddr;
 	int MplTrackerPort;
 #endif
 	int DbgVerbose;
+	int DbgVerboseGiven;	// -verbose: event, input and window diagnostics
 	int DbgSafelog;
 	int DbgNoRun;
 	int DbgRenderStats;
@@ -95,6 +98,11 @@ typedef struct Arg
 	int DbgSdlASyncBlit;
 #endif
 	int LogNetTraffic; 
+	int GameLogTimeStamp;
+	int GameLogSplit;
+	int DemoLog;
+	int MemLogTimeStamp;
+	int MemLogSplit;
 } __pack__ Arg;
 
 extern struct Arg GameArg;

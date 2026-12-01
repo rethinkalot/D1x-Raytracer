@@ -53,6 +53,7 @@ typedef struct Arg
 	int SysNoBorders;
 	int SysAutoDemo;
 	int SysNoTitles;
+	int SysOpenVR;      // -OpenVR: render to a SteamVR headset
 	int CtlNoCursor;
 	int CtlNoMouse;
 	int CtlNoJoystick;

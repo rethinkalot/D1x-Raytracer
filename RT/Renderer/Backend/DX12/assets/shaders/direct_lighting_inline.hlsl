@@ -7,7 +7,7 @@
 
 void DirectLightingAtPixel(int2 pixel_pos)
 {
-    if (any(pixel_pos >= g_global_cb.render_dim)) return;
+	if (any(pixel_pos >= g_global_cb.render_dim)) return;
 	// ----------------------------------------------------------------------------
 	// Fetch geometry data from G-buffers
 
@@ -35,19 +35,21 @@ void DirectLightingAtPixel(int2 pixel_pos)
 
 	DirectLightingOutput direct_lighting_output = (DirectLightingOutput)0;
 	CalculateDirectLightingAtSurface(geo, direct_lighting_output, pixel_pos, false);
-    // The fast VR profile omits indirect bounces. Restore authored mine light
-    // gradients only for original bitmap walls; keep ray-traced direct light.
+    // Retain the mine's authored base illumination in VR. Some missions have
+    // few physical light fixtures: one bounced ray cannot reconstruct their
+    // baked lighting. This floor preserves those gradients without more rays,
+    // and applies equally to original and upscaled wall textures.
     if ((g_global_cb.debug_flags & 0x80000000u) &&
         !(g_global_cb.debug_flags & GlobalDebugFlags_DisableVRStockFill) &&
-        !tweak.enable_pathtracing && !g_global_cb.external &&
-        (geo.instance_data.instance_mask & RT_RENDER_MASK_LEVELGEOMETRY) &&
-        (g_materials[geo.material_index].flags & RT_MaterialFlag_OriginalBitmap)) {
+        !g_global_cb.external && HasHitGeometry(geo.vis_prim) &&
+        (geo.instance_data.instance_mask & RT_RENDER_MASK_LEVELGEOMETRY)) {
         uint packed=geo.hit_triangle.baked_lighting;
         float3 vertex_light=float3(packed & 1023u,(packed >> 10) & 1023u,(packed >> 20) & 1023u)/1023.0;
         float3 weights=float3(1.0-geo.vis_bary.x-geo.vis_bary.y,geo.vis_bary.xy);
         float fill=0.35*saturate(dot(vertex_light,weights));
         direct_lighting_output.direct_lighting=max(direct_lighting_output.direct_lighting,fill.xxx);
     }
+
 
 
 	if (tweak.svgf_enabled)
@@ -58,15 +60,21 @@ void DirectLightingAtPixel(int2 pixel_pos)
 	// ----------------------------------------------------------------------------
 	// Write the diffuse, specular, and emissive lighting to their respective buffers
 
-	img_spec[pixel_pos] = float4(direct_lighting_output.direct_specular, 0) * tweak.direct_specular_amount;
+	img_spec[pixel_pos] = float4(direct_lighting_output.direct_specular, 0);
 	img_diff[pixel_pos] = float4(direct_lighting_output.direct_lighting, 0);
 	img_emissive[pixel_pos] = float4(direct_lighting_output.emissive_lighting, 0);
 }
 
 [numthreads(DIRECT_GROUP_X, DIRECT_GROUP_Y, 1)]
-void DirectLightingInline(COMPUTE_ARGS) { DirectLightingAtPixel(pixel_pos); }
+void DirectLightingInline(COMPUTE_ARGS)
+{
+    DirectLightingAtPixel(pixel_pos);
+}
 
 [numthreads(GROUP_X, GROUP_Y, 1)]
-void DirectLightingInlineReference(COMPUTE_ARGS) { DirectLightingAtPixel(pixel_pos); }
+void DirectLightingInlineReference(COMPUTE_ARGS)
+{
+    DirectLightingAtPixel(pixel_pos);
+}
 
 #endif /* DIRECT_LIGHTING_INLINE_HLSL */

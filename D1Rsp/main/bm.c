@@ -28,6 +28,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "bm.h"
 #include "u_mem.h"
 #include "dxxerror.h"
+#include "logger.h"
 #include "object.h"
 #include "vclip.h"
 #include "effects.h"
@@ -44,12 +45,16 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "aistruct.h"
 #include "robot.h"
 #include "weapon.h"
+#include "customsnd.h"
+#include "gauss.h"
 #include "gauges.h"
 #include "player.h"
 #include "fuelcen.h"
 #include "endlevel.h"
 #include "cntrlcen.h"
 #include "rle.h"
+#include "xmodel.h"
+#include "config.h"
 
 #ifdef EDITOR
 #include "editor/texpage.h"
@@ -60,6 +65,8 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "Core/Arena.h"
 #include "dx12.h"
 #include "RTmaterials.h"
+#include "RTgr.h"
+#include "Game/Lights.h"
 #endif
 
 ubyte Sounds[MAX_SOUNDS];
@@ -204,6 +211,11 @@ int gamedata_init()
     RT_RaytraceSetSkyColors((RT_Vec3){ 0.0f,0.0f,0.000f }, (RT_Vec3){ 0.0f,0.0f,0.000f });
 #endif
 
+#ifdef OGL
+	if (GameCfg.UseCustomModels)
+		xmodel_load_all();
+#endif
+	
 	return 0;
 }
 
@@ -283,7 +295,7 @@ void properties_read_cmp(PHYSFS_file * fp)
 
 	exit_modelnum = PHYSFSX_readInt(fp);	
 	destroyed_exit_modelnum = PHYSFSX_readInt(fp);
-    
+
         #ifdef EDITOR
         //Hardcoded flags
         TextureMetals = 156;

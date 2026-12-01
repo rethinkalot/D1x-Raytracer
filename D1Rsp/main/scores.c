@@ -23,6 +23,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include <ctype.h>
 
 #include "scores.h"
+#include "dxxerror.h"
 #include "pstypes.h"
 #include "window.h"
 #include "gr.h"
@@ -380,7 +381,7 @@ int scores_handler(window *wind, d_event *event, scores_menu *menu)
 			break;
 
 		case EVENT_IDLE:
-			timer_delay2(50);
+			menu_frame_delay();
 			break;
 
 		case EVENT_WINDOW_DRAW:

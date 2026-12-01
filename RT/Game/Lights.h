@@ -46,6 +46,8 @@ void RT_InitLightStuff(void);
 void RT_ResetLightSettings(void);
 // Returns g_light_definition index if light, otherwise -1.
 int RT_IsLight(int tmap);
+// Re-reads the light textures' bitmap indices (call when a level's bitmaps change).
+void RT_CacheLightBitmaps(void);
 RT_Light RT_InitLight(RT_LightDefinition definition, RT_Vertex* vertices, RT_Vec3 normal);
 void RT_ShowLightMenu(void);
 void RT_VisualizeLight(RT_Light* light);
@@ -54,5 +56,16 @@ void RT_SaveLightSettings(void);
 void RT_ResetHeadLightSettings(void);
 void RT_LoadHeadLightSettings(void);
 void RT_SaveHeadLightSettings(void);
+
+// Per-profile lights: each render profile (assets/render_presets/<Name>.vars) can have its own
+// lights/<Name>/ folder. Loading uses the profile's file when it has one, else the shared lights/ file.
+struct RT_Arena;
+const char *RT_LightsProfile(void);                                    // "" = shared only
+void  RT_SetLightsProfileName(const char *render_profile);             // just the name ("X.vars" or "X")
+char *RT_LightsLoadPath(struct RT_Arena *arena, const char *file);    // lights/<profile>/<file> if present, else lights/<file>
+char *RT_LightsSavePath(struct RT_Arena *arena, const char *file);    // where the next save goes (see below)
+void  RT_SetLightsSaveTarget(const char *profile);                     // NULL = current profile, "" = shared
+bool  RT_LightsSaveToProfilePopup(const char *popup_id);               // "Save to profile:" popup; true once one is picked
+void  RT_SetLightsProfile(const char *render_profile);                 // RTgr.c: switch + reload all light settings
 
 #endif

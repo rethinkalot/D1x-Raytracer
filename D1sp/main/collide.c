@@ -70,6 +70,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #endif
 #include "collide.h"
 #include "multibot.h"
+#include "shieldfx.h"
 
 #define WALL_DAMAGE_SCALE (128) // Was 32 before 8:55 am on Thursday, September 15, changed by MK, walls were hurting me more than robots!
 #define WALL_DAMAGE_THRESHOLD (F1_0/3)
@@ -1440,6 +1441,9 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 			weapon->ctype.laser_info.last_hitobj = player-Objects;
         }
 #endif
+
+	// Shield bubble ripple on players (hits are seen by every client).
+	shieldfx_player_hit(player, weapon, collision_point, damage);
 
 	if (player->id == Player_num)
 	{

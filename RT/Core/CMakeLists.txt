@@ -1,4 +1,4 @@
-# CMakeList.txt : Cmake project for including the RT code
+﻿# CMakeList.txt : Cmake project for including the RT code
 cmake_minimum_required (VERSION 3.8)
 add_library(RT_CORE INTERFACE
 "Arena.h"
@@ -9,8 +9,7 @@ add_library(RT_CORE INTERFACE
 "Config.h" 
 "String.h" 
 "Hash.h"   
-"FileIO.h" 
-"Vault.h")
+"FileIO.h")
 
 target_sources(RT_CORE INTERFACE
 "${CMAKE_CURRENT_LIST_DIR}/Config.cpp"
@@ -19,5 +18,4 @@ target_sources(RT_CORE INTERFACE
 "${CMAKE_CURRENT_LIST_DIR}/Common.c"
 "${CMAKE_CURRENT_LIST_DIR}/String.c"
 "${CMAKE_CURRENT_LIST_DIR}/VirtualMemory.c"
-"${CMAKE_CURRENT_LIST_DIR}/Vault.cpp"
 )

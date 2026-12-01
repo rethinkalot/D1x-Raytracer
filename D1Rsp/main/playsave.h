@@ -33,7 +33,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #define MOUSE_CONTROL_FLIGHT_SIM 1   /* Old School Mouse */
 #define MOUSE_CONTROL_REBIRTH 0
 #define MOUSE_CONTROL_OLDSCHOOL 2
-#define MOUSE_CONTROL_ENHANCED 3
+#define MOUSE_CONTROL_ENHANCED 3   /* Enhanced Turning: Rebirth mouse with raisable turn caps */
 
 // NOTE: Obsolete structure - only kept for compability of shareware plr file
 typedef struct saved_game_sw {
@@ -59,6 +59,8 @@ typedef struct player_config
 	ubyte PrimaryOrder[MAX_PRIMARY_WEAPONS+2];
 	ubyte SecondaryOrder[MAX_SECONDARY_WEAPONS+1];
 	ubyte KeySettings[3][MAX_CONTROLS];
+	ubyte ObserverControlSettings[NUM_OBSERVER_BINDING_TYPES][NUM_OBSERVER_BINDING_SLOTS];
+	ubyte VRRecenterSettings[3][NUM_VR_RECENTER_BINDINGS];	// keyboard, joystick, mouse; 255 = unbound (pilot file only)
 	ubyte KeySettingsD1X[MAX_D1X_CONTROLS];
 	int DefaultDifficulty;
 	int AutoLeveling;
@@ -72,11 +74,12 @@ typedef struct player_config
 	int MouseImpulse; /* Old School Mouse */ 
 	int MouseSens[6];
     int MouseOverrun[6];
-	int MouseTurnLimit[2];
-	int JoystickTurnLimit[2];
 	int MouseFSDead;
+	int MouseTurnLimit[2];     // Enhanced Turning mouse caps, X (heading) / Y (pitch): 0 = classic, 1-15 = up to 400%, 16 = uncapped
+	int JoystickTurnLimit[2];  // the same caps for joystick axes
 	int MouseFSIndicator;
-	int CockpitMode[2]; // 0 saves the "real" cockpit, 1 also saves letterbox and rear. Used to properly switch between modes and restore the real one.
+	int PreferredCockpitMode;
+	int CurrentCockpitMode; // Also includes letterbox/rear, which are not persisted in the player profile
 	char NetworkMessageMacro[4][MAX_MESSAGE_LEN];
 	int NetlifeKills;
 	int NetlifeKilled;
@@ -86,6 +89,7 @@ typedef struct player_config
 	int HudMode;
 	int PersistentDebris;
 	int PRShot;
+	int DemoRecordingIndicator;
 	ubyte NoRedundancy;
 	ubyte MultiMessages;
 	ubyte NoRankings;
@@ -95,22 +99,61 @@ typedef struct player_config
 	ubyte CycleAutoselectOnly;
 	ubyte VulcanAmmoWarnings;
 	ubyte ShieldWarnings; 
-	ubyte ShieldEffects;    // shield bubbles (yours and other players') and the gauge pulse
-	ubyte AutoDemo; 
+	ubyte AutoDemoSp;
+	ubyte AutoDemoMp;
+	ubyte AutoDemoHideUi;
 	ubyte ShowCustomColors; 
-	ubyte UncappedTurning;
+	ubyte ShowSpeedrunTimers;  // show the IGT/RTA speedrun timers on the HUD
+ubyte ShowVelocityMeter;   // show the velocity/rotation HUD readout
+	ubyte SPGauss;             // "Vulcan becomes Gauss" in single player (gauss.c)
+	ubyte PreferMyTeamColors;
 	ubyte QuietPlasma; 
 	int AlphaEffects;
+	ubyte ShieldEffects;    // shield bubbles (yours and other players')
+	// Raytracer: what this pilot last used (applied on pilot select). RTCustomTextures 255 = never saved.
+	char  RTTexturePack[64];
+	char  RTRenderProfile[64];
+	ubyte RTCustomTextures;
+	ubyte SmoothTransparency;
 	int DynLightColor;
 	ubyte DisableCockpit;  /* DisableCockpit */ 
-	ubyte StickyRearview; /* StickyRearview */ 
+	ubyte StickyRearview; /* StickyRearview */
+	ubyte UncappedTurning;     // lift the pitch/heading/bank turn caps for every input (pilot file only)
+	ubyte LastInputWins; // opposite slide/bank: the direction pressed last wins instead of cancelling
 	ubyte SelectAfterFire; /* SelectAfterFire */ 
 	int maxFps;
 	int ShipColor; 
 	int MissileColor; 
-	ubyte ObsTurbo;
-	ubyte ObsShowNames;
-	ubyte ObsShowObs; 
+	int MyTeamColor;
+	int OtherTeamColor;
+	ubyte ObsShareSettings;
+	ubyte ObsTurbo[NUM_OBS_MODES];
+	ubyte ObsShowCockpit[NUM_OBS_MODES];
+	ubyte ObsShowScoreboardShieldText[NUM_OBS_MODES];
+	ubyte ObsShowScoreboardShieldBar[NUM_OBS_MODES];
+	ubyte ObsShowAmmoBars[NUM_OBS_MODES];
+	ubyte ObsShowPrimary[NUM_OBS_MODES];
+	ubyte ObsShowSecondary[NUM_OBS_MODES];
+	ubyte ObsShowNames[NUM_OBS_MODES];
+	ubyte ObsShowDamage[NUM_OBS_MODES];
+	ubyte ObsShowShieldText[NUM_OBS_MODES];
+	ubyte ObsShowShieldBar[NUM_OBS_MODES];
+	ubyte ObsShowKillFeed[NUM_OBS_MODES];
+	ubyte ObsShowDeathSummary[NUM_OBS_MODES];
+	ubyte ObsShowStreaks[NUM_OBS_MODES];
+	ubyte ObsShowKillGraph[NUM_OBS_MODES];
+	ubyte ObsShowBreakdown[NUM_OBS_MODES];
+	ubyte ObsShowObs[NUM_OBS_MODES];
+	ubyte ObsChat[NUM_OBS_MODES];
+	ubyte ObsPlayerChat[NUM_OBS_MODES];
+	ubyte ObsShowBombTimes[NUM_OBS_MODES];
+	ubyte ObsTransparentThirdPerson[NUM_OBS_MODES];
+	ubyte ObsIncreaseThirdPersonDist[NUM_OBS_MODES];
+	ubyte ObsHideEnergyWeaponMuzzle[NUM_OBS_MODES];
+	ubyte NoChatSound;
+	ubyte ShowObsMessages;
+	ubyte ClassicAutoselectWeapon;
+	ubyte AutoselectOnlyOnce;
 } __pack__ player_config;
 
 extern struct player_config PlayerCfg;
@@ -140,5 +183,8 @@ void plyr_save_stats();
 
 void read_netgame_profile(netgame_info *ng);
 void write_netgame_profile(netgame_info *ng);
+
+int read_netgame_settings_file(const char *filename, netgame_info *ng, int no_name);
+int write_netgame_settings_file(const char *filename, netgame_info *ng, int no_name);
 
 #endif

@@ -31,7 +31,6 @@ TWEAK_BOOL   ("Enable Pathtracing",        enable_pathtracing,        true)
 TWEAK_COLOR  ("Ambient Color",             ambient_color,             (0.05f, 0.07f, 0.1f))
 TWEAK_BOOL   ("Importance Sample BRDF",    importance_sample_brdf,    true)
 TWEAK_FLOAT  ("Direct Specular Threshold", direct_specular_threshold, 0.25,     0,    1)
-TWEAK_FLOAT  ("Direct Specular Amount",    direct_specular_amount,    0.2,      0,    1)
 TWEAK_OPTIONS("RIS",                       ris,                       2, "Off", "Subset", "Full")
 TWEAK_BOOL   ("RIS Indirect",              ris_indirect,              true)
 TWEAK_INT    ("RIS SPP",                   ris_spp,                   4,        1,    16)
@@ -44,10 +43,17 @@ TWEAK_OPTIONS("Base Color Sampler",        albedo_sample_linear,             0, 
 TWEAK_OPTIONS("Normal Map Sampler",        normal_sample_linear,             0, "Point", "Linear")
 TWEAK_OPTIONS("Metallic/Roughness Sampler",metallic_roughness_sample_linear, 0, "Point", "Linear")
 TWEAK_BOOL   ("Override Materials",        override_materials,        false)
+TWEAK_BOOL   ("Retrace Rays",              retrace_rays,              false)
+TWEAK_FLOAT  ("Specular",                  specular_scale,            1.0,      0,    1) // scales specular/reflections (also in Raytracing Options)
+TWEAK_FLOAT  ("Roughness",                 roughness_scale,           1.0,      0,    1) // scales surface roughness (also in Raytracing Options)
+TWEAK_BOOL   ("Smooth Transparency",       smooth_transparency,       true)  // clean alpha edges instead of noisy dither
+TWEAK_BOOL   ("Lights Cast Shadows",       lights_cast_shadows,       true)  // light textures (is_light) block light
+TWEAK_BOOL   ("Projectiles Cast Shadows",  projectiles_cast_shadows,  true)  // weapon objects block light
+TWEAK_FLOAT  ("Surface Glow Max",          surface_glow,              0.20,     0,    1) // cap for the faint self-glow of glow-mapped textures (authored at 0.15); the game menu stays at or below it
+TWEAK_FLOAT  ("Light Glow",                light_glow,                1.0,      0,    4) // glow of lights, panels, signs, lava (textures authored above 0.2)
+TWEAK_FLOAT  ("Effect Glow",               effect_glow,               1.0,      0,    4) // glow of explosions, sparks, weapon blobs
 TWEAK_FLOAT  ("Override Metallic",         override_metallic,         0,        0,    1)
 TWEAK_FLOAT  ("Override Roughness",        override_roughness,        0.3,      0,    1)
-TWEAK_BOOL   ("Enable Parallax Mapping",   enable_parallax_mapping,   true)
-TWEAK_BOOL   ("Retrace Rays",			   retrace_rays,			  true)
 // ------------------------------------------------------------------------------------------------------------------
 TWEAK_CATEGORY_END()
 
@@ -84,10 +90,10 @@ TWEAK_CATEGORY_BEGIN("Upscaling & Anti-aliasing")
 // ---------- name ----------------------- variable ----------------- default - min - max ---------------------------
 TWEAK_OPTIONS("Upscaling & AA mode", upscaling_aa_mode, 1, "Off", "TAA", "AMD FSR 3.1")
 TWEAK_OPTIONS("FSR 3.1 mode", amd_fsr2_mode, 1, "No Upscaling", "Quality", "Balanced", "Performance", "Ultra performance", "High Quality")
+TWEAK_FLOAT  ("FSR sharpness", amd_fsr2_sharpness, 0.35, 0.0, 1.0)
 TWEAK_FLOAT("Reactive scale", amd_fsr2_reactive_scale,				  0.05,		0.0,  1.0)
 // ------------------------------------------------------------------------------------------------------------------
 TWEAK_CATEGORY_END();
-
 
 TWEAK_CATEGORY_BEGIN("TAA")
 // ---------- name ----------------------- variable ----------------- default - min - max ---------------------------

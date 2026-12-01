@@ -29,7 +29,7 @@ char copyright[] = "DESCENT   COPYRIGHT (C) 1994,1995 PARALLAX SOFTWARE CORPORAT
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
-#include <SDL/SDL.h>
+#include <SDL.h>
 
 #ifdef __unix__
 #include <unistd.h>
@@ -45,8 +45,8 @@ char copyright[] = "DESCENT   COPYRIGHT (C) 1994,1995 PARALLAX SOFTWARE CORPORAT
 #include "3d.h"
 #include "bm.h"
 #include "inferno.h"
+#include "dxxerror.h"
 #include "game.h"
-#include "gameseg.h"
 #include "segment.h"		//for Side_to_verts
 #include "u_mem.h"
 #include "screens.h"
@@ -55,6 +55,7 @@ char copyright[] = "DESCENT   COPYRIGHT (C) 1994,1995 PARALLAX SOFTWARE CORPORAT
 #include "digi.h"
 #include "palette.h"
 #include "args.h"
+#include "vr.h"
 #include "titles.h"
 #include "text.h"
 #include "gauges.h"
@@ -65,21 +66,14 @@ char copyright[] = "DESCENT   COPYRIGHT (C) 1994,1995 PARALLAX SOFTWARE CORPORAT
 #include "multi.h"
 #include "songs.h"
 #include "gameseq.h"
-#include "endlevel.h"
-#include "render.h"
-#include "hudmsg.h"
 #include "playsave.h"
 #include "collide.h"
 #include "newdemo.h"
-#include "mission.h"
 #include "joy.h"
 #include "../texmap/scanline.h" //for select_tmap -MM
 #include "event.h"
 #include "rbaudio.h"
-#ifndef __LINUX__
 #include "messagebox.h"
-#include "logger.h"
-#endif
 #ifdef EDITOR
 #include "editor/editor.h"
 #include "editor/kdefs.h"
@@ -91,10 +85,16 @@ char copyright[] = "DESCENT   COPYRIGHT (C) 1994,1995 PARALLAX SOFTWARE CORPORAT
 #endif
 
 #if defined(RT_DX12)
+#include "logger.h"
 #include "Core/Arena.h"
+#include "RTgr.h"
 #endif
-
-const char g_descent_build_datetime[21] = __DATE__ " " __TIME__;
+#ifdef _WIN32
+#include <windows.h>
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#endif
 
 int Screen_mode=-1;					//game screen or editor screen?
 int descent_critical_error = 0;
@@ -115,6 +115,7 @@ void print_commandline_help()
 	printf( "  -maxfps <n>                   Set maximum framerate to <n>\n\t\t\t\t(default: %i, availble: 1-%i)\n", MAXIMUM_FPS, MAXIMUM_FPS);
 	printf( "  -hogdir <s>                   set shared data directory to <s>\n");
 	printf( "  -nohogdir                     don't try to use shared data directory\n");
+	printf( "  -texturedir <s>               also load texture packs (.dxa, .png) from folder <s>\n");
 	printf( "  -use_players_dir              put player files and saved games in Players subdirectory\n");
 	printf( "  -lowmem                       Lowers animation detail for better performance with\n\t\t\t\tlow memory\n");
 	printf( "  -pilot <s>                    Select pilot <s> automatically\n");
@@ -145,8 +146,10 @@ void print_commandline_help()
 #if defined(USE_UDP)
 	printf( "\n Multiplayer:\n\n");
 	printf( "  -udp_hostaddr <s>             Use IP address/Hostname <s> for manual game joining\n\t\t\t\t(default: %s)\n", UDP_MANUAL_ADDR_DEFAULT);
-	printf( "  -udp_hostport <n>             Use UDP port <n> for manual game joining (default: %i)\n", UDP_PORT_DEFAULT);
-	printf( "  -udp_myport <n>               Set my own UDP port to <n> (default: %i)\n", UDP_PORT_DEFAULT);
+	printf( "  -udp_gameport <n>             Search for games on UDP port <n>; Join Manually's game port\n\t\t\t\t(default: %i; a port typed in Join Manually is kept)\n", UDP_PORT_DEFAULT);
+	printf( "  -udp_hostport <n>             Host games on UDP port <n> (default: %i)\n", UDP_PORT_DEFAULT);
+	printf( "  -udp_myport <n>               Join games from UDP port <n> (default: %i)\n", UDP_PORT_DEFAULT);
+	printf( "  -slikenet_nolink              Test switch: refuse every SLikeNet peer link, so the\n\t\t\t\tother players report Link Failure (game still runs on plain UDP)\n");
 #ifdef USE_TRACKER
 	printf( "  -tracker_hostaddr <n>         Address of Tracker server to register/query games to/from\n\t\t\t\t(default: %s)\n", TRACKER_ADDR_DEFAULT);
 	printf( "  -tracker_hostport <n>         Port of Tracker server to register/query games to/from\n\t\t\t\t(default: %i)\n", TRACKER_PORT_DEFAULT);
@@ -291,32 +294,86 @@ int standard_handler(d_event *event)
 	return 0;
 }
 
+// Use SEH for catching exceptions on Windows, this is needed because of the SDL parachute
+// But only on MSVC/64-bit clang (SEH is broken on 32-bit clang https://github.com/llvm/llvm-project/issues/25753)
+#if defined(WIN32) && (defined(_MSC_VER) || (defined(__clang__) && !defined(__i386__)))
+int inner_main(int argc, char *argv[]);
+LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* exceptionPointers);
+
+int main(int argc, char *argv[])
+{
+	__try {
+		return inner_main(argc, argv);
+	} __except (win32_exception_handler(GetExceptionInformation())) {
+		return 1;
+	}
+}
+
+#undef main
+#define main inner_main
+#endif
+
 jmp_buf LeaveEvents;
 #define PROGNAME argv[0]
 
 //	DESCENT by Parallax Software
 //		Descent Main
 
-int main(int argc, char* argv[])
+int main(int argc, char *argv[])
 {
 	mem_init();
-#if defined(__LINUX__) || defined(__APPLE__)
-	error_init(NULL);
-#else
-	//error_init(msgbox_error);
-	//set_warn_func(msgbox_warning);
-#endif
+	error_init(msgbox_error);
+	set_warn_func(msgbox_warning);
 	PHYSFSX_init(argc, argv);
+#ifdef RT_DX12
 	RT_LOG_INIT(RT_FILTERFLAG_ALL);
+#endif
+
 	con_init();  // Initialise the console
+#if defined(_WIN32) && !(defined(_MSC_VER) || (defined(__clang__) && !defined(__i386__)))
+	{
+		// MinGW has no __try: catch crashes this way, so they're written to the gamelog (arch/win32/crashdump.c)
+		LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* exceptionPointers);
+		SetUnhandledExceptionFilter(win32_exception_handler);
+	}
+#endif
 
 	setbuf(stdout, NULL); // unbuffered output via printf
-#ifndef SHIPPING_BUILD
-#ifdef _WIN32 
-	freopen("CON", "w", stdout);
-	freopen("CON", "w", stderr);
+
+#ifdef _WIN32
+	/* This is a GUI subsystem build, so Windows never gives us a console.
+	 * Create one only when console output was actually requested; -help is
+	 * included so that the help text stays readable. Opening the "CON" device
+	 * here instead would allocate a console unconditionally, which is why the
+	 * no-console case is pointed at the null device. */
+	if (GameArg.SysShowCmdHelp || GameArg.DbgVerbose >= CON_VERBOSE)
+	{
+		if (AllocConsole())
+		{
+			HANDLE hOut;
+			DWORD mode;
+
+			freopen("CONOUT$", "w", stdout);
+			freopen("CONOUT$", "w", stderr);
+			freopen("CONIN$", "r", stdin);
+
+			/* A freshly allocated console does not interpret ANSI escapes, so
+			 * enable virtual terminal processing to keep the SlikeNet colour
+			 * codes rendering. The console Windows used to create for the
+			 * console subsystem build had this on already, which is why the
+			 * codes stopped being coloured after that change. */
+			hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+			if (hOut != INVALID_HANDLE_VALUE && GetConsoleMode(hOut, &mode))
+				SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+		}
+	}
+	else
+	{
+		freopen("NUL", "w", stdout);
+		freopen("NUL", "w", stderr);
+	}
 #endif
-#endif //SHIPPING_BUILD
+
 	if (GameArg.SysShowCmdHelp) {
 		print_commandline_help();
 
@@ -326,20 +383,31 @@ int main(int argc, char* argv[])
 	printf("\nType %s -help' for a list of command-line options.\n\n", PROGNAME);
 
 	PHYSFSX_listSearchPathContent();
-
+	
 	if (!PHYSFSX_checkSupportedArchiveTypes())
 		return(0);
 
-	if (!PHYSFSX_contfile_init("descent.hog", 1))
+	if (! PHYSFSX_contfile_init("descent.hog", 1)) {
+		char path[PATH_MAX];
+		snprintf(path, sizeof(path), "%s", PHYSFS_getWriteDir());
+		size_t len = strlen(path);
+		if (len >= 3 && (strcmp(path + len - 3, "\\.\\") == 0 || strcmp(path + len - 3, "/./") == 0))
+			path[len - 3] = 0;
+		else if (len && (path[len - 1] == '/' || path[len - 1] == '\\'))
+			path[len - 1] = 0;
 #define DXX_NAME_NUMBER	"1"
 #define DXX_HOGFILE_NAMES	"descent.hog"
-#if defined(__unix__) && !defined(__APPLE__)
+#if defined(__APPLE__)
 #define DXX_HOGFILE_PROGRAM_DATA_DIRECTORY	\
-			      "\t$HOME/.d" DXX_NAME_NUMBER "x-raytracer\n"	\
+			      "\t%s\n" \
+			      "\tDirectory containing D" DXX_NAME_NUMBER "X-Redux\n"
+#elif defined(__unix__)
+#define DXX_HOGFILE_PROGRAM_DATA_DIRECTORY	\
+			      "\t%s\n"	\
 			      "\t" SHAREPATH "\n"
-#else
+#else // Windows
 #define DXX_HOGFILE_PROGRAM_DATA_DIRECTORY	\
-				  "\tDirectory containing D" DXX_NAME_NUMBER "X\n"
+			      "\t%s\n"
 #endif
 #if (defined(__APPLE__) && defined(__MACH__)) || defined(macintosh)
 #define DXX_HOGFILE_APPLICATION_BUNDLE	\
@@ -353,27 +421,28 @@ int main(int argc, char* argv[])
 		"\tIn a subdirectory called 'Data'\n"	\
 		DXX_HOGFILE_APPLICATION_BUNDLE	\
 		"Or use the -hogdir option to specify an alternate location."
-		RT_LOG(RT_LOGSERVERITY_ASSERT, DXX_MISSING_HOGFILE_ERROR_TEXT);
+		Error(DXX_MISSING_HOGFILE_ERROR_TEXT, path);
+	}
 
 	switch (PHYSFSX_fsize("descent.hog"))
 	{
-	case D1_MAC_SHARE_MISSION_HOGSIZE:
-	case D1_MAC_MISSION_HOGSIZE:
-		MacHog = 1;	// used for fonts and the Automap
-		break;
+		case D1_MAC_SHARE_MISSION_HOGSIZE:
+		case D1_MAC_MISSION_HOGSIZE:
+			MacHog = 1;	// used for fonts and the Automap
+			break;
 	}
 
 	load_text();
 
 	//print out the banner title
-	RT_LOGF(RT_LOGSERVERITY_INFO, "%s  %s\n", DESCENT_VERSION, g_descent_build_datetime); // D1X version
-	RT_LOGF(RT_LOGSERVERITY_INFO, "This is a MODIFIED version of Descent, based on %s.\n", BASED_VERSION);
-	RT_LOGF(RT_LOGSERVERITY_INFO, "%s\n%s\n", TXT_COPYRIGHT, TXT_TRADEMARK);
-	RT_LOG(RT_LOGSERVERITY_INFO, "Copyright (C) 2005-2011 Christian Beckhaeuser\n\n");
+	con_printf(CON_NORMAL, "%s  %s\n", DESCENT_VERSION, g_descent_build_datetime); // D1X version
+	con_printf(CON_NORMAL, "This is a MODIFIED version of Descent, based on %s.\n", BASED_VERSION);
+	con_printf(CON_NORMAL, "%s\n%s\n",TXT_COPYRIGHT,TXT_TRADEMARK);
+	con_printf(CON_NORMAL, "Copyright (C) 2005-2011 Christian Beckhaeuser\n\n");
 
 	if (GameArg.DbgVerbose)
-		RT_LOGF(RT_LOGSERVERITY_INFO, "%s%s", TXT_VERBOSE_1, "\n");
-
+		con_printf(CON_VERBOSE,"%s%s", TXT_VERBOSE_1, "\n");
+	
 	ReadConfigFile();
 
 	PHYSFSX_addArchiveContent();
@@ -382,201 +451,88 @@ int main(int argc, char* argv[])
 
 	select_tmap(GameArg.DbgTexMap);
 
-	RT_LOG(RT_LOGSERVERITY_INFO, "Going into graphics mode...\n");
-
+	con_printf(CON_VERBOSE, "Going into graphics mode...\n");
+	res_startup_check(); // a saved resolution far bigger than the monitor starts at 960x540 instead
 	gr_set_mode(Game_screen_mode);
 
-	// Load the palette stuff. Returns non-zero if error.
-	RT_LOG(RT_LOGSERVERITY_INFO, "Initializing palette system...\n");
-	gr_use_palette_table("PALETTE.256");
+	vr_startup();	// -OpenVR
 
-	RT_LOG(RT_LOGSERVERITY_INFO, "Initializing font system...\n");
+	// Load the palette stuff. Returns non-zero if error.
+	con_printf(CON_DEBUG, "Initializing palette system...\n" );
+	gr_use_palette_table( "PALETTE.256" );
+
+	con_printf(CON_DEBUG, "Initializing font system...\n" );
 	gamefont_init();	// must load after palette data loaded.
 
 	set_default_handler(standard_handler);
 
-#ifndef QUICK_START
 	show_titles();
-#endif
-	set_screen_mode(SCREEN_MENU);
 
-	RT_LOG(RT_LOGSERVERITY_INFO, "\nDoing gamedata_init...");
+	set_screen_mode(SCREEN_MENU);
+	res_startup_ask(); // ...and asks here whether to go back to it
+
+	con_printf( CON_DEBUG, "\nDoing gamedata_init..." );
 	gamedata_init();
-#ifdef RT_DX12
-    if(GameArg.SysOpenVR) RT_VRStart();
-#endif
 
 	if (GameArg.DbgNoRun)
 		return(0);
 
-	RT_LOG(RT_LOGSERVERITY_INFO, "\nInitializing texture caching system...");
-	texmerge_init(10);		// 10 cache bitmaps
+	con_printf( CON_DEBUG, "\nInitializing texture caching system..." );
+	texmerge_init( 10 );		// 10 cache bitmaps
 
-	RT_LOG(RT_LOGSERVERITY_INFO, "\nRunning game...\n");
+	con_printf( CON_DEBUG, "\nRunning game...\n" );
 	init_game();
 
 	Players[Player_num].callsign[0] = '\0';
 
 	key_flush();
 
-	if (GameArg.SysPilot)
-	{
-		char filename[32] = "";
-		int j;
-
-		if (GameArg.SysUsePlayersDir)
-			strcpy(filename, "Players/");
-		strncat(filename, GameArg.SysPilot, 12);
-		filename[8 + 12] = '\0';	// unfortunately strncat doesn't put the terminating 0 on the end if it reaches 'n'
-		for (j = GameArg.SysUsePlayersDir ? 8 : 0; filename[j] != '\0'; j++) {
-			switch (filename[j]) {
-			case ' ':
-				filename[j] = '\0';
-			}
-		}
-		if (!strstr(filename, ".plr")) // if player hasn't specified .plr extension in argument, add it
-			strcat(filename, ".plr");
-		if (PHYSFSX_exists(filename, 0))
+		if(GameArg.SysPilot)
 		{
-			strcpy(strstr(filename, ".plr"), "\0");
-			strcpy(Players[Player_num].callsign, GameArg.SysUsePlayersDir ? &filename[8] : filename);
-			read_player_file();
-			WriteConfigFile();
-		}
+			char filename[32] = "";
+			int j;
+
+			if (GameArg.SysUsePlayersDir)
+				strcpy(filename, "Players/");
+			strncat(filename, GameArg.SysPilot, 12);
+			filename[8 + 12] = '\0';	// unfortunately strncat doesn't put the terminating 0 on the end if it reaches 'n'
+			for (j = GameArg.SysUsePlayersDir? 8 : 0; filename[j] != '\0'; j++) {
+				switch (filename[j]) {
+					case ' ':
+						filename[j] = '\0';
+				}
+			}
+			if(!strstr(filename,".plr")) // if player hasn't specified .plr extension in argument, add it
+				strcat(filename,".plr");
+			if(PHYSFSX_exists(filename,0))
+			{
+				strcpy(strstr(filename,".plr"),"\0");
+				strcpy(Players[Player_num].callsign, GameArg.SysUsePlayersDir? &filename[8] : filename);
+				read_player_file();
+				WriteConfigFile();
+			}
 	}
 
 
 #ifdef RT_DX12
-    if(GameArg.SysVRLevelTest) {
-        if(!load_mission_by_name("")) { RT_LOG(RT_LOGSERVERITY_HIGH,"D1 level regression could not load built-in mission\n"); return 2; }
-        int regression_level=1, regression_segment=-1;
-        for(int argument=1;argument+1<Num_args;++argument) {
-            if(!d_stricmp(Args[argument],"-openvr-test-level")) regression_level=atoi(Args[argument+1]);
-            if(!d_stricmp(Args[argument],"-openvr-test-segment")) regression_segment=atoi(Args[argument+1]);
-        }
-        if(regression_level<1 || regression_level>Last_level) return 5;
-        StartNewGame(regression_level);
-        if(regression_segment>=0) {
-            if(regression_segment>Highest_segment_index) return 6;
-            compute_segment_center(&Viewer->pos,&Segments[regression_segment]);
-            obj_relink((int)(Viewer-Objects),regression_segment);
-            for(int side=0;side<6;++side) {
-                int child=Segments[regression_segment].children[side];
-                if(child>=0) {
-                    vms_vector center,direction;
-                    compute_segment_center(&center,&Segments[child]);
-                    vm_vec_sub(&direction,&center,&Viewer->pos);
-                    vm_vector_2_matrix(&Viewer->orient,&direction,NULL,NULL);
-                    break;
-                }
-            }
-        }
-        RT_LOG(RT_LOGSERVERITY_INFO,"Multiroom fixture: level %d, segment %d of %d.\n",regression_level,Viewer->segnum,Highest_segment_index);
-        vms_matrix regression_orientation=Viewer->orient;
-        int turning_regression=0;
-        int exit_regression=0;
-        int exit_start_regression=0;
-        int hud_regression=0;
-        object regression_camera;
-        object *regression_viewer=Viewer;
-        const int regression_render_depth=Render_depth;
-        extern vms_matrix mine_exit_orient;
-        for(int argument=1;argument<Num_args;++argument) {
-            if(!d_stricmp(Args[argument],"-openvr-turntest")) turning_regression=1;
-            if(!d_stricmp(Args[argument],"-openvr-exittest")) exit_regression=1;
-            if(!d_stricmp(Args[argument],"-openvr-exit-start-test")) exit_start_regression=1;
-            if(!d_stricmp(Args[argument],"-openvr-hudtest")) hud_regression=1;
-        }
-        if(hud_regression) Render_depth=1; // Force terminal portal windows during ship turns.
-        if(exit_start_regression) {
-            // Reproduce exit startup restoring a pilot's legacy 2D cockpit.
-            Endlevel_sequence=1; // EL_FLYTHROUGH: first-person tunnel stage.
-            select_cockpit(CM_FULL_COCKPIT);
-        }
-        if(exit_regression) {
-            if(exit_segnum<0 || !terrain_bitmap || !terrain_bitmap->bm_data) {
-                RT_LOG(RT_LOGSERVERITY_HIGH,"Exit regression requires loaded exit terrain.\n");return 4;
-            }
-            regression_camera=*Viewer;
-            regression_camera.type=OBJ_CAMERA;
-            regression_camera.segnum=exit_segnum;
-            regression_camera.pos=mine_exit_point;
-            vm_vec_scale_add2(&regression_camera.pos,&mine_exit_orient.fvec,i2f(80));
-            vm_vec_scale_add2(&regression_camera.pos,&mine_exit_orient.uvec,i2f(20));
-            vms_vector direction;
-            vm_vec_sub(&direction,&mine_exit_point,&regression_camera.pos);
-            vm_vector_2_matrix(&regression_camera.orient,&direction,&mine_exit_orient.uvec,NULL);
-            Viewer=&regression_camera;
-            Endlevel_sequence=3; // EL_OUTSIDE: exercise actual terrain/exit/ship rendering.
-            select_cockpit(CM_LETTERBOX);
-        }
-        for(int frame=0;frame<120;++frame) {
-            extern void game_render_frame(void);
-            if(turning_regression) {
-                vms_angvec turn={0};
-                vms_matrix rotation;
-                turn.h=(fixang)((frame*65536)/120);
-                turn.p=(fixang)((frame<60 ? frame : 120-frame)*64-1920);
-                vm_angles_2_matrix(&rotation,&turn);
-                vm_matrix_x_matrix(&Viewer->orient,&regression_orientation,&rotation);
-            }
-            if(exit_regression) {
-                // Keep the real exterior scene animated without advancing level completion.
-                vm_vec_scale_add2(&regression_camera.pos,&mine_exit_orient.rvec,F1_0/8);
-                g3_set_view_matrix(&Viewer->pos,&Viewer->orient,Render_zoom);
-            }
-            RT_BeginFrame();
-            if(hud_regression) {
-                // Exercise legacy framebuffer clears during cockpit redraw,
-                // not just steady-state text over an already-initialized view.
-                if(frame%20==19) init_cockpit();
-                HUD_init_message_literal(HM_DEFAULT,"VR HUD stereo regression");
-            }
-            game_render_frame();
-            if(exit_start_regression && PlayerCfg.CockpitMode[1]!=CM_FULL_SCREEN) {
-                RT_LOG(RT_LOGSERVERITY_HIGH,"FAIL: VR exit startup restored a cockpit overlay.\n");
-                return 8;
-            }
-            if(frame==90) for(int a=1;a<Num_args;++a)
-                if(!d_stricmp(Args[a],"-desktop-screenshot-test")) RT_QueueScreenshot("desktop-screenshot-test.png");
-            RT_EndFrame();
-            RT_SwapBuffers();
-        }
-        if(exit_regression) { Viewer=regression_viewer;Endlevel_sequence=0; }
-        if(exit_start_regression) {
-            Endlevel_sequence=0;
-            RT_LOG(RT_LOGSERVERITY_INFO,"PASS: VR exit startup remained free of the 2D cockpit.\n");
-        }
-        Viewer->orient=regression_orientation;
-        Render_depth=regression_render_depth;
-        if(!RT_VRValidate()) return 3;
-        RT_LOG(RT_LOGSERVERITY_INFO,"PASS: 120 real D1 level stereo frames completed.\n");
-        return 0;
-    }
+		for(int test_argument=1;test_argument<Num_args;++test_argument) {
+			if(!d_stricmp(Args[test_argument],"-vr-graphics-menu-test")) {
+				extern void vr_graphics_menu_test(void);
+				vr_graphics_menu_test();return 0;
+			}
+		}
 #endif
-#ifdef RT_DX12
-    for(int test_argument=1;test_argument<Num_args;++test_argument) {
-        if(!d_stricmp(Args[test_argument],"-vr-graphics-menu-test")) {
-            extern void vr_graphics_menu_test(void);
-            vr_graphics_menu_test();return 0;
-        }
-    }
-#endif
-	Game_mode = GM_GAME_OVER;
-	DoMenu();
-
-#ifdef QUICK_START
-	select_mission(0, "New Game\n\nSelect mission", do_new_game_menu);
-#endif //QUICK_START
+		Game_mode = GM_GAME_OVER;
+		DoMenu();
 
 	setjmp(LeaveEvents);
-	// Send events to windows and the default handler
 	while (window_get_front())
+		// Send events to windows and the default handler
 		event_process();
-
+	
 	// Tidy up - avoids a crash on exit
 	{
-		window* wind;
+		window *wind;
 
 		show_menus();
 		while ((wind = window_get_front()))
@@ -585,7 +541,9 @@ int main(int argc, char* argv[])
 
 	WriteConfigFile();
 	show_order_form();
-	RT_LOG(RT_LOGSERVERITY_INFO, "\nCleanup...\n");
+
+	con_printf( CON_DEBUG, "\nCleanup...\n" );
+	vr_shutdown();
 	close_game();
 	texmerge_close();
 	gamedata_close();
@@ -595,6 +553,7 @@ int main(int argc, char* argv[])
 	newmenu_free_background();
 	free_mission();
 	PHYSFSX_removeArchiveContent();
+	reset_observatory_stats();
 
 	return(0);		//presumably successful exit
 }

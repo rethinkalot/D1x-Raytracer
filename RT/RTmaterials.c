@@ -1,4 +1,5 @@
 #include <time.h>
+#include <io.h>
 
 // ------------------------------------------------------------------
 
@@ -16,15 +17,16 @@
 
 #include "dx12.h"
 #include "rle.h"
-#include "gauges.h"
 #include "bm.h"
+#include "gauges.h"
 #include "weapon.h"
-#include "vclip.h"
-#include "powerup.h"
+#include "console.h"
+#include "config.h"
 
 // ------------------------------------------------------------------
 
 #include "RTmaterials.h"
+#include "RTtexload.h"
 
 #pragma pack(push, 8)
 
@@ -52,7 +54,6 @@ char *g_rt_texture_slot_names[RT_MaterialTextureSlot_COUNT] =
 	[RT_MaterialTextureSlot_Metalness] = "metalness",
 	[RT_MaterialTextureSlot_Roughness] = "roughness",
 	[RT_MaterialTextureSlot_Emissive]  = "emissive",
-	[RT_MaterialTextureSlot_Height] = "height",
 };
 
 RT_Material				g_rt_materials				[RT_MAX_TEXTURES];
@@ -63,27 +64,184 @@ RT_MaterialPaths		g_rt_material_paths_default	[RT_MAX_TEXTURES];
 
 static int g_rt_last_texture_update_time = 0;
 
-// Pickups are vclip sprites whose bitmap changes every few frames as they
-// spin. FSR treats each new frame as stable history and blends it with the
-// previous one, which shows up as jitter/smearing. Returns true when the bitmap
-// is a frame of any powerup's animation. Powerup_info and Vclip are loaded by
-// properties_init() before RT_InitAllBitmaps() runs.
-static bool RT_IsPowerupSpriteBitmap(int bm_index)
+// ------------------------------------------------------------------
+// Texture packs: every folder inside assets/textures/ is a pack. The loose files in
+// assets/textures/ are the Original set the game ships with and are never replaced.
+// With a pack selected, each texture and .material is taken from
+// assets/textures/<pack>/ when the pack has it, and from Original otherwise.
+
+static char g_rt_texture_pack[RT_TEXTURE_PACK_NAME_MAX]; // "" = Original only
+static bool g_rt_materials_initialized = false;
+
+// File index: the file names in assets/textures/ and in the selected pack folder, listed once
+// (one directory read each) and kept in a hash set, so existence checks don't open files.
+// Paths in any other folder still go through fopen. Rebuilt by RT_FileIndexRebuild().
+static char   **g_fi_slots;
+static uint32_t g_fi_cap;
+static char     g_fi_pack_dir[RT_TEXTURE_PACK_NAME_MAX + 24];  // "assets/textures/<pack>" lowercase, "" = none
+static bool     g_fi_valid;
+
+static uint32_t RT_FiHash(const char *s)
 {
-	for (int p = 0; p < N_powerup_types && p < MAX_POWERUP_TYPES; p++)
+	uint32_t h = 2166136261u;
+	for (; *s; s++)
+		h = (h ^ (uint8_t)*s) * 16777619u;
+	return h;
+}
+
+static void RT_FiLower(char *dst, size_t size, const char *src)
+{
+	size_t i = 0;
+	for (; src[i] && i + 1 < size; i++)
 	{
-		const int v = Powerup_info[p].vclip_num;
-		if (v < 0 || v >= Num_vclips || v >= VCLIP_MAXNUM)
+		char c = src[i] == '\\' ? '/' : src[i];
+		dst[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+	}
+	dst[i] = 0;
+}
+
+static void RT_FiInsert(const char *key)
+{
+	uint32_t i = RT_FiHash(key) & (g_fi_cap - 1);
+	while (g_fi_slots[i])
+	{
+		if (!strcmp(g_fi_slots[i], key))
+			return;
+		i = (i + 1) & (g_fi_cap - 1);
+	}
+	g_fi_slots[i] = _strdup(key);
+}
+
+static int RT_FiAddDir(const char *dir, bool insert)
+{
+	char pattern[300], key[300];
+	int count = 0;
+	struct _finddata_t fd;
+	snprintf(pattern, sizeof(pattern), "%s/*", dir);
+	intptr_t find = _findfirst(pattern, &fd);
+	if (find == -1)
+		return 0;
+	do
+	{
+		if (fd.attrib & _A_SUBDIR)
 			continue;
-		const vclip *clip = &Vclip[v];
-		for (int f = 0; f < clip->num_frames && f < VCLIP_MAX_FRAMES; f++)
+		count++;
+		if (insert)
 		{
-			if (clip->frames[f].index == bm_index)
-				return true;
+			char full[300];
+			snprintf(full, sizeof(full), "%s/%s", dir, fd.name);
+			RT_FiLower(key, sizeof(key), full);
+			RT_FiInsert(key);
+		}
+	} while (_findnext(find, &fd) == 0);
+	_findclose(find);
+	return count;
+}
+
+static void RT_FileIndexRebuild(void)
+{
+	if (g_fi_slots)
+	{
+		for (uint32_t i = 0; i < g_fi_cap; i++)
+			free(g_fi_slots[i]);
+		free(g_fi_slots);
+		g_fi_slots = NULL;
+	}
+	g_fi_valid = false;
+	char pack_dir[RT_TEXTURE_PACK_NAME_MAX + 24] = "";
+	if (g_rt_texture_pack[0])
+		snprintf(pack_dir, sizeof(pack_dir), "assets/textures/%s", g_rt_texture_pack);
+	int n = RT_FiAddDir("assets/textures", false) + (pack_dir[0] ? RT_FiAddDir(pack_dir, false) : 0);
+	g_fi_cap = 1024;
+	while (g_fi_cap < (uint32_t)n * 2 + 16)
+		g_fi_cap *= 2;
+	g_fi_slots = calloc(g_fi_cap, sizeof(char *));
+	if (!g_fi_slots)
+		return;  // no index: everything falls back to fopen
+	RT_FiAddDir("assets/textures", true);
+	if (pack_dir[0])
+		RT_FiAddDir(pack_dir, true);
+	RT_FiLower(g_fi_pack_dir, sizeof(g_fi_pack_dir), pack_dir);
+	g_fi_valid = true;
+}
+
+static bool RT_FileExists(const char *path)
+{
+	if (g_fi_valid)
+	{
+		char key[300];
+		RT_FiLower(key, sizeof(key), path);
+		char *slash = strrchr(key, '/');
+		if (slash)
+		{
+			*slash = 0;
+			bool indexed = !strcmp(key, "assets/textures") || (g_fi_pack_dir[0] && !strcmp(key, g_fi_pack_dir));
+			*slash = '/';
+			if (indexed)
+			{
+				uint32_t i = RT_FiHash(key) & (g_fi_cap - 1);
+				while (g_fi_slots[i])
+				{
+					if (!strcmp(g_fi_slots[i], key))
+						return true;
+					i = (i + 1) & (g_fi_cap - 1);
+				}
+				return false;
+			}
 		}
 	}
-	return false;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return false;
+	fclose(f);
+	return true;
 }
+
+char *RT_TexturePath(RT_Arena *arena, const char *rel)
+{
+	if (g_rt_texture_pack[0])
+	{
+		char *pack_path = RT_ArenaPrintF(arena, "assets/textures/%s/%s", g_rt_texture_pack, rel);
+		if (RT_FileExists(pack_path))
+			return pack_path;
+	}
+	return RT_ArenaPrintF(arena, "assets/textures/%s", rel);
+}
+
+const char *RT_GetTexturePack(void)
+{
+	return g_rt_texture_pack;
+}
+
+static int RT_ComparePackNames(const void *a, const void *b)
+{
+	return _stricmp((const char *)a, (const char *)b);
+}
+
+int RT_ListTexturePacks(char names[][RT_TEXTURE_PACK_NAME_MAX], int max)
+{
+	int count = 0;
+	struct _finddata_t fd;
+	intptr_t find = _findfirst("assets/textures/*", &fd);
+	if (find == -1)
+		return 0;
+	do
+	{
+		if (!(fd.attrib & _A_SUBDIR) || fd.name[0] == '.')
+			continue;
+		if (!_stricmp(fd.name, "noise")) // the renderer's own noise textures, not a pack
+			continue;
+		if (strlen(fd.name) >= RT_TEXTURE_PACK_NAME_MAX)
+			continue;
+		if (count < max)
+			snprintf(names[count++], RT_TEXTURE_PACK_NAME_MAX, "%s", fd.name);
+	} while (_findnext(find, &fd) == 0);
+	_findclose(find);
+	qsort(names, count, RT_TEXTURE_PACK_NAME_MAX, RT_ComparePackNames);
+	return count;
+}
+
+static void RT_ApplyMaterialFile(const char *material_file, RT_Material *material, RT_MaterialPaths *paths, bool *has_roughness, bool *has_metalness);
 
 static void RT_ParseMaterialDefinitionFile(int bm_index, RT_Material *material, RT_MaterialPaths *paths, 
 										   // NOTE(daniel): These are dumb, but I have to set metalness/roughness to 1 by default
@@ -118,78 +276,22 @@ static void RT_ParseMaterialDefinitionFile(int bm_index, RT_Material *material, 
 		// in this function. Don't do it, I tell you! Just things read from
 		// the material definition file!!
 
-		char *material_file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.material", bitmap_name);
+		// The flags below come only from .material files; clear them so the layers
+		// decide them (a key missing from every layer means off, as before).
+		material->flags &= ~(RT_MaterialFlag_BlackbodyRadiator | RT_MaterialFlag_NoCastingShadow |
+		                     RT_MaterialFlag_Light | RT_MaterialFlag_Fsr2ReactiveMask);
 
-		RT_Config cfg;
-		RT_InitializeConfig(&cfg, &g_thread_arena);
+		bool has_roughness = false, has_metalness = false;
 
-		// first try to load the material definition from the vault files
-		bool loaded = RT_DeserializeConfigFromVault(&cfg, material_file);
+		// Original first, then the selected pack on top of it.
+		RT_ApplyMaterialFile(RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.material", bitmap_name),
+		                     material, paths, &has_roughness, &has_metalness);
+		if (g_rt_texture_pack[0])
+			RT_ApplyMaterialFile(RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s/%s.material", g_rt_texture_pack, bitmap_name),
+			                     material, paths, &has_roughness, &has_metalness);
 
-		// if fails, try from file.
-		if (!loaded)
-		{
-			loaded = RT_DeserializeConfigFromFile(&cfg, material_file);
-		}
-		
-		if (loaded)
-		{
-			RT_String string;
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("albedo_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->albedo_texture), paths->albedo_texture);
-			}
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("normal_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->normal_texture), paths->normal_texture);
-			}
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("metalness_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->metalness_texture), paths->metalness_texture);
-			}
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("roughness_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->roughness_texture), paths->roughness_texture);
-			}
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("emissive_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->emissive_texture), paths->emissive_texture);
-			}
-
-			if (RT_ConfigReadString(&cfg, RT_StringLiteral("height_texture"), &string))
-			{
-				RT_CopyStringToBufferNullTerm(string, sizeof(paths->height_texture), paths->height_texture);
-			}
-
-			bool has_roughness = RT_ConfigReadFloat(&cfg, RT_StringLiteral("roughness"), &material->roughness);
-			bool has_metalness = RT_ConfigReadFloat(&cfg, RT_StringLiteral("metalness"), &material->metalness);
-			RT_ConfigReadVec3(&cfg, RT_StringLiteral("emissive_color"), &material->emissive_color);
-			RT_ConfigReadFloat(&cfg, RT_StringLiteral("emissive_strength"), &material->emissive_strength);
-
-			int blackbody = 0;
-			RT_ConfigReadInt(&cfg, RT_StringLiteral("blackbody"), &blackbody);
-			material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_BlackbodyRadiator, blackbody);
-
-			int no_casting_shadow = 0;
-			RT_ConfigReadInt(&cfg, RT_StringLiteral("no_casting_shadow"), &no_casting_shadow);
-			material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_NoCastingShadow, no_casting_shadow);
-
-			int is_light = 0;
-			RT_ConfigReadInt(&cfg, RT_StringLiteral("is_light"), &is_light);
-			material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_Light, is_light);
-
-			int fsr2_reactive_mask = 0;
-			RT_ConfigReadInt(&cfg, RT_StringLiteral("fsr2_reactive_mask"), &fsr2_reactive_mask);
-			material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_Fsr2ReactiveMask, fsr2_reactive_mask);
-
-			if (default_roughness) *default_roughness = !has_roughness;
-			if (default_metalness) *default_metalness = !has_metalness;
-		}
+		if (default_roughness) *default_roughness = !has_roughness;
+		if (default_metalness) *default_metalness = !has_metalness;
 
 		// Animated cloak and invulnerability sprites change substantially every
 		// frame. Mark them reactive so FSR does not treat their stippled/emissive
@@ -198,14 +300,53 @@ static void RT_ParseMaterialDefinitionFile(int bm_index, RT_Material *material, 
 		{
 			material->flags |= RT_MaterialFlag_Fsr2ReactiveMask;
 		}
-
-		// Pickup sprites: same reason. Checked here (not only at startup) so a
-		// material reload that re-parses a .material file keeps the flag.
-		if (RT_IsPowerupSpriteBitmap(bm_index))
-		{
-			material->flags |= RT_MaterialFlag_Fsr2ReactiveMask;
-		}
 	}
+}
+
+// Applies one .material file on top of what is already in material/paths. Only keys
+// present in the file change anything, and a blank texture path never replaces one below.
+static void RT_ApplyMaterialFile(const char *material_file, RT_Material *material, RT_MaterialPaths *paths, bool *has_roughness, bool *has_metalness)
+{
+	if (!RT_FileExists(material_file))
+		return;
+
+	RT_Config cfg;
+	RT_InitializeConfig(&cfg, &g_thread_arena);
+
+	if (!RT_DeserializeConfigFromFile(&cfg, (char *)material_file))
+		return;
+
+	static const char *const texture_keys[RT_MaterialTextureSlot_COUNT] =
+	{
+		[RT_MaterialTextureSlot_Albedo]    = "albedo_texture",
+		[RT_MaterialTextureSlot_Normal]    = "normal_texture",
+		[RT_MaterialTextureSlot_Metalness] = "metalness_texture",
+		[RT_MaterialTextureSlot_Roughness] = "roughness_texture",
+		[RT_MaterialTextureSlot_Emissive]  = "emissive_texture",
+	};
+	for (size_t i = 0; i < RT_MaterialTextureSlot_COUNT; i++)
+	{
+		RT_String string;
+		if (RT_ConfigReadString(&cfg, RT_StringFromCString(texture_keys[i]), &string) && string.count > 0)
+			RT_CopyStringToBufferNullTerm(string, sizeof(paths->textures[i]), paths->textures[i]);
+	}
+
+	if (RT_ConfigReadFloat(&cfg, RT_StringLiteral("roughness"), &material->roughness)) *has_roughness = true;
+	if (RT_ConfigReadFloat(&cfg, RT_StringLiteral("metalness"), &material->metalness)) *has_metalness = true;
+	RT_ConfigReadVec3(&cfg, RT_StringLiteral("emissive_color"), &material->emissive_color);
+	RT_ConfigReadFloat(&cfg, RT_StringLiteral("emissive_strength"), &material->emissive_strength);
+
+	int value;
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("blackbody"), &value))
+		material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_BlackbodyRadiator, value);
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("no_casting_shadow"), &value))
+		material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_NoCastingShadow, value);
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("is_light"), &value))
+		material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_Light, value);
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("fsr2_reactive_mask"), &value))
+		material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_Fsr2ReactiveMask, value);
+	if (RT_ConfigReadInt(&cfg, RT_StringLiteral("flicker"), &value))
+		material->flags = RT_SET_FLAG(material->flags, RT_MaterialFlag_Flicker, value);
 }
 
 static void RT_VerifyMaterialTexturesFromPaths(uint16_t bm_index, RT_MaterialPaths* paths, RT_MaterialPathsExist* paths_exist, uint32_t load_mask)
@@ -217,51 +358,126 @@ static void RT_VerifyMaterialTexturesFromPaths(uint16_t bm_index, RT_MaterialPat
 			// first see if compressed dds version of the file exists
 			RT_ArenaMemoryScope(&g_thread_arena)
 			{
-				char* dds_file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.dds", paths->textures[i]);
-				
-				RT_String file_name_string = RT_StringFromCString(dds_file);
-				bool found = RT_ConfigFileExistsInVaults(&file_name_string);
+				char* dds_file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.dds", paths->textures[i]));
 
-				FILE* f = fopen(dds_file, "r");
-
-				if (found || f)
-				{
-					paths->textures[i];
+				if (RT_FileExists(dds_file))
 					paths_exist->textures[i] = true;
-				}
-
-				if (f)
-				{
-					fclose(f);
-				}
 			}
 
 			if (!paths_exist->textures[i]) // dds file not found try png
 			{
 				RT_ArenaMemoryScope(&g_thread_arena)
 				{
-					char* file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.png", paths->textures[i]);
+					char* file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.png", paths->textures[i]));
 
-					RT_String file_name_string = RT_StringFromCString(file);
-					bool found = RT_ConfigFileExistsInVaults(&file_name_string);
-
-					FILE* f = fopen(file, "r");
-
-					if (found ||  f)
-					{
-						
-						paths->textures[i];
+					if (RT_FileExists(file))
 						paths_exist->textures[i] = true;
-					}
-
-					if (f)
-					{
-						fclose(f);
-					}
 				}
 			}
 		}
 	}
+}
+
+// ------------------------------------------------------------------
+// Parallel texture prefetch (RTtexload.c). RT_SyncMaterialStates lists the materials it is about to
+// load; when the loop reaches one, that material and the next few are decoded on all CPU cores at
+// once, then RT_LoadMaterialTexturesFromPaths uploads the decoded images instead of decoding them
+// one by one. Anything not prefetched (a DDS, a prediction miss) still loads the old way.
+
+#define RT_PREFETCH_MATERIALS 10
+static uint16_t  g_pf_list[MAX_BITMAP_FILES];  // predicted materials, in loop order
+static int       g_pf_count, g_pf_pos, g_pf_chunk_first = -1, g_pf_chunk_end = -1;
+static RT_TexJob g_pf_jobs[RT_PREFETCH_MATERIALS * RT_MaterialTextureSlot_COUNT];
+static int       g_pf_njobs;
+static double    g_pf_decode_ms;
+static int       g_pf_images;
+static int       g_pf_jobs_total, g_pf_jobs_ok, g_serial_png, g_serial_dds;
+
+static void RT_PrefetchFreeChunk(void)
+{
+	for (int j = 0; j < g_pf_njobs; j++)
+		RT_TexFreeJob(&g_pf_jobs[j]);
+	g_pf_njobs = 0;
+	g_pf_chunk_first = g_pf_chunk_end = -1;
+}
+
+// Same file RT_LoadMaterialTexturesFromPaths would read for this slot, or false if it would use
+// a DDS (left to the serial path) or has no texture name.
+static bool RT_PrefetchPngPath(RT_MaterialPaths *paths, int slot, char *out, size_t out_size)
+{
+	const char *rel = paths->textures[slot];
+	if (!rel[0] || strstr(rel, ".dds"))
+		return false;
+	bool result = false;
+	RT_ArenaMemoryScope(&g_thread_arena)
+	{
+		// a DDS wins in the loader: leave those to the serial path
+		bool has_dds = !strstr(rel, ".png") &&
+			RT_FileExists(RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.dds", rel)));
+		if (!has_dds)
+		{
+			char *png = strstr(rel, ".png") ? RT_TexturePath(&g_thread_arena, rel)
+			                                : RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.png", rel));
+			// a missing file stays a job with an empty path: the loader then knows there is nothing to load
+			snprintf(out, out_size, "%s", RT_FileExists(png) ? png : "");
+			result = true;
+		}
+	}
+	return result;
+}
+
+static void RT_PrefetchFor(uint16_t bm_index)
+{
+	while (g_pf_pos < g_pf_count && g_pf_list[g_pf_pos] < bm_index)
+		g_pf_pos++;
+	if (g_pf_pos >= g_pf_count || g_pf_list[g_pf_pos] != bm_index)
+		return;  // not predicted: loads serially
+	if (g_pf_pos >= g_pf_chunk_first && g_pf_pos < g_pf_chunk_end)
+		return;  // already decoded
+	RT_PrefetchFreeChunk();
+	g_pf_chunk_first = g_pf_pos;
+	g_pf_chunk_end = RT_MIN(g_pf_pos + RT_PREFETCH_MATERIALS, g_pf_count);
+	for (int k = g_pf_chunk_first; k < g_pf_chunk_end; k++)
+	{
+		uint16_t bm = g_pf_list[k];
+		for (int slot = 0; slot < RT_MaterialTextureSlot_COUNT; slot++)
+		{
+			RT_TexJob *job = &g_pf_jobs[g_pf_njobs];
+			memset(job, 0, sizeof(*job));
+			if (!RT_PrefetchPngPath(&g_rt_material_paths[bm], slot, job->path, sizeof(job->path)))
+				continue;
+			RT_TextureFormat format = g_rt_material_texture_slot_formats[slot];
+			job->bm_index = bm;
+			job->slot = (unsigned char)slot;
+			job->srgb = format == RT_TextureFormat_RGBA8_SRGB;
+			job->bpp = g_rt_texture_format_bpp[format];
+			job->premultiply = slot == RT_MaterialTextureSlot_Emissive;
+			g_pf_njobs++;
+		}
+	}
+	double t0 = RT_TexNowMs();
+	RT_TexDecodeJobs(g_pf_jobs, g_pf_njobs);
+	g_pf_jobs_total += g_pf_njobs;
+	for (int j = 0; j < g_pf_njobs; j++)
+		if (g_pf_jobs[j].image.pixels) g_pf_jobs_ok++;
+	g_pf_decode_ms += RT_TexNowMs() - t0;
+	RT_TexShowProgress(g_pf_chunk_end, g_pf_count);
+}
+
+// The prefetched image for this slot, if any (pixels may be NULL: the file was missing).
+static bool RT_PrefetchTake(uint16_t bm_index, int slot, RT_Image *out)
+{
+	for (int j = 0; j < g_pf_njobs; j++)
+	{
+		RT_TexJob *job = &g_pf_jobs[j];
+		if (job->bm_index == bm_index && job->slot == slot && !job->taken)
+		{
+			*out = job->image;
+			job->taken = true;  // the caller frees the pixels
+			return true;
+		}
+	}
+	return false;
 }
 
 static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *material, RT_MaterialPaths *paths, uint32_t load_mask)
@@ -276,7 +492,28 @@ static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *mate
 		if (load_mask & RT_BITN(i))
 		{
 			// first try loading the compressed dds version of the file if it exists
-			bool dds_loaded = false;
+			bool dds_loaded = false, png_loaded = false;
+			RT_Image prefetched = {0};
+			bool have_prefetched = RT_PrefetchTake(bm_index, (int)i, &prefetched);
+			if (have_prefetched)
+			{
+				// decoded in parallel already (no DDS for this slot)
+				if (prefetched.pixels)
+				{
+					png_loaded = true;
+					RT_ArenaMemoryScope(&g_thread_arena)
+					{
+						material->textures[i] = RT_UploadTexture(&(RT_UploadTextureParams) {
+							.image = prefetched,
+							.name  = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:%s (source: %s)", bm_index, g_rt_texture_slot_names[i], paths->textures[i]),
+						});
+					}
+					free(prefetched.pixels);
+					textures_reloaded += 1;
+					g_pf_images += 1;
+				}
+			}
+			else
 			RT_ArenaMemoryScope(&g_thread_arena)
 			{
 				RT_TextureFormat format = g_rt_material_texture_slot_formats[i];
@@ -287,11 +524,11 @@ static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *mate
 				// check for dds extension to already be part of texture path.
 				if (strstr(paths->textures[i], ".dds") || strstr(paths->textures[i], ".png"))
 				{
-					dds_file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s", paths->textures[i]);
+					dds_file = RT_TexturePath(&g_thread_arena, paths->textures[i]);
 				}
 				else
 				{
-					dds_file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.dds", paths->textures[i]);
+					dds_file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.dds", paths->textures[i]));
 				}
 
 				// TODO(daniel): It's dumb that RT_ArenaPrintF doesn't return an RT_String
@@ -305,18 +542,18 @@ static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *mate
 				if (image.pixels)
 				{
 					dds_loaded = true;
+					g_serial_dds++;
 
 					material->textures[i] = RT_UploadTexture(&(RT_UploadTextureParams) {
 						.image = image,
 						.name  = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:%s (source: %s)", bm_index, g_rt_texture_slot_names[i], dds_file),
 					});
 
-					if (i == RT_MaterialTextureSlot_Albedo) material->flags &= ~RT_MaterialFlag_OriginalBitmap;
 					textures_reloaded += 1;
 				}
 			}
 
-			if (!dds_loaded) // dds file not loaded try png
+			if (!have_prefetched && !dds_loaded && paths->textures[i][0]) // dds file not loaded try png
 			{
 				RT_ArenaMemoryScope(&g_thread_arena)
 				{
@@ -325,11 +562,11 @@ static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *mate
 					// check for png extension to already be part of texture path.
 					if (strstr(paths->textures[i], ".png"))
 					{
-						file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s", paths->textures[i]);
+						file = RT_TexturePath(&g_thread_arena, paths->textures[i]);
 					}
 					else
 					{
-						file = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.png", paths->textures[i]);
+						file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.png", paths->textures[i]));
 					}
 
 					RT_TextureFormat format = g_rt_material_texture_slot_formats[i];
@@ -355,16 +592,20 @@ static int RT_LoadMaterialTexturesFromPaths(uint16_t bm_index, RT_Material *mate
 
 					if (image.pixels)
 					{
+						png_loaded = true;
+						g_serial_png++;
+
 						material->textures[i] = RT_UploadTexture(&(RT_UploadTextureParams) {
 							.image = image,
 							.name  = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:%s (source: %s)", bm_index, g_rt_texture_slot_names[i], file),
 						});
 
-						if (i == RT_MaterialTextureSlot_Albedo) material->flags &= ~RT_MaterialFlag_OriginalBitmap;
 						textures_reloaded += 1;
 					}
 				}
 			}
+			if (i == RT_MaterialTextureSlot_Albedo && (dds_loaded || png_loaded))
+				material->flags &= ~RT_MaterialFlag_GameBitmap;
 		}
 	}
 
@@ -377,6 +618,13 @@ void RT_InitAllBitmaps(void)
 	// the indirection of the Textures / ObjBitmaps / ObjBitmapPtrs arrays.
 	// - Daniel 01/03/2023
 
+	double init_t0 = RT_TexNowMs();
+	remove("texload.log");  // texture load timings: a fresh file each launch
+	// The pack picked in Graphics > Use Custom Textures (descent.cfg), layered over Original.
+	snprintf(g_rt_texture_pack, sizeof(g_rt_texture_pack), "%s", GameCfg.UseCustomTextures ? GameCfg.TexturePack : "");
+	con_printf(CON_NORMAL, "Texture pack: %s\n", g_rt_texture_pack[0] ? g_rt_texture_pack : "Original only");
+	RT_FileIndexRebuild();
+
 	// define a list of textures that always need to be loaded (sprites for example that can spawn at anytime)
 	char texture_always_load_list[][13] = //{"none"};
 	{
@@ -384,7 +632,6 @@ void RT_InitAllBitmaps(void)
 		"blob02#0","blob02#1","blob02#2","blob02#3","blob02#4",
 		"blob03#0","blob03#1","blob03#2","blob03#3","blob03#4",
 		"blown01","blown02","blown03","blown04","blown05","blown06","blown07",
-		"boss02#0","boss02#1","boss02#2","boss02#3","boss02#4","boss02#5","boss02#6","boss02#7","boss02#8","boss02#9","boss02#10","boss02#11","boss02#12","boss02#13","boss02#14",
 		"cloak#0","cloak#1","cloak#2","cloak#3","cloak#4","cloak#5","cloak#6","cloak#7","cloak#8","cloak#9","cloak#10","cloak#11","cloak#12","cloak#13","cloak#14","cloak#15",
 		"cmissil1#0","cmissil1#1","cmissil1#2","cmissil1#3","cmissil1#4","cmissil1#5","cmissil1#6","cmissil1#7","cmissil1#8","cmissil1#9","cmissil1#10","cmissil1#11","cmissil1#12","cmissil1#13","cmissil1#14",
 		"cmissil2#0","cmissil2#1","cmissil2#2","cmissil2#3","cmissil2#4","cmissil2#5","cmissil2#6","cmissil2#7","cmissil2#8","cmissil2#9","cmissil2#10","cmissil2#11","cmissil2#12","cmissil2#13","cmissil2#14",
@@ -430,7 +677,6 @@ void RT_InitAllBitmaps(void)
 		"misc068b#0","misc068b#1","misc068b#2","misc068b#3","misc068d#0","misc068d#1","misc068d#2","misc068d#3","misc068d#4","misc068d#5","misc068d#6","misc068d#7","misc068d#8","misc068d#9",
 		"missile",
 		"mmissile#0","mmissile#1","mmissile#2","mmissile#3","mmissile#4","mmissile#5","mmissile#6","mmissile#7","mmissile#8","mmissile#9","mmissile#10","mmissile#11","mmissile#12","mmissile#13","mmissile#14",
-		"mntr04b#0","mntr04b#1","mntr04b#2","mntr04d#0","mntr04d#1","mntr04d#2",
 		"mtrl01#0","mtrl01#1","mtrl01#2","mtrl01#3","mtrl01#4","mtrl01#5","mtrl01#6","mtrl01#7","mtrl01#8","mtrl01#9","mtrl01#10","mtrl01#11","mtrl01#12","mtrl01#13","mtrl01#14","mtrl01#15","mtrl01#16","mtrl01#17",
 		"mtrl02#0","mtrl02#1","mtrl01#2","mtrl02#3","mtrl02#4","mtrl02#5","mtrl02#6","mtrl02#7","mtrl02#8","mtrl02#9","mtrl02#10","mtrl02#11",
 		"mtrl03#0","mtrl03#1","mtrl03#2","mtrl03#3","mtrl03#4","mtrl03#5","mtrl03#6","mtrl03#7","mtrl03#8",
@@ -538,7 +784,7 @@ void RT_InitAllBitmaps(void)
 			material->texture_load_state = RT_MaterialTextureLoadState_Unloaded;
 
 			material->metalness = 0.0f;
-			material->roughness = 0.8f;
+			material->roughness = strncmp(bitmap_name, "rock", 4) == 0 ? 0.95f : 0.8f;
 			material->emissive_color = RT_Vec3FromScalar(1.0f);
 			material->emissive_strength = 1.0f;
 
@@ -553,7 +799,6 @@ void RT_InitAllBitmaps(void)
 			snprintf(paths->metalness_texture, sizeof(paths->metalness_texture), "%s_metallic", bitmap_name);
 			snprintf(paths->roughness_texture, sizeof(paths->roughness_texture), "%s_roughness", bitmap_name);
 			snprintf(paths->emissive_texture, sizeof(paths->emissive_texture), "%s_emissive", bitmap_name);
-			snprintf(paths->height_texture, sizeof(paths->height_texture), "%s_height", bitmap_name);
 
 			// ------------------------------------------------------------------
 
@@ -580,21 +825,120 @@ void RT_InitAllBitmaps(void)
 				// metalness and roughness if it was affected by whether or not there was a metal/roughness map:
 				g_rt_materials_default[bm_index].roughness = material->roughness;
 			}
+
+#if 0
+			if (!RT_RESOURCE_HANDLE_VALID(material->albedo_texture))
+			{
+                uint32_t *pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, bitmap);
+
+                material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
+                    .image.width  = bitmap->bm_w,
+                    .image.height = bitmap->bm_h,
+                    .image.pixels = pixels,
+                    .image.format = g_rt_material_texture_slot_formats[RT_MaterialTextureSlot_Albedo],
+                    .name         = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index),
+                });
+				material->flags |= RT_MaterialFlag_GameBitmap;
+
+#ifdef RT_DUMP_GAME_BITMAPS
+				{
+					const char *png_path = RT_ArenaPrintF(&g_thread_arena, "assets/texture_dump/%s.png", bitmap_name);
+					RT_WritePNGToDisk(png_path, bitmap->bm_w, bitmap->bm_h, 4, pixels, 4*bitmap->bm_w);
+				}
+#endif
+			}
+
+			RT_UpdateMaterial(bm_index, material);
+#endif
 		}
 
-		RT_SyncMaterialStates();
-
 	}
+	double init_scan_ms = RT_TexNowMs() - init_t0;
+	RT_SyncMaterialStates();
+	{
+		FILE *tl = fopen("texload.log", "a");
+		if (tl)
+		{
+			fprintf(tl, "startup: material scan %.0f ms, first texture sync %.0f ms\n", init_scan_ms, RT_TexNowMs() - init_t0 - init_scan_ms);
+			fclose(tl);
+		}
+	}
+
 	piggy_bitmap_page_out_all();
 
 	g_rt_last_texture_update_time = time(NULL);
+	g_rt_materials_initialized = true;
+}
+
+void RT_UpdatePagedIn(void)
+{
+	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
+	{
+		RT_Material* def = &g_rt_materials[bm_index];
+		if (!(GameBitmaps[bm_index].bm_flags & BM_FLAG_PAGED_OUT) &&
+			def->texture_load_state_next == RT_MaterialTextureLoadState_Unloaded)
+			def->texture_load_state_next = GameBitmaps[bm_index].bm_flags & BM_FLAG_PAGED_OUT ? RT_MaterialTextureLoadState_Unloaded : RT_MaterialTextureLoadState_Loaded;
+	}
+}
+
+void RT_UpdateAllBitmaps(void) 
+{
+	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
+	{
+		#if 0
+		grs_bitmap *bitmap = &GameBitmaps[bm_index];
+
+		if (bitmap->bm_w == 0 ||
+			bitmap->bm_h == 0)
+		{
+			continue;
+		}
+		#endif
+
+		RT_Material *material = &g_rt_materials[bm_index];
+		if (!(material->flags & RT_MaterialFlag_GameBitmap))
+			continue;
+
+
+		//if (material->texture_load_state == RT_MaterialTextureLoadState_Loaded)
+			material->texture_load_state = RT_MaterialTextureLoadState_Obsolete;
+
+		#if 0
+		PIGGY_PAGE_IN((bitmap_index){bm_index});
+
+
+		uint32_t *pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, bitmap);
+		
+		#if 0
+		RT_UploadTextureData(material->albedo_texture, &(RT_UploadTextureParams) {
+				.width  = bitmap->bm_w,
+				.height = bitmap->bm_h,
+				.pixels = pixels,
+				.name   = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index),
+				.format = g_rt_material_texture_slot_formats[RT_MaterialTextureSlot_Albedo],
+		});
+		#else
+		RT_ReleaseTexture(material->albedo_texture);
+		material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
+			.image.width = bitmap->bm_w,
+				.image.height = bitmap->bm_h,
+				.image.pixels = pixels,
+				.image.format = g_rt_material_texture_slot_formats[RT_MaterialTextureSlot_Albedo],
+				.name = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index)
+		});
+		#endif
+
+		RT_UpdateMaterial(bm_index, material);
+		#endif
+	}
+	//g_rt_last_texture_update_time = time(NULL);
 }
 
 static bool TextureFileIsOutdated(char *name)
 {
 	RT_ArenaMemoryScope(&g_thread_arena)
 	{
-		char *path = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s", name);
+		char *path = RT_TexturePath(&g_thread_arena, name);
 
 		PHYSFS_Stat stat;
 		if (PHYSFS_stat(path, &stat))
@@ -612,6 +956,7 @@ int RT_ReloadMaterials(void)
 	// Function loads bitmaps changed during runtime
 
 	int textures_reloaded = 0;
+	RT_FileIndexRebuild();  // new or removed files since the last look
 
 	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
 	{
@@ -640,7 +985,8 @@ int RT_ReloadMaterials(void)
 
 		uint32_t needs_reload = 0;
 
-		char *material_definition_path = RT_ArenaPrintF(&g_thread_arena, "assets/textures/%s.material", bitmap_file_name);
+		// TextureFileIsOutdated adds the "assets/textures/" prefix itself.
+		char *material_definition_path = RT_ArenaPrintF(&g_thread_arena, "%s.material", bitmap_file_name);
 		if (TextureFileIsOutdated(material_definition_path))
 		{
 			RT_MaterialPaths new_paths = {0};
@@ -648,7 +994,8 @@ int RT_ReloadMaterials(void)
 
 			for (size_t i = 0; i < RT_MaterialTextureSlot_COUNT; i++)
 			{
-				if (!strncmp(paths->textures[i], new_paths.textures[i], sizeof(paths->textures[i])))
+				// Reload a slot whose texture path changed (this compared for equality before).
+				if (strncmp(paths->textures[i], new_paths.textures[i], sizeof(paths->textures[i])) != 0)
 				{
 					needs_reload |= RT_BITN(i);
 				}
@@ -685,23 +1032,82 @@ int RT_ReloadMaterials(void)
 	return textures_reloaded;
 }
 
+static int bitmap_is_custom(int bm_index)
+{
+#ifdef D2
+	return Bitmap_replacement_data &&
+		(GameBitmaps[bm_index].bm_data >= Bitmap_replacement_data && GameBitmaps[bm_index].bm_data < Bitmap_replacement_data + Bitmap_replacement_size);
+#else
+	return 0;
+#endif
+}
+
 void RT_SyncMaterialStates(void) 
 {
+	int upd = 0;
+
+	ubyte is_obj[MAX_BITMAP_FILES];
 	ubyte is_gauge[MAX_BITMAP_FILES];
 
+	memset(is_obj, 0, sizeof(is_obj));
+	for (int i = 0; i < MAX_OBJ_BITMAPS; i++)
+		is_obj[ObjBitmaps[i].index] = 1;
+
 	memset(is_gauge, 0, sizeof(is_gauge));
-	for (int i = 0; i < MAX_GAUGE_BMS; i++)
+	for (int i = 0; i < MAX_GAUGE_BMS; i++) {
 		is_gauge[Gauges[i].index] = 1;
+#ifdef D2
+		is_gauge[Gauges_hires[i].index] = 1;
+#endif
+	}
 	for (int i = 0; i < Num_cockpits; i++)
 		is_gauge[cockpit_bitmap[i].index] = 1;
-	for (int i = 0; i < N_weapon_types; i++)
+	// Weapon box icons (laser, vulcan, missiles, ...) are 2D HUD art like the
+	// gauges, so their assets/textures/<name>_basecolor.png replacements must
+	// take the same path. Without this they only got a (never drawn) 3D
+	// material and the HUD kept showing the original icon.
+	for (int i = 0; i < N_weapon_types; i++) {
 		if (Weapon_info[i].picture.index)
 			is_gauge[Weapon_info[i].picture.index] = 1;
+#ifdef D2
+		if (Weapon_info[i].hires_picture.index)
+			is_gauge[Weapon_info[i].hires_picture.index] = 1;
+#endif
+	}
+
+	// Materials this sync is about to load (same rule as the load branch below). Only a prediction,
+	// used to decode their PNGs in parallel batches; the loop itself decides as before.
+	double sync_t0 = RT_TexNowMs();
+	RT_FileIndexRebuild();  // picks up files added since the last sync
+	int sync_loaded = 0;
+	g_pf_count = g_pf_pos = 0; g_pf_decode_ms = 0; g_pf_images = 0; g_pf_jobs_total = g_pf_jobs_ok = g_serial_png = g_serial_dds = 0;
+	RT_PrefetchFreeChunk();
+	for (int bm = 1; bm < MAX_BITMAP_FILES; bm++)
+	{
+		RT_Material *m = &g_rt_materials[bm];
+		if (is_gauge[bm] || bitmap_is_custom(bm))
+			continue;
+		if ((m->always_load_texture || m->texture_load_state_next == RT_MaterialTextureLoadState_Loaded) &&
+			m->texture_load_state != RT_MaterialTextureLoadState_Loaded)
+			g_pf_list[g_pf_count++] = (uint16_t)bm;
+	}
+
+	// disable hires material if it is customized
+	for (int bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
+		if (bitmap_is_custom(bm_index) &&
+			g_rt_materials[bm_index].texture_load_state_next == RT_MaterialTextureLoadState_Loaded &&
+			g_rt_materials[bm_index].texture_load_state == RT_MaterialTextureLoadState_Loaded &&
+			(is_gauge[bm_index] ? GameBitmaps[bm_index].dxtexture && GameBitmaps[bm_index].dxtexture->is_png :
+				!(g_rt_materials[bm_index].flags & RT_MaterialFlag_GameBitmap) || RT_RESOURCE_HANDLE_VALID(g_rt_materials[bm_index].emissive_texture)))
+			g_rt_materials[bm_index].texture_load_state = RT_MaterialTextureLoadState_Obsolete;
 
 	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
 	{
 		char bitmap_name[13];
 		piggy_get_bitmap_name(bm_index, bitmap_name);
+
+		//if (strncmp(bitmap_name, "targ", 4) == 0)
+		//	con_printf(CON_NORMAL, "targ %d: %s\n", bm_index, bitmap_name);
 
 		// NOTE(daniel): Substance Designer does not like hashtags in names and
 		// turns them into underscores.
@@ -717,28 +1123,72 @@ void RT_SyncMaterialStates(void)
 		RT_Material* material = &g_rt_materials[bm_index];
 		RT_MaterialPaths* paths = &g_rt_material_paths[bm_index];
 
+		if (material->texture_load_state_next == RT_MaterialTextureLoadState_Unloaded || material->texture_load_state == RT_MaterialTextureLoadState_Obsolete)
+		{
+			if (is_gauge[bm_index]) {
+				if (material->texture_load_state == RT_MaterialTextureLoadState_Obsolete) {
+					if (GameBitmaps[bm_index].dxtexture && GameBitmaps[bm_index].dxtexture->is_png)
+						dx12_freebmtexture(&GameBitmaps[bm_index]);
+					material->texture_load_state = RT_MaterialTextureLoadState_Unloaded;
+				}
+			} else if (material->texture_load_state == RT_MaterialTextureLoadState_Obsolete ||
+				!(material->flags & RT_MaterialFlag_GameBitmap)) // unload hires to make space
+			{
+				// Unload the material
+				for (size_t i = 0; i < RT_MaterialTextureSlot_COUNT; i++)
+				{
+					if (RT_RESOURCE_HANDLE_VALID(material->textures[i]))
+						RT_ReleaseTexture(material->textures[i]);
+					material->textures[i] = RT_RESOURCE_HANDLE_NULL;
+				}
+				material->texture_load_state = RT_MaterialTextureLoadState_Unloaded;
+				material->flags &= ~RT_MaterialFlag_GameBitmap;
+
+				RT_UpdateMaterial(bm_index, material);
+				upd++;
+
+				if (GameBitmaps[bm_index].dxtexture && GameBitmaps[bm_index].dxtexture->w != GameBitmaps[bm_index].bm_w)
+					dx12_freebmtexture(&GameBitmaps[bm_index]);
+			}
+			if (material->texture_load_state_next == RT_MaterialTextureLoadState_Unloaded)
+				continue;
+		}
+
 		if (is_gauge[bm_index]) {
-			if  (material->texture_load_state != RT_MaterialTextureLoadState_Loaded && !GameBitmaps[bm_index].dxtexture) {
+			if (!bitmap_is_custom(bm_index) &&
+				(material->texture_load_state != RT_MaterialTextureLoadState_Loaded ||
+				!GameBitmaps[bm_index].dxtexture || GameBitmaps[bm_index].dxtexture->is_png)) {
 				dx12_load_png(&GameBitmaps[bm_index], bitmap_name);
-				material->texture_load_state = RT_MaterialTextureLoadState_Loaded;
+				material->texture_load_state = GameBitmaps[bm_index].dxtexture && GameBitmaps[bm_index].dxtexture->is_png ?
+					RT_MaterialTextureLoadState_Loaded : RT_MaterialTextureLoadState_Unloaded;
 			}
 			continue;
 		}
 
-		if (material->always_load_texture || ( material->texture_load_state != material->texture_load_state_next))
+		if (!bitmap_is_custom(bm_index) && (material->always_load_texture || ( material->texture_load_state != material->texture_load_state_next)))
 		{
 			if ((material->always_load_texture && material->texture_load_state == RT_MaterialTextureLoadState_Unloaded) || (material->texture_load_state == RT_MaterialTextureLoadState_Unloaded && material->texture_load_state_next == RT_MaterialTextureLoadState_Loaded ) )
 			{
 				// Load the material
+				RT_PrefetchFor(bm_index);  // decodes this material and the next few in parallel
+				sync_loaded++;
 
 				RT_ArenaMemoryScope(&g_thread_arena)
 				{
 					
 					RT_LoadMaterialTexturesFromPaths(bm_index, material, paths, ~0u);
 					
+					if (is_obj[bm_index]) {
+						material->metalness = 0.64f;
+						material->roughness = 0.64f;
+					}
+
 					material->texture_load_state = RT_MaterialTextureLoadState_Loaded;
 
 					RT_UpdateMaterial(bm_index, material);
+
+					if (RT_RESOURCE_HANDLE_VALID(material->albedo_texture))
+						material->flags &= ~RT_MaterialFlag_GameBitmap;
 				}
 			}
 			else if (!material->always_load_texture && (material->texture_load_state == RT_MaterialTextureLoadState_Loaded && material->texture_load_state_next == RT_MaterialTextureLoadState_Unloaded) )
@@ -746,14 +1196,19 @@ void RT_SyncMaterialStates(void)
 				// Unload the material
 				for (size_t i = 0; i < RT_MaterialTextureSlot_COUNT; i++)
 				{
-					if (RT_RESOURCE_HANDLE_VALID(material->textures[i]))
+					if (RT_RESOURCE_HANDLE_VALID(material->textures[i])) {
 						RT_ReleaseTexture(material->textures[i]);
+						material->textures[i] = RT_RESOURCE_HANDLE_NULL;
+					}
 							
 				}
 				material->texture_load_state = RT_MaterialTextureLoadState_Unloaded;
+				material->flags &= ~RT_MaterialFlag_GameBitmap;
 
 				RT_UpdateMaterial(bm_index, material);
-				
+				upd++;
+
+#if 0
 				// load the original low res texture (for the material viewer)
 				RT_ArenaMemoryScope(&g_thread_arena)
 				{
@@ -779,14 +1234,14 @@ void RT_SyncMaterialStates(void)
 
 					uint32_t* pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, bitmap);
 
-					material->flags |= RT_MaterialFlag_OriginalBitmap;
-                    material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
+					material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
 						.image.width = bitmap->bm_w,
 							.image.height = bitmap->bm_h,
 							.image.pixels = pixels,
 							.image.format = g_rt_material_texture_slot_formats[RT_MaterialTextureSlot_Albedo],
-							.name = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index),
+							.name = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index)
 					});
+					material->flags |= RT_MaterialFlag_GameBitmap;
 
 #ifdef RT_DUMP_GAME_BITMAPS
 					{
@@ -797,6 +1252,8 @@ void RT_SyncMaterialStates(void)
 				}
 
 				RT_UpdateMaterial(bm_index, material);
+				upd++;
+#endif
 			}
 		}
 
@@ -822,21 +1279,22 @@ void RT_SyncMaterialStates(void)
 					bitmap = rle_expand_texture(bitmap);
 				}
 
-				if (bitmap->bm_flags & BM_FLAG_RLE)
-				{
-					bitmap = rle_expand_texture(bitmap);
-				}
-
 				uint32_t* pixels = dx12_load_bitmap_pixel_data(&g_thread_arena, bitmap);
 
-				material->flags |= RT_MaterialFlag_OriginalBitmap;
-                    material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
+				material->albedo_texture = RT_UploadTexture(&(RT_UploadTextureParams) {
 					.image.width = bitmap->bm_w,
 						.image.height = bitmap->bm_h,
 						.image.pixels = pixels,
 						.image.format = g_rt_material_texture_slot_formats[RT_MaterialTextureSlot_Albedo],
 						.name = RT_ArenaPrintF(&g_thread_arena, "Game Texture %hu:basecolor (original)", bm_index),
 				});
+
+				if (is_obj[bm_index]) {
+					material->metalness = 0.64f;
+					material->roughness = 0.64f;
+				}
+
+				material->flags |= RT_MaterialFlag_GameBitmap;
 
 #ifdef RT_DUMP_GAME_BITMAPS
 				{
@@ -847,8 +1305,88 @@ void RT_SyncMaterialStates(void)
 			}
 			
 			RT_UpdateMaterial(bm_index, material);
+			upd++;
 		}
 	}
 
-	piggy_bitmap_page_out_all();
+	if (upd)
+		RT_Flush();
+
+	RT_PrefetchFreeChunk();  // anything predicted but not used
+	if (sync_loaded || RT_TexNowMs() - sync_t0 > 100)
+	{
+		double total_ms = RT_TexNowMs() - sync_t0;
+		con_printf(CON_NORMAL, "Textures: %d materials, %d images in %.0f ms (decode %.0f ms on %d threads)\n",
+			sync_loaded, g_pf_images, total_ms, g_pf_decode_ms, RT_TexWorkerCount() + 1);
+		FILE *tl = fopen("texload.log", "a");  // the game log is buffered; this line is always on disk
+		if (tl)
+		{
+			time_t now = time(NULL);
+			char stamp[32];
+			strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+			fprintf(tl, "%s  pack '%s': %d materials, %d images in %.0f ms (decode %.0f ms on %d threads; %d serial)\n",
+				stamp, g_rt_texture_pack[0] ? g_rt_texture_pack : "Original", sync_loaded, g_pf_images, total_ms,
+				g_pf_decode_ms, RT_TexWorkerCount() + 1, g_serial_png + g_serial_dds);
+			fclose(tl);
+		}
+	}
+
+	//piggy_bitmap_page_out_all();
+}
+
+void RT_MarkMaterialObsolete(int bm_index)
+{
+	//if (g_rt_materials[bm_index].texture_load_state == RT_MaterialTextureLoadState_Loaded)
+		g_rt_materials[bm_index].texture_load_state = RT_MaterialTextureLoadState_Obsolete;
+}
+
+// Switches the texture pack (NULL/"" = Original only). Every material is rebuilt from its
+// defaults + Original + the new pack, and whatever is loaded right now is reloaded.
+void RT_SetTexturePack(const char *name)
+{
+	if (!name)
+		name = "";
+	if (!strcmp(name, g_rt_texture_pack))
+		return;
+	snprintf(g_rt_texture_pack, sizeof(g_rt_texture_pack), "%s", name);
+	con_printf(CON_NORMAL, "Texture pack: %s\n", g_rt_texture_pack[0] ? g_rt_texture_pack : "Original only");
+	RT_FileIndexRebuild();
+
+	if (!g_rt_materials_initialized)
+		return; // RT_InitAllBitmaps reads it
+
+	for (uint16_t bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
+	{
+		if (GameBitmaps[bm_index].bm_w == 0 || GameBitmaps[bm_index].bm_h == 0)
+			continue;
+
+		RT_Material *material = &g_rt_materials[bm_index];
+		const RT_Material old = *material;
+
+		// Back to the defaults, keeping what is loaded and the load bookkeeping.
+		*material = g_rt_materials_default[bm_index];
+		for (size_t i = 0; i < RT_MaterialTextureSlot_COUNT; i++)
+			material->textures[i] = old.textures[i];
+		material->texture_load_state      = old.texture_load_state;
+		material->texture_load_state_next = old.texture_load_state_next;
+		material->always_load_texture     = old.always_load_texture;
+		material->flags = (material->flags & ~RT_MaterialFlag_GameBitmap) | (old.flags & RT_MaterialFlag_GameBitmap);
+
+		g_rt_material_paths[bm_index] = g_rt_material_paths_default[bm_index];
+		memset(&g_rt_material_paths_exist[bm_index], 0, sizeof(g_rt_material_paths_exist[bm_index]));
+
+		RT_ParseMaterialDefinitionFile(bm_index, material, &g_rt_material_paths[bm_index], NULL, NULL);
+		RT_ArenaMemoryScope(&g_thread_arena)
+		{
+			RT_VerifyMaterialTexturesFromPaths(bm_index, &g_rt_material_paths[bm_index], &g_rt_material_paths_exist[bm_index], ~0u);
+		}
+
+		if (material->texture_load_state == RT_MaterialTextureLoadState_Loaded)
+			material->texture_load_state = RT_MaterialTextureLoadState_Obsolete; // reloaded below
+		else
+			RT_UpdateMaterial(bm_index, material);
+	}
+
+	RT_SyncMaterialStates();
+	g_rt_last_texture_update_time = time(NULL);
 }

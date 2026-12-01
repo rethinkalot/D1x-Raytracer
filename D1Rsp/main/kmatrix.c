@@ -134,7 +134,7 @@ void kmatrix_draw_names(int *sorted)
 	for (j=0; j<N_players; j++)
 	{
 		if (Game_mode & GM_TEAM)
-			color = get_color_for_team(sorted[j], 0);
+			color = get_color_for_team(sorted[j]);
 		else
 			color = get_color_for_player(sorted[j], 0);//sorted[j];
 
@@ -213,7 +213,7 @@ void kmatrix_redraw(kmatrix_screen *km)
 		for (i=0; i<N_players; i++ )
 		{
 			if (Game_mode & GM_TEAM)
-				color = get_color_for_team(sorted[i], 0);
+				color = get_color_for_team(sorted[i]);
 			else
 				color = get_color_for_player(sorted[i], 0);//sorted[j];
 
@@ -296,7 +296,7 @@ int kmatrix_handler(window *wind, d_event *event, kmatrix_screen *km)
 			break;
 			
 		case EVENT_WINDOW_DRAW:
-			timer_delay2(50);
+			menu_frame_delay();
 
 			if (km->network)
 				multi_do_protocol_frame(0, 1);
@@ -305,9 +305,10 @@ int kmatrix_handler(window *wind, d_event *event, kmatrix_screen *km)
 
 			// Check if all connected players are also looking at this screen ...
 			for (i = 0; i < MAX_PLAYERS; i++)
-				if (Players[i].connected)
-					if (Players[i].connected != CONNECT_END_MENU && Players[i].connected != CONNECT_DIED_IN_MINE)
-						km->playing = 1;
+				if (Netgame.max_numobservers == 0 || i != OBSERVER_PLAYER_ID)
+					if (Players[i].connected)
+						if (Players[i].connected != CONNECT_END_MENU && Players[i].connected != CONNECT_DIED_IN_MINE)
+							km->playing = 1;
 			
 			// ... and let the reactor blow sky high!
 			if (!km->playing)
@@ -323,7 +324,11 @@ int kmatrix_handler(window *wind, d_event *event, kmatrix_screen *km)
 				if (km->network)
 					multi_send_endlevel_packet();  // make sure
 				
-				window_close(wind);
+				// numobservers is not reset here: observers keep their slots across maps, and zeroing
+				// the count hid them from the HUD list while they were still in the game
+
+				if (window_exists(wind))
+					window_close(wind);
 				break;
 			}
 
@@ -336,10 +341,6 @@ int kmatrix_handler(window *wind, d_event *event, kmatrix_screen *km)
 			break;
 			
 		case EVENT_WINDOW_CLOSE:
-			if (Game_wind) {
-				window_set_visible(Game_wind, 0); // hack to avoid flash of game screen
-				gr_clear_canvas(BM_XRGB(0, 0, 0));
-			}
 			game_flush_inputs();
 			newmenu_free_background();
 			break;

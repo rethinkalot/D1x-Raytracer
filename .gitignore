@@ -97,3 +97,10 @@ CMakeUserPresets.json
 CLAUDE.md
 .claude/
 D1sp/build/
+
+# Texture packs and game exes ship separately (shared folders / DXA / release), not in git
+D1Rsp/assets/textures/XTextures/
+D1Rsp/assets/textures/ZTextures/
+D2Rsp/assets/textures/RTXRethink/
+D2Rsp/assets/textures/RTXDmax/
+*.exe

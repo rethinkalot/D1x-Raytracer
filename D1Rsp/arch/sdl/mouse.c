@@ -5,7 +5,7 @@
  */
 
 #include <string.h>
-#include <SDL/SDL.h>
+#include <SDL.h>
 
 #include "fix.h"
 #include "timer.h"
@@ -14,10 +14,12 @@
 #include "mouse.h"
 #include "playsave.h"
 #include "args.h"
+#ifdef OGL
+#include "gr.h"
+#endif
 #ifdef RT_DX12
 #include "VRMirrorLayout.h"
 #endif
-#include "logger.h"
 
 static struct mouseinfo {
 	ubyte  button_state[MOUSE_MAX_BUTTONS];
@@ -99,7 +101,7 @@ void mouse_button_handler(SDL_MouseButtonEvent *mbe)
 		
 		if (event2.dz)
 		{
-			// RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event EVENT_MOUSE_MOVED, relative motion %d,%d,%d\n",
+			//con_printf(CON_DEBUG, "Sending event EVENT_MOUSE_MOVED, relative motion %d,%d,%d\n",
 			//		   event2.dx, event2.dy, event2.dz);
 			event_send((d_event *)&event2);
 		}
@@ -109,10 +111,10 @@ void mouse_button_handler(SDL_MouseButtonEvent *mbe)
 	
 	event.type = (mbe->state == SDL_PRESSED) ? EVENT_MOUSE_BUTTON_DOWN : EVENT_MOUSE_BUTTON_UP;
 	event.button = button;
-
+	
 	#ifdef RT_MOUSE_LOG
-	RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event %s, button %d, coords %d,%d,%d\n",
-		   (mbe->state == SDL_PRESSED) ? "EVENT_MOUSE_BUTTON_DOWN" : "EVENT_MOUSE_BUTTON_UP", event.button, Mouse.x, Mouse.y, Mouse.z);
+	con_printf(CON_DEBUG, "Sending event %s, button %d, coords %d,%d,%d\n",
+			   (mbe->state == SDL_PRESSED) ? "EVENT_MOUSE_BUTTON_DOWN" : "EVENT_MOUSE_BUTTON_UP", event.button, Mouse.x, Mouse.y, Mouse.z);
 	#endif // RT_MOUSE_LOG
 
 	event_send((d_event *)&event);
@@ -125,8 +127,8 @@ void mouse_button_handler(SDL_MouseButtonEvent *mbe)
 			event.type = EVENT_MOUSE_DOUBLE_CLICKED;
 			//event.button = button; // already set the button
 			#ifdef RT_MOUSE_LOG
-			RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event EVENT_MOUSE_DOUBLE_CLICKED, button %d, coords %d,%d\n",
-				   event.button, Mouse.x, Mouse.y);
+			con_printf(CON_DEBUG, "Sending event EVENT_MOUSE_DOUBLE_CLICKED, button %d, coords %d,%d\n",
+					   event.button, Mouse.x, Mouse.y);
 			#endif // RT_MOUSE_LOG
 
 			event_send((d_event *)&event);
@@ -140,9 +142,6 @@ void mouse_motion_handler(SDL_MouseMotionEvent *mme)
 {
 	d_event_mouse_moved event;
 	
-	if (GameArg.CtlNoMouse)
-		return;
-
 	Mouse.cursor_time = timer_query();
 	Mouse.x += mme->xrel;
 	Mouse.y += mme->yrel;
@@ -154,12 +153,9 @@ void mouse_motion_handler(SDL_MouseMotionEvent *mme)
 	
 	Mouse.old_delta_x = event.dx;
 	Mouse.old_delta_y = event.dy;
-
-	#ifdef RT_MOUSE_LOG
-	RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event EVENT_MOUSE_MOVED, relative motion %d,%d,%d\n",
-			   event.dx, event.dy, event.dz);
-	#endif // RT_MOUSE_LOG
-
+	
+	//con_printf(CON_DEBUG, "Sending event EVENT_MOUSE_MOVED, relative motion %d,%d,%d\n",
+	//		   event.dx, event.dy, event.dz);
 	event_send((d_event *)&event);
 }
 
@@ -189,6 +185,9 @@ void mouse_get_pos( int *x, int *y, int *z )
 	*x=Mouse.x;
 	*y=Mouse.y;
 	*z=Mouse.z;
+#ifdef OGL
+	gr_window_to_game(x, y);
+#endif
 #ifdef RT_DX12
     if(GameArg.SysOpenVR) {
         SDL_Surface* video=SDL_GetVideoSurface();
@@ -274,9 +273,9 @@ void mouse_cursor_autohide()
 
 	if (Mouse.cursor_enabled)
 	{
-		if ((Mouse.cursor_time + (F1_0 * 2)) >= timer_query() && hidden_time + (F1_0 / 2) < timer_query() && !show)
+		if ( (Mouse.cursor_time + (F1_0*2)) >= timer_query() && hidden_time + (F1_0/2) < timer_query() && !show)
 			SDL_ShowCursor(SDL_ENABLE);
-		else if ((Mouse.cursor_time + (F1_0 * 2)) < timer_query() && show)
+		else if ( (Mouse.cursor_time + (F1_0*2)) < timer_query() && show)
 		{
 			SDL_ShowCursor(SDL_DISABLE);
 			hidden_time = timer_query();

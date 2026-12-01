@@ -18,10 +18,12 @@
 #define RT_PIXEL_DEBUG 0 // TODO(daniel): Make this be dependent on the build configuration and make it stand out in the GPU profiler so you can tell it apart from actual work
 #define GROUP_X 16
 #define GROUP_Y 16
-#define DIRECT_GROUP_X 8
-#define DIRECT_GROUP_Y 4
+// Ray queries hold substantially more per-thread state than image filters.
+// Smaller indirect groups allow more independent groups to occupy an SM.
 #define INDIRECT_GROUP_X 8
 #define INDIRECT_GROUP_Y 4
+#define DIRECT_GROUP_X 8
+#define DIRECT_GROUP_Y 4
 #define BLUE_NOISE_TEX_COUNT 16
 
 // GlobalDebugFlags
@@ -52,7 +54,6 @@ struct Material
 	uint   metalness_index;
 	uint   roughness_index;
 	uint   emissive_index;
-	uint   height_index;
 	uint   flags;
 	float  metalness_factor;
 	float  roughness_factor;
@@ -99,10 +100,8 @@ struct GlobalConstantBuffer
 
 	// Viewport offset, effectively offsets the center of the viewport after projecting
 	float    viewport_offset_y;
-
-	// What segment/cube is viewer in
-	int ray_segment;
-	bool external;
+	int      ray_segment;
+	bool     external;
 };
 
 struct GenMipMapSettings

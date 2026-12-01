@@ -30,6 +30,7 @@ typedef struct Cfg
 	ubyte MusicVolume;
 	int ReverseStereo;
 	int OrigTrackOrder;
+	int HDSounds; // D1: D2 Sound Occlusion: closed doors block sound, and Sounds/HD/d2_*.wav versions play
 	int MusicType;
 	int CMLevelMusicPlayOrder;
 	int CMLevelMusicTrack[2];
@@ -44,10 +45,43 @@ typedef struct Cfg
 	int AspectY;
 	int WindowMode;
 	int TexFilt;
-	int VSync;
+	// VSync -- VESTIGIAL, IGNORED.
+//
+// This used to be an in-game "VSync" checkbox, but it never actually controlled
+// vsync: GameCfg.VSync was never passed to SDL or to the graphics driver, so
+// every use of it was just
+// `GameCfg.VSync ? MAXIMUM_FPS : PlayerCfg.maxFps`. Checking the box therefore
+// only overrode the user's Framerate setting (and could push the rate past their
+// chosen cap). The menu option has been removed; see menu.c.
+//
+// Real vsync is the graphics driver's concern and applies when VSync is switched
+// on in the GPU control panel, entirely independent of this field.
+//
+// The field is retained only so that existing d1x.cfg files containing a
+// "VSync=" line still parse without error. The value is never read for behaviour.
+int VSync;
 	int Multisample;
+	int UseCustomModels;
+	int UseCustomTextures;
+	char TexturePack[64]; // raytracer: folder in assets/textures used when UseCustomTextures is on ("" = Original only)
+	char RenderProfile[64]; // raytracer: active file in assets/render_presets ("" = none picked yet)
+	// Reduced palette flash effects (damage flashes, weapon pickup flashes and
+	// the fusion charge flash). Local graphics setting, independent of the
+	// multiplayer netgame flag of the same name -- see reduced_flash_wanted()
+	// in game.c for how the two combine.
+	int ReducedFlash;
 	int FPSIndicator;
 	int Grabinput;
+	int ClassicDepth;
+	int FOV; // horizontal field of view, 90-120 (Graphics menu)
+	int BorderlessWindow;
+	int GamePort; // Join Manually GAME PORT: the port games are searched on; 0 = use -udp_gameport or the default
+	// Screen Resolution menu "use custom values": while on, the list shows only the ResFilterW:ResFilterH
+	// shape (0 = every shape) plus up to 2 custom resolutions (SM() modes, 0 = empty)
+	int ResCustom;
+	int ResFilterW;
+	int ResFilterH;
+	u_int32_t ResExtra[2];
 } __pack__ Cfg;
 
 extern struct Cfg GameCfg;

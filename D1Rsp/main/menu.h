@@ -26,20 +26,26 @@ extern void show_menus(void);
 
 // called once at program startup to get the player's name
 extern int RegisterPlayer();
+extern void res_startup_check(void); // startup: hold back a saved resolution far bigger than the monitor
+extern void res_startup_ask(void);   // then ask whether to use it
 
 // returns number of item chosen
 extern int DoMenu();
 extern void do_options_menu();
 extern int select_demo(void);
+#define Menu_pcx_name_org (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("menuh.pcx",1))?"menuh.pcx":"menu.pcx")
+#define STARS_BACKGROUND (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("starsb.pcx",1))?"starsb.pcx":"stars.pcx")
+
 #if RT_DX12
 #define Menu_pcx_name (PHYSFSX_exists("assets/splash-logo/MenuRaytraced.png", 1) ? \
 	"assets/splash-logo/MenuRaytraced.png" : \
-	(((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("menuh.pcx",1))?"menuh.pcx":"menu.pcx"))
+	Menu_pcx_name_org)
 #else
-#define Menu_pcx_name (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("menuh.pcx",1))?"menuh.pcx":"menu.pcx")
+#define Menu_pcx_name Menu_pcx_name_org
 #endif
-#define STARS_BACKGROUND (((SWIDTH>=640&&SHEIGHT>=480) && PHYSFSX_exists("starsb.pcx",1))?"starsb.pcx":"stars.pcx")
 
 extern char *menu_difficulty_text[];
+
+extern void get_color_name(char* color_name, int color_name_length, int color_value, int use_alternate_colors);
 
 #endif

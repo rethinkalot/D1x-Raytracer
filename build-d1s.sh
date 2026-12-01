@@ -11,4 +11,7 @@ mkdir -p /c/Games/D1x3
 taskkill //F //IM D1x-Redux-Slikenet3.exe >/dev/null 2>&1; sleep 1
 cp -v build/main/d1x-redux.exe /c/Games/D1x3/D1x-Redux-Slikenet3.exe || exit 1
 cp -v build/main/*.dll /c/Games/D1x3/ 2>/dev/null
+# DMAX's 3D cockpit (F3) + VR: assets/cockpit_prototype.gltf with its .bin and textures
+mkdir -p /c/Games/D1x3/assets
+cp -r assets/cockpit_prototype.gltf assets/cockpit_prototype.bin assets/cockpit_textures /c/Games/D1x3/assets/ || exit 1
 echo "Confirm Complete"

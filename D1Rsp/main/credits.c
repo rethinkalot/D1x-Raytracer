@@ -23,6 +23,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include <stdarg.h>
 #include <ctype.h>
 
+#include "dxxerror.h"
 #include "pstypes.h"
 #include "gr.h"
 #include "window.h"
@@ -41,10 +42,9 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "songs.h"
 #include "menu.h"
 #include "config.h"
-#include "logger.h"
 
 #ifdef RT_DX12
-#include "Renderer.h"
+#include "RTgr.h"
 #endif
 
 #define ROW_SPACING			(SHEIGHT / 17)
@@ -129,7 +129,6 @@ int credits_handler(window *wind, d_event *event, credits *cr)
 			}
 
 #ifdef RT_DX12
-			RT_GetRendererIO()->delta_time = f2fl(FrameTime);
 			RT_BeginFrame();
 			RT_StartImGuiFrame();
 #endif
@@ -237,7 +236,7 @@ void credits_show(char *credits_filename)
 		sprintf(nfile, "%s.txb", filename);
 		cr->file = PHYSFSX_openReadBuffered(nfile);
 		if (cr->file == NULL)
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Missing CREDITS.TEX and CREDITS.TXB file\n");
+			Error("Missing CREDITS.TEX and CREDITS.TXB file\n");
 		cr->have_bin_file = 1;
 	}
 

@@ -1,4 +1,4 @@
-# CMakeList.txt : Cmake project for including the RT code
+﻿# CMakeList.txt : Cmake project for including the RT code
 cmake_minimum_required (VERSION 3.8)
 
 set(ENV{RT_EXT_CODE_DIR}

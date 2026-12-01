@@ -6,6 +6,10 @@
 #include "gr.h"
 #include "RTgr.h"
 #include "RTmaterials.h"
+#include "console.h"
+#include "config.h"
+#include <io.h>
+#include <direct.h>
 
 #include "Core/Arena.h"
 #include "Core/Config.h"
@@ -200,6 +204,86 @@ RT_LightDefinition g_light_definitions[] =
 		.spot_angle = 0.3f,
 		.spot_softness = 0.2f,
 	},
+	{
+		.name = "misc082#0",
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,0.5f,2.f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc083#0",
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {2.f,2.f,0.5f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc084#0",
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {2.f,0.5f,0.5f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#0", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#1", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#2", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#3", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#4", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc060#5", // Z monitor sign: low green/white flashing glow (level.c RT_FlashSignLights)
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {0.5f,1.5f,0.6f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
+	{
+		.name = "misc086",
+		.kind = RT_LightKind_Area_Rect,
+		.emission = {2.f,2.f,2.f},
+		.radius = 0.8f,
+		.spot_angle = 0.3f,
+		.spot_softness = 0.2f,
+	},
 	// Blue lights on metl material.
 	{
 		.name = "metl078",
@@ -252,10 +336,131 @@ static RT_HeadlightSettings g_default_headlights = {
 	.skew_horz       = 0.1f,
 	.skew_vert       = 0.06f,
 	.radius          = 0.05f,
-	.brightness      = 1.5f,
+	.brightness      = 1.4f,
 	.spot_angle      = 0.05f,
 	.spot_softness   = 0.05f,
 };
+
+// ------------------------------------------------------------------
+// Per-profile lights (see Lights.h)
+
+static char g_rt_lights_profile[64];
+static bool g_rt_lights_profile_set;
+static char g_rt_lights_save_target[64];
+static bool g_rt_lights_save_target_set;
+
+static void RT_LightsProfileFromName(char *out, size_t out_size, const char *render_profile)
+{
+	size_t len;
+	snprintf(out, out_size, "%s", render_profile ? render_profile : "");
+	len = strlen(out);
+	if (len > 5 && !_stricmp(out + len - 5, ".vars"))
+		out[len - 5] = 0;
+}
+
+const char *RT_LightsProfile(void)
+{
+	if (!g_rt_lights_profile_set)
+	{
+		RT_LightsProfileFromName(g_rt_lights_profile, sizeof(g_rt_lights_profile), GameCfg.RenderProfile);
+		g_rt_lights_profile_set = true;
+	}
+	return g_rt_lights_profile;
+}
+
+void RT_SetLightsProfileName(const char *render_profile)
+{
+	RT_LightsProfileFromName(g_rt_lights_profile, sizeof(g_rt_lights_profile), render_profile);
+	g_rt_lights_profile_set = true;
+}
+
+char *RT_LightsLoadPath(RT_Arena *arena, const char *file)
+{
+	const char *profile = RT_LightsProfile();
+	if (profile[0])
+	{
+		char *path = RT_ArenaPrintF(arena, "lights/%s/%s", profile, file);
+		FILE *f = fopen(path, "rb");
+		if (f)
+		{
+			fclose(f);
+			return path;
+		}
+	}
+	return RT_ArenaPrintF(arena, "lights/%s", file);
+}
+
+char *RT_LightsSavePath(RT_Arena *arena, const char *file)
+{
+	const char *target = g_rt_lights_save_target_set ? g_rt_lights_save_target : RT_LightsProfile();
+	_mkdir("lights");
+	if (target[0])
+	{
+		_mkdir(RT_ArenaPrintF(arena, "lights/%s", target));
+		return RT_ArenaPrintF(arena, "lights/%s/%s", target, file);
+	}
+	return RT_ArenaPrintF(arena, "lights/%s", file);
+}
+
+void RT_SetLightsSaveTarget(const char *profile)
+{
+	g_rt_lights_save_target_set = profile != NULL;
+	if (profile)
+		RT_LightsProfileFromName(g_rt_lights_save_target, sizeof(g_rt_lights_save_target), profile);
+}
+
+bool RT_LightsSaveToProfilePopup(const char *popup_id)
+{
+	bool picked = false;
+	if (igBeginPopup(popup_id, 0))
+	{
+		struct _finddata_t fd;
+		intptr_t find;
+
+		// Top line: the profile you're on, one click to save to it.
+		if (RT_LightsProfile()[0])
+		{
+			char current_label[128];
+			snprintf(current_label, sizeof(current_label), "Save to profile: %s (current)", RT_LightsProfile());
+			if (igSelectable_Bool(current_label, false, 0, (ImVec2){0, 0}))
+			{
+				RT_SetLightsSaveTarget(RT_LightsProfile());
+				picked = true;
+				igCloseCurrentPopup();
+			}
+		}
+		else
+		{
+			igTextUnformatted("Save to profile:", NULL);
+		}
+		igSeparator();
+		find = _findfirst("assets/render_presets/*.vars", &fd);
+		if (find != -1)
+		{
+			do
+			{
+				char name[64];
+				RT_LightsProfileFromName(name, sizeof(name), fd.name);
+				if (igSelectable_Bool(name, false, 0, (ImVec2){0, 0}))
+				{
+					RT_SetLightsSaveTarget(name);
+					picked = true;
+					igCloseCurrentPopup();
+				}
+			} while (_findnext(find, &fd) == 0);
+			_findclose(find);
+		}
+		igSeparator();
+		if (igSelectable_Bool("Shared (all profiles)", false, 0, (ImVec2){0, 0}))
+		{
+			RT_SetLightsSaveTarget("");
+			picked = true;
+			igCloseCurrentPopup();
+		}
+		igEndPopup();
+	}
+	return picked;
+}
 
 void RT_InitLightStuff()
 {
@@ -271,7 +476,7 @@ void RT_InitLightStuff()
 
 void RT_ResetLightSettings()
 {
-	g_light_multiplier_default = g_light_multiplier = 1.0f;
+	g_light_multiplier_default = g_light_multiplier = 1.419883f; // shipped default (global_lights.vars overrides)
 
 	memcpy(g_light_definitions, g_default_light_definitions, sizeof(g_default_light_definitions));
 	g_pending_light_update = true;
@@ -279,34 +484,36 @@ void RT_ResetLightSettings()
 	RT_SetSettingsNotification(&g_lights_notification, "Reset Light Settings", (ImVec4){0.5f, 0.7f, 1.0f, 1.0f});
 }
 
-int RT_IsLight(int tmap) 
+// Bitmap index of each light definition's texture. RT_IsLight runs for every
+// side of every segment at level load; looking the names up each time cost
+// RT_ARRAY_COUNT(g_light_definitions) bitmap-name searches per side.
+static int  g_light_bitmap_index[RT_ARRAY_COUNT(g_light_definitions)];
+static bool g_light_bitmaps_cached;
+
+void RT_CacheLightBitmaps(void)
 {
-	char name[13] = {0};
-
-	//piggy_get_bitmap_name(Textures[tmap].index, name);
-	//printf("texture index:%d, texture name:%s\n", tmap, name);
-
-
-
-	//TODO: If this starts to become a performance bottleneck, add a hashmap so the lookups can be done in O(1)
 	for (int i = 0; i < RT_ARRAY_COUNT(g_light_definitions); i++)
 	{
-		//NOTE (sam)
-		//Local char array to avoid write access violation on string literals.
 		char lChar[128] = { 0 };
 		size_t sSize = strlen(g_light_definitions[i].name);
 		if (sSize > 127)
-		{
 			sSize = 127;
-			RT_LOG(RT_LOGSERVERITY_ASSERT, "Hashtable search has a string that is bigger then 127 bytes.");
-		}
-
 		memcpy(lChar, g_light_definitions[i].name, sSize);
+		g_light_bitmap_index[i] = piggy_find_bitmap(lChar).index;
+	}
+	g_light_bitmaps_cached = true;
+}
 
-		bitmap_index game_texture = piggy_find_bitmap(lChar);
-		if (game_texture.index == Textures[tmap].index && game_texture.index > 0) {
+int RT_IsLight(int tmap) 
+{
+	if (!g_light_bitmaps_cached)
+		RT_CacheLightBitmaps();
+
+	const int texture_index = Textures[tmap].index;
+	for (int i = 0; i < RT_ARRAY_COUNT(g_light_definitions); i++)
+	{
+		if (g_light_bitmap_index[i] == texture_index && texture_index > 0)
 			return i;
-		}
 	}
 
 	return -1;
@@ -376,7 +583,12 @@ void RT_ShowLightMenu()
 
 		if (igButton("Save Settings", (ImVec2){0, 0}))
 		{
+			igOpenPopup_Str("SaveHeadlightsTo", 0);
+		}
+		if (RT_LightsSaveToProfilePopup("SaveHeadlightsTo"))
+		{
 			RT_SaveHeadLightSettings();
+			RT_SetLightsSaveTarget(NULL);
 		}
 
 		igSameLine(0.0f, -1.0f);
@@ -393,10 +605,10 @@ void RT_ShowLightMenu()
 		igSliderFloat("Vertical Position Offset", &h->pos_offset_vert, -5.0f, 5.0f, "%.02f", 0);
 		igSliderFloat("Horizontal Skew", &h->skew_horz, 0.0f, 0.4f, "%.02f", 0);
 		igSliderFloat("Vertical Skew", &h->skew_vert, -0.2f, 0.2f, "%.02f", 0);
-		igSliderFloat("Light Radius", &h->radius, 0.01f, 0.4f, "%.02f", 0);
-		igSliderFloat("Brightness", &h->brightness, 0.0f, 5.0f, "%.02f", 0);
-		igSliderFloat("Spot Angle", &h->spot_angle, 0.01f, 0.12f, "%.02f", 0);
-		igSliderFloat("Spot Softness", &h->spot_softness, 0.01f, 0.12f, "%.02f", 0);
+		igSliderFloat("Light Radius", &h->radius, 0.01f, 10.0f, "%.02f", 0);
+		igSliderFloat("Brightness", &h->brightness, 0.0f, 100.0f, "%.02f", 0);
+		igSliderFloat("Spot Angle", &h->spot_angle, 0.01f, 0.5f, "%.02f", 0);
+		igSliderFloat("Spot Softness", &h->spot_softness, 0.01f, 0.5f, "%.02f", 0);
 		igDummy((ImVec2){0.0f, igGetFontSize()});
 	}
 	igPopID();
@@ -412,7 +624,12 @@ void RT_ShowLightMenu()
 
 	if (igButton("Save Settings", (ImVec2){0, 0}))
 	{
+		igOpenPopup_Str("SaveLevelLightsTo", 0);
+	}
+	if (RT_LightsSaveToProfilePopup("SaveLevelLightsTo"))
+	{
 		RT_SaveLightSettings();
+		RT_SetLightsSaveTarget(NULL);
 	}
 
 	igSameLine(0.0f, -1.0f);
@@ -532,7 +749,7 @@ void RT_LoadLightSettings()
 		RT_Config *cfg = RT_ArenaAllocStruct(&g_thread_arena, RT_Config);
 		RT_InitializeConfig(cfg, &g_thread_arena);
 
-		if (RT_DeserializeConfigFromFile(cfg, "lights/global_lights.vars"))
+		if (RT_DeserializeConfigFromFile(cfg, RT_LightsLoadPath(&g_thread_arena, "global_lights.vars")))
 		{
 			RT_ConfigReadFloat(cfg, RT_StringLiteral("global_light_multiplier"), &g_light_multiplier_default);
 			g_light_multiplier = g_light_multiplier_default;
@@ -555,7 +772,7 @@ void RT_LoadLightSettings()
 			RT_Config *cfg = RT_ArenaAllocStruct(&g_thread_arena, RT_Config);
 			RT_InitializeConfig(cfg, &g_thread_arena);
 
-			char *file_name = RT_ArenaPrintF(&g_thread_arena, "lights/%s.vars", def->name);
+			char *file_name = RT_LightsLoadPath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.vars", def->name));
 			if (RT_DeserializeConfigFromFile(cfg, file_name))
 			{
 				RT_ConfigReadInt(cfg, RT_StringLiteral("kind"), &def->kind);
@@ -600,14 +817,14 @@ void RT_SaveLightSettings()
 
 		RT_ConfigWriteFloat(cfg, RT_StringLiteral("global_light_multiplier"), g_light_multiplier_default);
 
-		if (!RT_SerializeConfigToFile(cfg, "lights/global_lights.vars"))
+		if (!RT_SerializeConfigToFile(cfg, RT_LightsSavePath(&g_thread_arena, "global_lights.vars")))
 		{
 			success = false;
 
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Failed to serialize global_lights.vars:\n");
+			con_printf(CON_URGENT, "Failed to serialize global_lights.vars:\n");
 			for (RT_StringNode *error = cfg->first_error; error; error = error->next)
 			{
-				RT_LOGF(RT_LOGSERVERITY_HIGH, "    > %.*s\n", RT_ExpandString(error->string));
+				con_printf(CON_URGENT, "    > %.*s\n", RT_ExpandString(error->string));
 			}
 		}
 	}
@@ -631,15 +848,15 @@ void RT_SaveLightSettings()
 			RT_ConfigWriteFloat(cfg, RT_StringLiteral("spot_angle"), def->spot_angle);
 			RT_ConfigWriteFloat(cfg, RT_StringLiteral("spot_softness"), def->spot_softness);
 
-			char *file_name = RT_ArenaPrintF(&g_thread_arena, "lights/%s.vars", def->name);
+			char *file_name = RT_LightsSavePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s.vars", def->name));
 			if (!RT_SerializeConfigToFile(cfg, file_name))
 			{
 				success = false;
 
-				RT_LOG(RT_LOGSERVERITY_HIGH, "Failed to serialize %s:\n", file_name);
+				con_printf(CON_URGENT, "Failed to serialize %s:\n", file_name);
 				for (RT_StringNode *error = cfg->first_error; error; error = error->next)
 				{
-					RT_LOGF(RT_LOGSERVERITY_HIGH, "    > %.*s\n", RT_ExpandString(error->string));
+					con_printf(CON_URGENT, "    > %.*s\n", RT_ExpandString(error->string));
 				}
 			}
 		}
@@ -670,7 +887,7 @@ void RT_LoadHeadLightSettings(void)
 		RT_Config *cfg = RT_ArenaAllocStruct(&g_thread_arena, RT_Config);
 		RT_InitializeConfig(cfg, &g_thread_arena);
 
-		if (RT_DeserializeConfigFromFile(cfg, "lights/headlights.vars"))
+		if (RT_DeserializeConfigFromFile(cfg, RT_LightsLoadPath(&g_thread_arena, "headlights.vars")))
 		{
 			RT_ConfigReadFloat(cfg, RT_StringLiteral("pos_offset_horz"), &g_headlights.pos_offset_horz);
 			RT_ConfigReadFloat(cfg, RT_StringLiteral("pos_offset_vert"), &g_headlights.pos_offset_vert);
@@ -717,14 +934,14 @@ void RT_SaveHeadLightSettings(void)
 		RT_ConfigWriteFloat(cfg, RT_StringLiteral("spot_angle"), g_headlights.spot_angle);
 		RT_ConfigWriteFloat(cfg, RT_StringLiteral("spot_softness"), g_headlights.spot_softness);
 
-		if (!RT_SerializeConfigToFile(cfg, "lights/headlights.vars"))
+		if (!RT_SerializeConfigToFile(cfg, RT_LightsSavePath(&g_thread_arena, "headlights.vars")))
 		{
 			success = false;
 
-			RT_LOG(RT_LOGSERVERITY_HIGH, "Failed to serialize global_lights.vars:\n");
+			con_printf(CON_URGENT, "Failed to serialize global_lights.vars:\n");
 			for (RT_StringNode *error = cfg->first_error; error; error = error->next)
 			{
-				RT_LOGF(RT_LOGSERVERITY_HIGH, "    > %.*s\n", RT_ExpandString(error->string));
+				con_printf(CON_URGENT, "    > %.*s\n", RT_ExpandString(error->string));
 			}
 		}
 	}

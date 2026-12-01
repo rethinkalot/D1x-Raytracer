@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <SDL/SDL.h>
+#include <SDL.h>
 
 #include "event.h"
 #include "dxxerror.h"
@@ -17,7 +17,6 @@
 #include "window.h"
 #include "console.h"
 #include "args.h"
-#include "logger.h"
 
 static unsigned char Installed = 0;
 
@@ -192,7 +191,7 @@ const key_props key_properties[256] = {
 { "",       255,    -1                 },
 { "",       255,    -1                 },
 { "",       255,    -1                 },
-{ "PAD",    255,    SDLK_KP_ENTER      },
+{ "PAD\x83",255,    SDLK_KP_ENTER      },
 { "RCTRL",  255,    SDLK_RCTRL         },
 { "LCMD",   255,    SDLK_LMETA         },
 { "RCMD",   255,    SDLK_RMETA         },
@@ -416,16 +415,15 @@ void key_handler(SDL_KeyboardEvent *kevent)
 		// because there are still input loops without associated windows
 		event.type = key_state?EVENT_KEY_COMMAND:EVENT_KEY_RELEASE;
 		event.keycode = keycode;
-		#ifdef RT_KEY_LOG
-		RT_LOGF(RT_LOGSERVERITY_INFO, "Sending event %s: %s %s %s %s %s %s\n",
-			   (key_state) ? "EVENT_KEY_COMMAND" : "EVENT_KEY_RELEASE",
-			   (keycode & KEY_METAED) ? "META" : "",
-			   (keycode & KEY_DEBUGGED) ? "DEBUG" : "",
-			   (keycode & KEY_CTRLED) ? "CTRL" : "",
-			   (keycode & KEY_ALTED) ? "ALT" : "",
-			   (keycode & KEY_SHIFTED) ? "SHIFT" : "",
-			   key_properties[keycode & 0xff].key_text);
-		#endif // RT_KEY_LOG
+		con_printf(CON_VERBOSE, "Sending event %s: %s %s %s %s %s %s\n",
+				(key_state)                  ? "EVENT_KEY_COMMAND": "EVENT_KEY_RELEASE",
+				(keycode & KEY_METAED)	? "META" : "",
+				(keycode & KEY_DEBUGGED)	? "DEBUG" : "",
+				(keycode & KEY_CTRLED)	? "CTRL" : "",
+				(keycode & KEY_ALTED)	? "ALT" : "",
+				(keycode & KEY_SHIFTED)	? "SHIFT" : "",
+				key_properties[keycode & 0xff].key_text
+				);
 		event_send((d_event *)&event);
 	}
 }

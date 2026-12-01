@@ -96,5 +96,7 @@ void project_list(int nv, int *pointnumlist);
 
 void render_mine(int start_seg_num,fix eye_offset);
 
+int game_fov(void); // render.c: FOV slider value, or 90 in non-co-op multiplayer
+
 #endif
 

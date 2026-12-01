@@ -55,6 +55,12 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #endif
 #include "net_udp.h"
 #include "scores.h"
+#include "cockpit3d.h"
+#include "shieldfx.h"
+#include "vr.h"
+#ifdef OGL
+#include "internal.h"   // last_width / last_height
+#endif
 #include <math.h>
 
 //bitmap numbers for gauges
@@ -340,6 +346,32 @@ static int invulnerable_frame = 0;
 int weapon_box_states[2];
 fix weapon_box_fade_values[2];
 int	Color_0_31_0 = -1;
+
+// 3D cockpit (CM_MODEL_3D): positions in the 1024x1024 HUD texture on the
+// cockpit's screens. Same layout as the raytracer's cockpit HUD atlas.
+static const float pos_red_key[4] = { 829, 22, 928, 96 };
+static const float pos_gold_key[4] = { 720, 21, 815, 96 };
+static const float pos_blue_key[4] = { 604, 21, 705, 95 };
+static const float pos_energy_left[4] = { 175, 120, 1002, 220 };
+static const float pos_energy_right[4] = { 175, 231, 1002, 331 };
+static const float pos_energy_left_x[2] = { 175, 1002 };
+static const float pos_energy_right_x[2] = { 1002, 175 };
+static const float pos_energy_left_y[2] = { 120, 220 };
+static const float pos_energy_right_y[2] = { 231, 331 };
+static const int pos_homing_text[2] = { 214, 13 };
+static const float pos_ship_center[2] = { 227, 806 };
+static const float scl_ship = 100;
+static const float scl_shield = 144;
+static const float scale_text_homing[2] = { 9, 9 };
+static const float scale_text_misc[2] = { 4, 8 };
+static const float pos_shield_text[2] = { 226, 532 };
+static const float pos_energy_text[2] = { 92, 40 };
+// Primary monitor contents moved left of the raytracer's 549/404: with the
+// D1 weapon pictures the block sat against the monitor's right edge. The
+// picture moved 35 px, the text 20 px, to leave a gap between them.
+static const float pos_text_weapon_primary[2] = { 529, 412 };
+static const int pos_pic_weapon_primary[2] = { 369, 405 };
+static const float pos_text_weapon_secondary[2] = { 701, 764 };
 extern fix ThisLevelTime;
 extern fix Cruise_speed;
 extern int linedotscale;
@@ -1086,7 +1118,7 @@ void hud_show_weapons_mode(int type,int vertical,int x,int y){
                         Players[pnum].laser_level+1);
                     break;
                 case 1:
-                if (PlayerCfg.CurrentCockpitMode==CM_FULL_SCREEN)
+                if (CM_IS_FULLSCREEN_HUD(PlayerCfg.CurrentCockpitMode))
                     sprintf(weapon_str,"V%i", f2i(Players[pnum].primary_ammo[1] * VULCAN_AMMO_SCALE));
                 else
                     sprintf(weapon_str,"V%i", f2i(Players[pnum].primary_ammo[1] * VULCAN_AMMO_SCALE));
@@ -1597,28 +1629,13 @@ void draw_shield_bar(int shield)
 
 #define CLOAK_FADE_WAIT_TIME  0x400
 
-void draw_player_ship(int cloak_state,int x, int y)
+// Cloak flicker for the HUD ship gauge (shared by the cockpit gauges and the
+// 3D cockpit's screens).
+static int get_cloak_fade_value(int cloak_state)
 {
     static fix cloak_fade_timer=0;
     static int cloak_fade_value=GR_FADE_LEVELS-1;
-
     int pnum = get_pnum_for_hud();
-
-    grs_bitmap *bm = NULL;
-
-    int color;
-#ifdef NETWORK
-    if (Game_mode & GM_TEAM)
-    {
-        color = get_color_for_team(get_team(pnum));
-    }
-    else
-#endif
-    {
-        color = Netgame.players[pnum].color;
-    }
-    PIGGY_PAGE_IN(Gauges[GAUGE_SHIPS+color]);
-    bm = &GameBitmaps[Gauges[GAUGE_SHIPS+color].index];
 
     if (cloak_state)
     {
@@ -1663,12 +1680,46 @@ void draw_player_ship(int cloak_state,int x, int y)
         cloak_fade_timer = 0;
         cloak_fade_value = GR_FADE_LEVELS-1;
     }
+    return cloak_fade_value;
+}
+
+static int get_hud_ship_color(int pnum)
+{
+#ifdef NETWORK
+    if (Game_mode & GM_TEAM)
+        return get_color_for_team(get_team(pnum));
+#endif
+    return Netgame.players[pnum].color;
+}
+
+void draw_player_ship(int cloak_state,int x, int y)
+{
+    int pnum = get_pnum_for_hud();
+    grs_bitmap *bm = NULL;
+    int color = get_hud_ship_color(pnum);
+    int cloak_fade_value;
+
+    PIGGY_PAGE_IN(Gauges[GAUGE_SHIPS+color]);
+    bm = &GameBitmaps[Gauges[GAUGE_SHIPS+color].index];
+
+    cloak_fade_value = get_cloak_fade_value(cloak_state);
 
     gr_set_current_canvas(NULL);
     hud_bitblt( HUD_SCALE_X(x), HUD_SCALE_Y(y), bm);
     gr_settransblend(cloak_fade_value, GR_BLEND_NORMAL);
     gr_rect(HUD_SCALE_X(x-3), HUD_SCALE_Y(y-3), HUD_SCALE_X(x+bm->bm_w+3), HUD_SCALE_Y(y+bm->bm_h+3));
     gr_settransblend(GR_FADE_OFF, GR_BLEND_NORMAL);
+#ifdef OGL
+    {
+        // Low shields: the ship gauge pulses red, shaped like the ship (as in the raytracer).
+        const float pulse = shieldfx_gauge_pulse();
+        if (pulse > 0.0f) {
+            ogl_set_bitmap_tint(1.0f, 0.06f, 0.02f, pulse);
+            hud_bitblt( HUD_SCALE_X(x), HUD_SCALE_Y(y), bm);
+            ogl_set_bitmap_tint(1.0f, 1.0f, 1.0f, -1.0f);
+        }
+    }
+#endif
     gr_set_current_canvas( NULL );
 }
 
@@ -1731,20 +1782,47 @@ void draw_keys()
 }
 
 
-void draw_weapon_info_sub(int info_index,gauge_box *box,int pic_x,int pic_y,char *name,int text_x,int text_y)
+void draw_weapon_info_sub(int info_index,gauge_box *box,int pic_x,int pic_y,char *name,int text_x,int text_y,int max_3d_picture_size)
 {
     grs_bitmap *bm;
 
     int pnum = get_pnum_for_hud();
 
-    //clear the window
+    //clear the window (the 3D cockpit's HUD texture is cleared every frame)
+    if (PlayerCfg.CurrentCockpitMode != CM_MODEL_3D) {
     gr_setcolor(BM_XRGB(0,0,0));
     gr_rect(HUD_SCALE_X(box->left),HUD_SCALE_Y(box->top),HUD_SCALE_X(box->right),HUD_SCALE_Y(box->bot+1));
+    }
 
     bm=&GameBitmaps[Weapon_info[info_index].picture.index];
     Assert(bm != NULL);
 
     PIGGY_PAGE_IN( Weapon_info[info_index].picture );
+    if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D) {
+        // As in the D1 raytracer: a fixed scale, fitted inside the cockpit
+        // monitor (some Mac data pictures are much taller than the PC ones)
+        // and centred in its 192-pixel box.
+        const float scale = HIRESMODE ? 3.0f : 6.0f;
+        const float weapon_box_size = 192.0f;
+        float draw_width = bm->bm_w * scale;
+        float draw_height = bm->bm_h * scale;
+        float fit_scale = 1.0f;
+        float draw_x, draw_y;
+
+        if (max_3d_picture_size > 0) {
+            const float max_picture_size = (float)max_3d_picture_size;
+            if (draw_width > max_picture_size)
+                fit_scale = max_picture_size / draw_width;
+            if (draw_height * fit_scale > max_picture_size)
+                fit_scale = max_picture_size / draw_height;
+        }
+        draw_width *= fit_scale;
+        draw_height *= fit_scale;
+        draw_x = max_3d_picture_size > 0 ? pic_x + (weapon_box_size - draw_width) * 0.5f : pic_x;
+        draw_y = max_3d_picture_size > 0 ? pic_y + (weapon_box_size - draw_height) * 0.5f : pic_y;
+        hud_bitblt_free((int)draw_x, (int)draw_y, (int)draw_width, (int)draw_height, bm);
+    }
+    else
     hud_bitblt(HUD_SCALE_X(pic_x), HUD_SCALE_Y(pic_y), bm);
 
     if (PlayerCfg.HudMode == 0)
@@ -1776,13 +1854,19 @@ void draw_weapon_info(int weapon_type,int weapon_num)
     {
         if (PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR)
         {
-            draw_weapon_info_sub(Primary_weapon_to_weapon_info[weapon_num],&gauge_boxes[SB_PRIMARY_BOX],SB_PRIMARY_W_PIC_X,SB_PRIMARY_W_PIC_Y,PRIMARY_WEAPON_NAMES_SHORT(weapon_num),SB_PRIMARY_W_TEXT_X,SB_PRIMARY_W_TEXT_Y);
+            draw_weapon_info_sub(Primary_weapon_to_weapon_info[weapon_num],&gauge_boxes[SB_PRIMARY_BOX],SB_PRIMARY_W_PIC_X,SB_PRIMARY_W_PIC_Y,PRIMARY_WEAPON_NAMES_SHORT(weapon_num),SB_PRIMARY_W_TEXT_X,SB_PRIMARY_W_TEXT_Y,0);
             x=SB_PRIMARY_AMMO_X;
             y=SB_PRIMARY_AMMO_Y;
         }
+        else if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D)
+        {
+            draw_weapon_info_sub(Primary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_PRIMARY_BOX],pos_pic_weapon_primary[0],pos_pic_weapon_primary[1],PRIMARY_WEAPON_NAMES_SHORT(weapon_num),pos_text_weapon_primary[0],pos_text_weapon_primary[1],240);
+            x=pos_text_weapon_primary[0] + 36;
+            y=pos_text_weapon_primary[1] + 75;
+        }
         else
         {
-            draw_weapon_info_sub(Primary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_PRIMARY_BOX],PRIMARY_W_PIC_X,PRIMARY_W_PIC_Y, PRIMARY_WEAPON_NAMES_SHORT(weapon_num),PRIMARY_W_TEXT_X,PRIMARY_W_TEXT_Y);
+            draw_weapon_info_sub(Primary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_PRIMARY_BOX],PRIMARY_W_PIC_X,PRIMARY_W_PIC_Y, PRIMARY_WEAPON_NAMES_SHORT(weapon_num),PRIMARY_W_TEXT_X,PRIMARY_W_TEXT_Y,0);
             x=PRIMARY_AMMO_X;
             y=PRIMARY_AMMO_Y;
         }
@@ -1791,13 +1875,19 @@ void draw_weapon_info(int weapon_type,int weapon_num)
     {
         if (PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR)
         {
-            draw_weapon_info_sub(Secondary_weapon_to_weapon_info[weapon_num],&gauge_boxes[SB_SECONDARY_BOX],SB_SECONDARY_W_PIC_X,SB_SECONDARY_W_PIC_Y,SECONDARY_WEAPON_NAMES_SHORT(weapon_num),SB_SECONDARY_W_TEXT_X,SB_SECONDARY_W_TEXT_Y);
+            draw_weapon_info_sub(Secondary_weapon_to_weapon_info[weapon_num],&gauge_boxes[SB_SECONDARY_BOX],SB_SECONDARY_W_PIC_X,SB_SECONDARY_W_PIC_Y,SECONDARY_WEAPON_NAMES_SHORT(weapon_num),SB_SECONDARY_W_TEXT_X,SB_SECONDARY_W_TEXT_Y,0);
             x=SB_SECONDARY_AMMO_X;
             y=SB_SECONDARY_AMMO_Y;
         }
+        else if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D)
+        {
+            draw_weapon_info_sub(Secondary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_SECONDARY_BOX],849,747,SECONDARY_WEAPON_NAMES_SHORT(weapon_num),pos_text_weapon_secondary[0],pos_text_weapon_secondary[1],192);
+            x=pos_text_weapon_secondary[0] + 36;
+            y=pos_text_weapon_secondary[1] + 75;
+        }
         else
         {
-            draw_weapon_info_sub(Secondary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_SECONDARY_BOX],SECONDARY_W_PIC_X,SECONDARY_W_PIC_Y,SECONDARY_WEAPON_NAMES_SHORT(weapon_num),SECONDARY_W_TEXT_X,SECONDARY_W_TEXT_Y);
+            draw_weapon_info_sub(Secondary_weapon_to_weapon_info[weapon_num],&gauge_boxes[COCKPIT_SECONDARY_BOX],SECONDARY_W_PIC_X,SECONDARY_W_PIC_Y,SECONDARY_WEAPON_NAMES_SHORT(weapon_num),SECONDARY_W_TEXT_X,SECONDARY_W_TEXT_Y,0);
             x=SECONDARY_AMMO_X;
             y=SECONDARY_AMMO_Y;
         }
@@ -1823,6 +1913,8 @@ void draw_primary_ammo_info(int ammo_count)
 {
     if (PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR)
         draw_ammo_info(SB_PRIMARY_AMMO_X,SB_PRIMARY_AMMO_Y,ammo_count,1);
+    else if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D)
+        draw_ammo_info(pos_text_weapon_primary[0] + 36, pos_text_weapon_primary[1] + 75, ammo_count, 1);
     else
         draw_ammo_info(PRIMARY_AMMO_X,PRIMARY_AMMO_Y,ammo_count,1);
 }
@@ -1831,12 +1923,90 @@ void draw_secondary_ammo_info(int ammo_count)
 {
     if (PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR)
         draw_ammo_info(SB_SECONDARY_AMMO_X,SB_SECONDARY_AMMO_Y,ammo_count,0);
+    else if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D)
+        draw_ammo_info(pos_text_weapon_secondary[0] + 36, pos_text_weapon_secondary[1] + 75, ammo_count, 0);
     else
         draw_ammo_info(SECONDARY_AMMO_X,SECONDARY_AMMO_Y,ammo_count,0);
 }
 
+// Weapon box for the 3D cockpit. Same fade state machine as the classic box,
+// but the HUD texture is cleared every frame, so the weapon is drawn every
+// frame: the old weapon while fading out, the new one while fading in, and
+// the fade itself is a black overlay on that weapon's monitor.
+static void draw_weapon_box_3d(int weapon_type, int weapon_num)
+{
+    int temp = grd_curcanv->cv_fade_level;
+
+    gr_set_current_canvas(NULL);
+    gr_set_curfont( GAME_FONT );
+    gr_settransblend(GR_FADE_OFF, GR_BLEND_NORMAL);
+
+    if (weapon_num != old_weapon[weapon_type] && weapon_box_states[weapon_type] == WS_SET && (old_weapon[weapon_type] != -1) && !PlayerCfg.HudMode)
+    {
+        weapon_box_states[weapon_type] = WS_FADING_OUT;
+        weapon_box_fade_values[weapon_type]=i2f(GR_FADE_LEVELS-1);
+    }
+
+    if (old_weapon[weapon_type] == -1)
+    {
+        old_weapon[weapon_type] = weapon_num;
+        weapon_box_states[weapon_type] = WS_SET;
+    }
+
+    if (weapon_box_states[weapon_type] == WS_FADING_OUT) {
+        draw_weapon_info(weapon_type, old_weapon[weapon_type]);
+        weapon_box_fade_values[weapon_type] -= FrameTime * FADE_SCALE;
+        if (weapon_box_fade_values[weapon_type] <= 0)
+        {
+            weapon_box_states[weapon_type] = WS_FADING_IN;
+            old_weapon[weapon_type] = weapon_num;
+            weapon_box_fade_values[weapon_type] = 0;
+        }
+    }
+    else if (weapon_box_states[weapon_type] == WS_FADING_IN)
+    {
+        if (weapon_num != old_weapon[weapon_type])
+            weapon_box_states[weapon_type] = WS_FADING_OUT;
+        else
+        {
+            draw_weapon_info(weapon_type, weapon_num);
+            weapon_box_fade_values[weapon_type] += FrameTime * FADE_SCALE;
+            if (weapon_box_fade_values[weapon_type] >= i2f(GR_FADE_LEVELS-1)) {
+                weapon_box_states[weapon_type] = WS_SET;
+                weapon_box_fade_values[weapon_type] = i2f(GR_FADE_LEVELS-1);
+            }
+        }
+    }
+    else
+    {
+        draw_weapon_info(weapon_type, weapon_num);
+        old_weapon[weapon_type] = weapon_num;
+    }
+
+    // Switch fade: black over this weapon's monitor (GR_FADE_LEVELS-1 = clear ... 0 = black)
+    if (weapon_box_states[weapon_type] != WS_SET) {
+        int fade_value = f2i(weapon_box_fade_values[weapon_type]);
+        if (fade_value < 0)
+            fade_value = 0;
+        if (fade_value < GR_FADE_LEVELS - 1) {
+            const float alpha = 1.0f - (float)fade_value / (float)(GR_FADE_LEVELS - 1);
+            if (weapon_type == 0)
+                cockpit3d_hud_fill(400, 380, 400 + 350, 380 + 320, alpha);
+            else
+                cockpit3d_hud_fill(670, 720, 670 + 354, 720 + 304, alpha);
+        }
+    }
+
+    gr_settransblend(temp, GR_BLEND_NORMAL);
+}
+
 void draw_weapon_box(int weapon_type,int weapon_num)
 {
+    if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D) {
+        draw_weapon_box_3d(weapon_type, weapon_num);
+        return;
+    }
+
     gr_set_current_canvas(NULL);
 
     gr_set_curfont( GAME_FONT );
@@ -4281,7 +4451,7 @@ void draw_hud()
                 }
             }
 
-            if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX)
+            if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX && !VR_eyes_rendered)	// VR: drawn in the world instead
                 show_reticle(PlayerCfg.ReticleType, 1);
             if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX && Newdemo_state != ND_STATE_PLAYBACK && (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_FLIGHT_SIM) && PlayerCfg.MouseFSIndicator) /* Old School Mouse */
                 show_mousefs_indicator(Controls.raw_mouse_axis[0], Controls.raw_mouse_axis[1], Controls.raw_mouse_axis[2], GWIDTH/2, GHEIGHT/2, GHEIGHT/4);
@@ -4308,7 +4478,7 @@ void draw_hud()
         gr_set_curfont( GAME_FONT );
         gr_set_fontcolor( BM_XRGB(0, 31, 0), -1 );
         if (Cruise_speed > 0) {
-            if (PlayerCfg.CurrentCockpitMode==CM_FULL_SCREEN) {
+            if (CM_IS_FULLSCREEN_HUD(PlayerCfg.CurrentCockpitMode)) {
                 if (Game_mode & GM_MULTI)
                     y -= LINE_SPACING * 10;
                 else
@@ -4371,7 +4541,7 @@ void draw_hud()
             hud_show_lives();
         if (Game_mode&GM_MULTI && Show_kill_list)
             hud_show_kill_list();
-        if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX)
+        if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX && !VR_eyes_rendered)	// VR: drawn in the world instead
             show_reticle(PlayerCfg.ReticleType, 1);
         if (PlayerCfg.CurrentCockpitMode != CM_LETTERBOX && Newdemo_state != ND_STATE_PLAYBACK && (PlayerCfg.MouseControlStyle == MOUSE_CONTROL_FLIGHT_SIM) && PlayerCfg.MouseFSIndicator) /* Old School Mouse */
             show_mousefs_indicator(Controls.raw_mouse_axis[0], Controls.raw_mouse_axis[1], Controls.raw_mouse_axis[2], GWIDTH/2, GHEIGHT/2, GHEIGHT/4);
@@ -4379,7 +4549,7 @@ void draw_hud()
         {
             int startY = GHEIGHT;
 
-            if (PlayerCfg.CurrentCockpitMode == CM_FULL_SCREEN || (is_observer() && !can_draw_observer_cockpit())) {
+            if (CM_IS_FULLSCREEN_HUD(PlayerCfg.CurrentCockpitMode) || (is_observer() && !can_draw_observer_cockpit())) {
                 if ((Game_mode & GM_MULTI) || (Newdemo_state == ND_STATE_PLAYBACK && Newdemo_game_mode & GM_MULTI))
                     startY -= LINE_SPACING * 15; // above the FPS line (row 15)
                 else
@@ -4409,6 +4579,145 @@ void draw_hud()
 
 }
 
+#ifdef OGL
+static void c3d_ui_bitmap(bitmap_index bi, float x1, float y1, float x2, float y2)
+{
+    PIGGY_PAGE_IN(bi);
+    hud_bitblt_free((int)x1, (int)y1, (int)(x2 - x1), (int)(y2 - y1), &GameBitmaps[bi.index]);
+}
+
+static void c3d_ui_gauge(int gauge, const float pos[4])
+{
+    c3d_ui_bitmap(Gauges[gauge], pos[0], pos[1], pos[2], pos[3]);
+}
+
+static float c3d_lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+// Gauges on the 3D cockpit's screens. Drawn into the cockpit HUD texture with
+// the canvas pretending to be 1024x1024, positions and scales from the
+// raytracer's 3D cockpit. Descent 1 has no afterburner, so that gauge is left
+// out; the layout and picture fitting follow the D1 raytracer.
+static void draw_cockpit3d_hud(int pnum, int energy, int shields, int cloak)
+{
+    const float tmp_x = FNTScaleX, tmp_y = FNTScaleY;
+    const int tmp_bm_w = grd_curcanv->cv_bitmap.bm_w, tmp_bm_h = grd_curcanv->cv_bitmap.bm_h;
+    const int tmp_last_width = last_width, tmp_last_height = last_height;
+    const int tmp_fade = grd_curcanv->cv_fade_level;
+    int fnt_scale_mult, color, fade, shield_gauge;
+    int sw, sh, saw, ew, eh, eaw;
+    float cs;
+
+    if (!cockpit3d_hud_begin())
+        return;
+
+    grd_curcanv->cv_bitmap.bm_w = 1024;
+    grd_curcanv->cv_bitmap.bm_h = 1024;
+    last_width = 1024;
+    last_height = 1024;
+    fnt_scale_mult = grd_curcanv->cv_font->ft_h >= 10 ? 1 : 2;
+    FNTScaleX = 3 * fnt_scale_mult;
+    FNTScaleY = 3 * fnt_scale_mult;
+
+    // Weapons (picture, name, laser level, ammo)
+    draw_weapon_boxes();
+
+    // Keys
+    c3d_ui_gauge((Players[pnum].flags & PLAYER_FLAGS_RED_KEY)  ? GAUGE_RED_KEY  : GAUGE_RED_KEY_OFF,  pos_red_key);
+    c3d_ui_gauge((Players[pnum].flags & PLAYER_FLAGS_GOLD_KEY) ? GAUGE_GOLD_KEY : GAUGE_GOLD_KEY_OFF, pos_gold_key);
+    c3d_ui_gauge((Players[pnum].flags & PLAYER_FLAGS_BLUE_KEY) ? GAUGE_BLUE_KEY : GAUGE_BLUE_KEY_OFF, pos_blue_key);
+
+    // Energy bars, the empty part cut away with a slanted black quad
+    c3d_ui_gauge(GAUGE_ENERGY_LEFT, pos_energy_left);
+    c3d_ui_gauge(GAUGE_ENERGY_RIGHT, pos_energy_right);
+    if (energy < 100) {
+        const float t = (energy < 0 ? 0 : energy) / 100.0f;
+        const float right_x = c3d_lerp(pos_energy_right_x[1], pos_energy_right_x[0], t);
+        const float left_x = c3d_lerp(pos_energy_left_x[1], pos_energy_left_x[0], t);
+        const float skew = c3d_lerp(0.25f, 1.125f, t);
+        const float right_h = pos_energy_right_y[1] - pos_energy_right_y[0];
+        const float left_h = pos_energy_left_y[1] - pos_energy_left_y[0];
+        const float rx[4] = { right_x - right_h * skew, pos_energy_right_x[0], pos_energy_right_x[0], right_x };
+        const float ry[4] = { pos_energy_right_y[0], pos_energy_right_y[0], pos_energy_right_y[1], pos_energy_right_y[1] };
+        const float lx[4] = { left_x, pos_energy_left_x[0], pos_energy_left_x[0], left_x + left_h * skew };
+        const float ly[4] = { pos_energy_left_y[1], pos_energy_left_y[1], pos_energy_left_y[0], pos_energy_left_y[0] };
+        cockpit3d_hud_quad(rx, ry);
+        cockpit3d_hud_quad(lx, ly);
+    }
+
+    // Homing warning
+    FNTScaleX = scale_text_homing[0] * fnt_scale_mult;
+    FNTScaleY = scale_text_homing[1] * fnt_scale_mult;
+    if (!Endlevel_sequence && Players[pnum].homing_object_dist >= 0 && (GameTime64 & 0x4000))
+        gr_set_fontcolor(BM_XRGB(49, 35, 11), -1);
+    else
+        gr_set_fontcolor(BM_XRGB(15, 12, 3), -1);
+    gr_printf(pos_homing_text[0], pos_homing_text[1], "LOCK");
+
+    // Ship (fades while cloaked) and shield ring. Cloak, like the classic
+    // cockpit's ship gauge: fade 0 = fully cloaked = ship hidden; in between
+    // the ship flickers under a black overlay.
+    color = get_hud_ship_color(pnum);
+    fade = get_cloak_fade_value(cloak);
+    cs = scl_ship;
+    if (fade == 0)
+        fade = 1;   // as in the D1 raytracer: a faint ship while fully cloaked
+    {
+        const float pulse = shieldfx_gauge_pulse();
+        c3d_ui_bitmap(Gauges[GAUGE_SHIPS + color],
+            pos_ship_center[0] - cs, pos_ship_center[1] - cs, pos_ship_center[0] + cs, pos_ship_center[1] + cs);
+        if (pulse > 0.0f) {
+            // Low shields: the ship pulses red, shaped like the ship
+            ogl_set_bitmap_tint(1.0f, 0.06f, 0.02f, pulse);
+            c3d_ui_bitmap(Gauges[GAUGE_SHIPS + color],
+                pos_ship_center[0] - cs, pos_ship_center[1] - cs, pos_ship_center[0] + cs, pos_ship_center[1] + cs);
+            ogl_set_bitmap_tint(1.0f, 1.0f, 1.0f, -1.0f);
+        }
+        if (fade < GR_FADE_LEVELS - 1)
+            cockpit3d_hud_fill(pos_ship_center[0] - cs, pos_ship_center[1] - cs, pos_ship_center[0] + cs, pos_ship_center[1] + cs,
+                1.0f - (float)fade / (float)(GR_FADE_LEVELS - 1));
+    }
+
+    if ((Players[pnum].flags & PLAYER_FLAGS_INVULNERABLE) &&
+        (Players[pnum].invulnerable_time + INVULNERABLE_TIME_MAX - GameTime64 > F1_0 * 4 || (GameTime64 & 0x8000))) {
+        static fix time = 0;
+        shield_gauge = GAUGE_INVULNERABLE + invulnerable_frame;
+        time += FrameTime;
+        while (time > INV_FRAME_TIME) {
+            time -= INV_FRAME_TIME;
+            if (++invulnerable_frame == N_INVULNERABLE_FRAMES)
+                invulnerable_frame = 0;
+        }
+    } else
+        shield_gauge = GAUGE_SHIELDS + 9 - (shields >= 100 ? 9 : shields / 10);
+    cs = scl_shield;
+    c3d_ui_bitmap(Gauges[shield_gauge],
+        pos_ship_center[0] - cs, pos_ship_center[1] - cs, pos_ship_center[0] + cs, pos_ship_center[1] + cs);
+
+    // Shield and energy numbers
+    gr_set_curfont(GAME_FONT);
+    FNTScaleX = scale_text_misc[0] * fnt_scale_mult;
+    FNTScaleY = scale_text_misc[1] * fnt_scale_mult;
+    gr_set_fontcolor(BM_XRGB(14, 14, 23), -1);
+    gr_get_string_size((shields > 199) ? "200" : (shields > 99) ? "100" : (shields > 9) ? "00" : "0", &sw, &sh, &saw);
+    gr_printf((int)pos_shield_text[0] - (sw / 2), (int)pos_shield_text[1], "%d", shields);
+    gr_set_fontcolor(BM_XRGB(25, 18, 6), -1);
+    gr_get_string_size((energy > 199) ? "200" : (energy > 99) ? "100" : (energy > 9) ? "00" : "0", &ew, &eh, &eaw);
+    gr_printf((int)pos_energy_text[0] - (ew / 2), (int)pos_energy_text[1], "%d", energy);
+
+    FNTScaleX = tmp_x;
+    FNTScaleY = tmp_y;
+    grd_curcanv->cv_bitmap.bm_w = tmp_bm_w;
+    grd_curcanv->cv_bitmap.bm_h = tmp_bm_h;
+    last_width = tmp_last_width;
+    last_height = tmp_last_height;
+    gr_settransblend(tmp_fade, GR_BLEND_NORMAL);
+    cockpit3d_hud_end();
+}
+#endif
+
 //print out some player statistics
 void render_gauges()
 {
@@ -4418,12 +4727,24 @@ void render_gauges()
     int shields = f2ir(Players[pnum].shields);
     int cloak = ((Players[pnum].flags&PLAYER_FLAGS_CLOAKED) != 0);
 
-    Assert(PlayerCfg.CurrentCockpitMode==CM_FULL_COCKPIT || PlayerCfg.CurrentCockpitMode==CM_STATUS_BAR);
+    Assert(PlayerCfg.CurrentCockpitMode==CM_FULL_COCKPIT || PlayerCfg.CurrentCockpitMode==CM_STATUS_BAR || PlayerCfg.CurrentCockpitMode==CM_MODEL_3D);
 
     if (shields < 0 ) shields = 0;
 
     gr_set_current_canvas(NULL);
     gr_set_curfont( GAME_FONT );
+
+    if (PlayerCfg.CurrentCockpitMode == CM_MODEL_3D) {
+#ifdef OGL
+        if (Newdemo_state == ND_STATE_RECORDING) {
+            newdemo_record_player_energy(energy);
+            newdemo_record_player_shields(shields);
+            newdemo_record_player_flags(Players[pnum].flags);
+        }
+        draw_cockpit3d_hud(pnum, energy, shields, cloak);
+#endif
+        return;
+    }
 
     draw_weapon_boxes();
 

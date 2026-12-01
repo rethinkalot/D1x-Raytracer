@@ -20,11 +20,13 @@ static Vertex g_quad_verts[6] = {
 
 struct Constants
 {
-	uint blit_x;
-	uint blit_y;
-	uint blit_width;
-	uint blit_height;
-	uint blit_blend;
+	float blit_x;        // offset within viewport (pixels)
+	float blit_y;        // offset within viewport (pixels)
+	float blit_width;    // draw width in pixels
+	float blit_height;   // draw height in pixels
+	float blit_blend;    // blend flag (0/1)
+	float screen_width;  // viewport width in pixels
+	float screen_height; // viewport height in pixels
 };
 
 ConstantBuffer<Constants> g_constants : register(b0);
@@ -33,14 +35,23 @@ struct VertexShaderOutput
 {
 	float4 position : SV_POSITION;
 	float2 uv : TEX_COORDS;
+	float2 pixelPos : TEX_COORD1; // pixel-space position inside viewport
 };
 
 VertexShaderOutput VertexShaderEntry(uint vertex_id : SV_VertexID)
 {
 	VertexShaderOutput OUT;
-	OUT.position = float4(g_quad_verts[vertex_id].pos, 0.0f, 1.0f);
+	// compute pixel-space position within the blit rectangle
+	float2 quad01 = g_quad_verts[vertex_id].pos * 0.5f + 0.5f; // 0..1
+	float2 pixelPos = float2(quad01.x * g_constants.blit_width + g_constants.blit_x,
+							 (1.0f - quad01.y) * g_constants.blit_height + g_constants.blit_y);
+	OUT.pixelPos = pixelPos;
 	OUT.uv = g_quad_verts[vertex_id].uv;
-	OUT.position.x *= (float)g_constants.blit_width / (float)g_constants.blit_height;
+
+	// convert pixelPos (viewport-local) to NDC clip space (-1..1)
+	float ndc_x = (pixelPos.x / g_constants.screen_width) * 2.0f - 1.0f;
+	float ndc_y = 1.0f - (pixelPos.y / g_constants.screen_height) * 2.0f; // invert Y
+	OUT.position = float4(ndc_x, ndc_y, 0.0f, 1.0f);
 	return OUT;
 }
 
@@ -58,15 +69,19 @@ SamplerState g_sampler : register(s0);
 
 float4 PixelShaderEntry(VertexShaderOutput IN) : SV_Target
 {
-	float blend_factor = 0.0;
+	float blend_factor = 1.0;
+	// Compute uv mapping from pixel position (provided by vertex shader) into the blit rect
+	float2 uv = (IN.pixelPos - float2(g_constants.blit_x, g_constants.blit_y)) / float2(max(1.0f, g_constants.blit_width), max(1.0f, g_constants.blit_height));
+	// Ensure uv is valid before use
+	uv = clamp(uv, 0.0f, 1.0f);
 	if (g_constants.blit_blend)
 	{
-		float2 uv = (IN.position.xy - float2(g_constants.blit_x, g_constants.blit_y)) / float2(g_constants.blit_width, g_constants.blit_height);
 		float2 blend_curve = pow(abs(uv * 2.0 - 1.0), float2(1.0 / BLIT_BLEND_SHAPE, 1.0 / BLIT_BLEND_SHAPE));
 		float blend_edge = pow(length(blend_curve), BLIT_BLEND_SHAPE);
 		blend_factor = 1.0 - BLIT_BLEND_STRENGTH * smoothstep(BLIT_BLEND_INNER, BLIT_BLEND_OUTER, blend_edge);
 	}
-	
-	float4 sampled_color = g_source_texture.SampleLevel(g_sampler, IN.uv, 0);
+
+	// Sample using computed 'uv' that maps screen position into the blit rectangle
+	float4 sampled_color = g_source_texture.SampleLevel(g_sampler, uv, 0);
 	return float4(sampled_color.xyz, blend_factor);
 }

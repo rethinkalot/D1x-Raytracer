@@ -20,7 +20,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <SDL/SDL_stdinc.h>
+#include <SDL_stdinc.h>
 #include "u_mem.h"
 #include "physfsx.h"
 #include "strio.h"
@@ -28,7 +28,6 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "args.h"
 #include "game.h"
 #include "gauges.h"
-#include "logger.h"
 #ifdef USE_UDP
 #include "net_udp.h"
 #endif
@@ -84,7 +83,7 @@ void AppendIniArgs(void)
 {
 	PHYSFS_file *f;
 	char *line, *token;
-	char separator[] = " ";
+	char separator[] = " \t\r\n";
 
 	f = PHYSFSX_openReadBuffered(INI_FILENAME);
 
@@ -134,6 +133,7 @@ void ReadCmdArgs(void)
 		GameArg.SysMaxFPS = MAXIMUM_FPS;
 
 	GameArg.SysHogDir = get_str_arg("-hogdir", NULL);
+	GameArg.SysTextureDir = get_str_arg("-texturedir", NULL);
 	if (GameArg.SysHogDir == NULL)
 		GameArg.SysNoHogDir = FindArg("-nohogdir");
 
@@ -142,12 +142,14 @@ void ReadCmdArgs(void)
 	GameArg.SysPilot 		= get_str_arg("-pilot", NULL);
 	GameArg.SysWindow 		= FindArg("-window");
 #ifdef RT_DX12
-    GameArg.SysOpenVR=FindArg("-openvr");
-    GameArg.SysVRLevelTest=GameArg.SysOpenVR && FindArg("-openvr-leveltest");
-    if (GameArg.SysOpenVR) GameArg.SysWindow=1;
+    // OpenVR's desktop mirror is windowed; this is a runtime flag and does
+    // not change the saved window/fullscreen setting for desktop launches.
+    GameArg.SysOpenVR = FindArg("-openvr");
+    if (GameArg.SysOpenVR) GameArg.SysWindow = 1;
 #endif
 	GameArg.SysNoBorders 		= FindArg("-noborders");
-	GameArg.SysNoTitles 		= GameArg.SysOpenVR || FindArg("-notitles");
+	GameArg.SysNoTitles 		= FindArg("-notitles");
+	GameArg.SysOpenVR 		= FindArg("-OpenVR");
 	GameArg.SysAutoDemo 		= FindArg("-autodemo");
 
 	// Control Options
@@ -188,6 +190,8 @@ void ReadCmdArgs(void)
 	GameArg.MplUdpHostAddr		= get_str_arg("-udp_hostaddr", UDP_MANUAL_ADDR_DEFAULT);
 	GameArg.MplUdpHostPort		= get_int_arg("-udp_hostport", 0);
 	GameArg.MplUdpMyPort		= get_int_arg("-udp_myport", 0);
+	GameArg.MplUdpGamePort		= get_int_arg("-udp_gameport", 0);
+	GameArg.MplSlikenetNoLink	= FindArg("-slikenet_nolink");
 #ifdef USE_TRACKER
 	GameArg.MplTrackerAddr		= get_str_arg("-tracker_hostaddr", TRACKER_ADDR_DEFAULT);
 	GameArg.MplTrackerPort		= get_int_arg("-tracker_hostport", TRACKER_PORT_DEFAULT);
@@ -201,11 +205,16 @@ void ReadCmdArgs(void)
 	// Debug Options
 
 	if (FindArg("-debug"))
-		GameArg.DbgVerbose = RT_LOGSERVERITY_INFO;
+		GameArg.DbgVerbose = CON_DEBUG;
 	else if (FindArg("-verbose"))
-		GameArg.DbgVerbose = RT_LOGSERVERITY_MINOR;
+		GameArg.DbgVerbose = CON_VERBOSE;
 	else
-		GameArg.DbgVerbose = RT_LOGSERVERITY_MEDIUM;
+		GameArg.DbgVerbose = CON_NORMAL;
+
+	// -verbose is tracked separately as well: -debug raises the numeric level
+	// above CON_VERBOSE, and the two tiers have to stay distinguishable so that
+	// -debug on its own does not pull in the event and input diagnostics.
+	GameArg.DbgVerboseGiven = (FindArg("-verbose") != 0);
 
 	GameArg.DbgSafelog 		= FindArg("-safelog");
 	GameArg.DbgNoRun 		= FindArg("-norun");
@@ -231,6 +240,12 @@ void ReadCmdArgs(void)
 
 	//GameArg.LogNetTraffic 		= ! FindArg("-nonetlog");
 	GameArg.LogNetTraffic 		= FindArg("-netlog");
+
+	GameArg.GameLogTimeStamp	= FindArg("-gamelog_timestamp");
+	GameArg.GameLogSplit		= FindArg("-gamelog_split");
+	GameArg.DemoLog		= FindArg("-demolog");
+	GameArg.MemLogTimeStamp	= FindArg("-memlog_timestamp");
+	GameArg.MemLogSplit		= FindArg("-memlog_split");
 }
 
 void args_exit(void)

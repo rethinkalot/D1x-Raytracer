@@ -29,6 +29,8 @@ set(Graphic_Includes
 	"$ENV{RT_EXT_CODE_DIR}/material_viewer.cpp"
 	"$ENV{RT_EXT_CODE_DIR}/material_viewer.h"
 	"$ENV{RT_EXT_CODE_DIR}/RTmaterials.c"
+	"$ENV{RT_EXT_CODE_DIR}/RTtexload.c"
+	"$ENV{RT_EXT_CODE_DIR}/RTtexload.h"
 	"$ENV{RT_EXT_CODE_DIR}/RTmaterials.h"
 )
 set (Graphic_Libs
@@ -55,8 +57,8 @@ file(GLOB UI_SOURCES
 )
 endif()
 
-if(CMAKE_BUILD_TYPE MATCHES Release)
-#disable console on release.
+if(CMAKE_BUILD_TYPE MATCHES "Release|RelWithDebInfo")
+#no console window on release builds (incl. RelWithDebInfo); -debug opens one on demand (as D1 SLikeNet).
 add_executable(descent1 WIN32)
 else()
 add_executable(descent1)
@@ -109,6 +111,8 @@ target_sources(descent1 PRIVATE
 	"arch/sdl/digi_mixer.c"
 	"arch/sdl/digi_mixer_music.c"
 	"arch/sdl/jukebox.c"
+	"arch/win32/messagebox.c"
+	"arch/win32/crashdump.c"
 	"iff/iff.c"
 	"main/ai.c"
 	"main/aipath.c"
@@ -196,8 +200,17 @@ target_sources(descent1 PRIVATE
 	"texmap/ntmap.c"
 	"texmap/scanline.c"
 
-	#network
+	#network (D1sp: SLikeNet in-game transport on the game port)
 	"main/net_udp.c"
+	"main/net_udp_socket.c"
+	"main/net_udp_ui.c"
+	"main/slikenet_bridge.cpp"
+	"main/customsnd.c"
+	"main/gauss.c"
+
+	#D1sp OpenGL-only features (3D cockpit, OpenVR, xmodel, PNG textures) stubbed out for the raytracer
+	"main/rt_d1s_stubs.c"
+	"main/vers_id.c"
 	
 	${Graphic_Includes}
 )
@@ -205,10 +218,10 @@ target_sources(descent1 PRIVATE
 
 
 target_include_directories(descent1 PRIVATE
+"arch/include"
 "include"
 "include/editor"
 "main"
-"arch/include"
 "arch"
 "3d"
 "../SDL"
@@ -216,11 +229,35 @@ target_include_directories(descent1 PRIVATE
 "../sdl-master/sdl"
 "../sdl-master/sdl/include"
 "../sdl-mixer-master"
+"../sdl-mixer-master/SDL"
 "../physfs-main/src"
 $ENV{RT_EXT_CODE_DIR}
 )
 
-target_link_libraries(descent1 
+add_compile_definitions(PUBLIC USE_SDLMIXER)
+
+# SLikeNet (RakNet fork) static library, same source snapshot as D1sp (thirdparty/SLikeNet).
+file(GLOB SLIKENET_CORE_SOURCES
+	"${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/SLikeNet/Source/src/*.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/SLikeNet/Source/src/*.c"
+)
+add_library(slikenet_modern STATIC ${SLIKENET_CORE_SOURCES})
+set_property(TARGET slikenet_modern PROPERTY CXX_STANDARD 17)
+target_compile_definitions(slikenet_modern PRIVATE
+	_RAKNET_SUPPORT_TCPInterface=1
+	_RAKNET_SUPPORT_PacketLogger=0
+	_RAKNET_SUPPORT_EmailSender=0
+	_RAKNET_SUPPORT_HTTPConnection=0
+	_CRT_SECURE_NO_WARNINGS
+	_WINSOCK_DEPRECATED_NO_WARNINGS
+)
+target_include_directories(slikenet_modern PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/SLikeNet/Source/include")
+target_link_libraries(slikenet_modern PUBLIC ws2_32 iphlpapi)
+
+target_link_libraries(descent1
+slikenet_modern
+iphlpapi
+dbghelp
 physfs-static
 sdlmain
 sdl
