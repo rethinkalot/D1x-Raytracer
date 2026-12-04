@@ -112,7 +112,7 @@ void gamefont_choose_game_font(int scrx,int scry){
 		if (m<0)
 			Error("no gamefont found for %ix%i\n",scrx,scry);
 
-#ifdef OGL
+#if defined(OGL) || defined(RT_DX12) // -gl_fixedfont: fonts stay their own size (raytracer too)
 	if (!GameArg.OglFixedFont)
 	{
 #endif
@@ -135,7 +135,7 @@ void gamefont_choose_game_font(int scrx,int scry){
 		else if (FNTScaleX < FNTScaleY)
 			FNTScaleY = FNTScaleX;
 #endif
-#ifdef OGL
+#if defined(OGL) || defined(RT_DX12)
 	}
 #endif
 		gamefont_loadfont(gf,m);

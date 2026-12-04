@@ -66,7 +66,9 @@ static const char CustomModelsStr[] ="CustomModels";
 static const char CustomTexturesStr[] ="CustomTextures";
 static const char ClassicDepthStr[] ="ClassicDepth";
 static const char ReducedFlashStr[] = "ReducedFlash";
+static const char ReducedShieldFlashStr[] = "ReducedShieldFlash";
 static const char FOVStr[] ="FOV";
+static const char HdrStr[] ="HDR";
 
 static const char FPSIndicatorStr[] ="FPSIndicator";
 static const char GrabinputStr[] ="GrabInput";
@@ -143,7 +145,9 @@ int ReadConfigFile()
 	// Off by default: full-strength flashes are what D1 players expect unless
 	// they deliberately ask for calmer effects.
 	GameCfg.ReducedFlash = 0;
+	GameCfg.ReducedShieldFlash = 0;
 	GameCfg.FOV = 90;
+	GameCfg.Hdr = 1;
 	GameCfg.FPSIndicator = 0;
 	GameCfg.Grabinput = 1;
 	GameCfg.BorderlessWindow = 0;
@@ -264,6 +268,8 @@ int ReadConfigFile()
 				GameCfg.UseCustomTextures = strtol(value, NULL, 10);
 			else if (!strcmp(token, ReducedFlashStr))
 				GameCfg.ReducedFlash = strtol(value, NULL, 10);
+			else if (!strcmp(token, ReducedShieldFlashStr))
+				GameCfg.ReducedShieldFlash = strtol(value, NULL, 10);
 
 			else if (!strcmp(token, ClassicDepthStr))
 				GameCfg.ClassicDepth = strtol(value, NULL, 10);
@@ -273,6 +279,8 @@ int ReadConfigFile()
 				if (GameCfg.FOV < 90) GameCfg.FOV = 90;
 				if (GameCfg.FOV > 120) GameCfg.FOV = 120;
 			}
+			else if (!strcmp(token, HdrStr))
+				GameCfg.Hdr = strtol(value, NULL, 10);
 			else if (!strcmp(token, FPSIndicatorStr))
 				GameCfg.FPSIndicator = strtol(value, NULL, 10);
 			else if (!strcmp(token, GrabinputStr))
@@ -348,12 +356,14 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%i\n", CustomTexturesStr, GameCfg.UseCustomTextures);
 	PHYSFSX_printf(infile, "%s=%i\n", ClassicDepthStr, GameCfg.ClassicDepth);
 	PHYSFSX_printf(infile, "%s=%i\n", ReducedFlashStr, GameCfg.ReducedFlash);
+	PHYSFSX_printf(infile, "%s=%i\n", ReducedShieldFlashStr, GameCfg.ReducedShieldFlash);
 	PHYSFSX_printf(infile, "%s=%i\n", FOVStr, GameCfg.FOV);
 
 	PHYSFSX_printf(infile, "%s=%i\n", FPSIndicatorStr, GameCfg.FPSIndicator);
 	PHYSFSX_printf(infile, "%s=%i\n", GrabinputStr, GameCfg.Grabinput);
 	PHYSFSX_printf(infile, "%s=%i\n", BorderlessWindowStr, GameCfg.BorderlessWindow);
 	PHYSFSX_printf(infile, "%s=%i\n", GamePortStr, GameCfg.GamePort);
+	PHYSFSX_printf(infile, "%s=%i\n", HdrStr, GameCfg.Hdr);
 	PHYSFSX_printf(infile, "%s=%i\n", ResCustomStr, GameCfg.ResCustom);
 	PHYSFSX_printf(infile, "%s=%ix%i\n", ResFilterStr, GameCfg.ResFilterW, GameCfg.ResFilterH);
 	PHYSFSX_printf(infile, "%s=%ix%i\n", ResExtra1Str, SM_W(GameCfg.ResExtra[0]), SM_H(GameCfg.ResExtra[0]));

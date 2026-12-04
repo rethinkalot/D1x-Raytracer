@@ -207,8 +207,6 @@ void net_udp_more_game_options ()
     opt_faircolors = opt;
     m[opt].type = NM_TYPE_CHECK; m[opt].text = "All Players Blue"; m[opt].value = Netgame.FairColors; opt++;		
 
-    opt_allowcolor = opt;
-    m[opt].type = NM_TYPE_CHECK; m[opt].text = "Allow Colored Dynamic Lighting"; m[opt].value = Netgame.AllowColoredLighting; opt++;	
 
     opt_allowprefcolor = opt;
     m[opt].type = NM_TYPE_CHECK; m[opt].text = "Allow Players To Choose Their Colors"; m[opt].value = Netgame.AllowPreferredColors; opt++;	
@@ -277,6 +275,11 @@ void net_udp_more_game_options ()
 
     opt_reduced_flash=opt;
     m[opt].type = NM_TYPE_CHECK; m[opt].text = "Reduced flash effects"; m[opt].value = Netgame.ReducedFlash; opt++;
+
+    // Enhanced Lighting Effects (was "Allow Colored Dynamic Lighting", same netgame flag):
+    // off = coloured dynamic light and HDR off for every player in this game
+    opt_allowcolor = opt;
+    m[opt].type = NM_TYPE_CHECK; m[opt].text = "Enhanced Lighting Effects"; m[opt].value = Netgame.AllowColoredLighting; opt++;
 
     Assert(opt <= SDL_arraysize(m));
 
@@ -646,7 +649,7 @@ void netgame_set_defaults(void)
     Netgame.NoFriendlyFire = 0;
     Netgame.RetroProtocol = 1;
     Netgame.RespawnConcs = 0;
-    Netgame.AllowColoredLighting = 0;
+    Netgame.AllowColoredLighting = 1; // Enhanced Lighting Effects allowed
     Netgame.FairColors = 0;
     Netgame.BlackAndWhitePyros = 1;
     Netgame.PrimaryDupFactor = 0;

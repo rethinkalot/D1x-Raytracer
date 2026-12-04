@@ -18,7 +18,11 @@
 
 #define BASED_VERSION "Registered v1.5 Jan 5, 1996"
 #define VERSION DXX_VERSION_MAJOR "." DXX_VERSION_MINOR "." DXX_VERSION_MICRO
-#define DESCENT_VERSION "D1X-Redux " RH_VERSION " SLikeNet"
+// Test build number at the end of the version text (main menu bottom, window title, log).
+// Display only: the network version stays DXX_VERSION_*. Same number in all four builds
+// (D1/D2 SLikeNet, D1/D2 raytracer); raise by 0.1 for each test build.
+#define D1R_BUILD "3.8"
+#define DESCENT_VERSION "D1X-Redux " RH_VERSION " SLikeNet " D1R_BUILD
 
 extern const char g_descent_build_datetime[21];
 

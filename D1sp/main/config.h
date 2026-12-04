@@ -68,6 +68,8 @@ int VSync;
 	// multiplayer netgame flag of the same name -- see reduced_flash_wanted()
 	// in game.c for how the two combine.
 	int ReducedFlash;
+	int ReducedShieldFlash; // your own shield / invulnerability bubble only faint when you are hit (shieldgl.c)
+	int Hdr;  // OpenGL effects: HDR (bloom, tone curve, soft sprites, cockpit reflections); -nohdr still forces it off
 	int FPSIndicator;
 	int Grabinput;
 	int ClassicDepth;

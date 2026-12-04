@@ -178,10 +178,11 @@ void ReadCmdArgs(void)
 
 	GameArg.GfxHiresFNTAvailable	= !FindArg("-lowresfont");
 
+	GameArg.OglFixedFont = FindArg("-gl_fixedfont"); // fonts keep their own size (OpenGL and raytracer)
+
 #ifdef OGL
 	// OpenGL Options
 
-	GameArg.OglFixedFont 		= FindArg("-gl_fixedfont");
 #endif
 
 	// Multiplayer Options

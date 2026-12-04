@@ -67,6 +67,9 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "playsave.h" 
 #include "timer.h"
 
+#ifdef OGL
+#include "ogl_fx.h"
+#endif
 #ifdef EDITOR
 #include "editor/editor.h"
 #endif
@@ -427,11 +430,48 @@ void draw_polygon_object(object *obj)
     g3s_lrgb light;
     int	imsave;
     fix engine_glow_value[1];
+#ifdef OGL
+    // the dynamic light per pixel (ogl_fx); not for weapons, which are lit by their
+    // own light as before and glow instead
+    int fx_weapon = obj->type == OBJ_WEAPON;
+    int fx_lit = ogl_fx_ppl_active() && !fx_weapon && Lighting_on;
+
+    Object_light_skip_dynamic = fx_lit;
+#endif
 
     if (Lighting_on) // off in endlevel sequence
         light = compute_object_light(obj,NULL);
     else
         light.r = light.g = light.b = F1_0*2;
+#ifdef OGL
+    Object_light_skip_dynamic = 0;
+    // missiles and bombs (weapon models without a laser's inner core) looked too dark in
+    // dim tunnels: never lit below this, so they stay easy to see without glowing
+    if (fx_weapon && Weapon_info[obj->id].model_num_inner < 0)
+    {
+        const fix floor = F1_0 * 45 / 100;
+        if (light.r < floor) light.r = floor;
+        if (light.g < floor) light.g = floor;
+        if (light.b < floor) light.b = floor;
+    }
+    ogl_fx_face_lit = fx_lit;
+    ogl_fx_face_emissive = 0.0f;
+    if (fx_weapon && Weapon_info[obj->id].model_num_inner > -1)
+    {
+        // Descent 1 lasers are two models drawn added together: a coloured outer bolt and
+        // a differently coloured inner core (red around yellow). The outer bolt only
+        // glows a little, so its shape stays crisp; the core (drawn first, below) burns
+        // hot. The core is found by its colour being unlike the bolt's.
+        ogl_fx_face_emissive = object_glow_fx(obj, 0.35f);
+        ogl_fx_face_core[3] = 0;
+    }
+    else if (fx_weapon)
+    {
+        // the bolt glows in its own colour, a laser's core burns white-hot (weapon_fx.cfg)
+        ogl_fx_face_emissive = object_glow_fx(obj, 1.0f);
+        object_glow_core(obj, ogl_fx_face_core);
+    }
+#endif
 
     //	If option set for bright players in netgame, brighten them!
     //	In demo playback, always brighten ships and missiles for visibility.
@@ -496,6 +536,12 @@ void draw_polygon_object(object *obj)
                 fix dist_to_eye = vm_vec_dist_quick(&Viewer->pos, &obj->pos);
                 gr_settransblend(GR_FADE_OFF, GR_BLEND_ADDITIVE_A);
                 if (dist_to_eye < Simple_model_threshhold_scale * F1_0*2)
+                {
+#ifdef OGL
+                    // the inner core: full glow, white-hot (the outer bolt's softer glow after it)
+                    float fx_outer = ogl_fx_face_emissive;
+                    ogl_fx_face_emissive = fx_outer / 0.35f;
+#endif
                     draw_polygon_model(&obj->pos,
                                &obj->orient,
                                obj->rtype.pobj_info.anim_angles,
@@ -504,6 +550,10 @@ void draw_polygon_object(object *obj)
                                light,
                                engine_glow_value,
                                alt_textures);
+#ifdef OGL
+                    ogl_fx_face_emissive = fx_outer;
+#endif
+                }
             }
 
             int observer_fade = observer_ship_fade(obj);
@@ -542,6 +592,11 @@ void draw_polygon_object(object *obj)
     }
 
     Interpolation_method = imsave;
+#ifdef OGL
+    ogl_fx_face_lit = 0;
+    ogl_fx_face_emissive = 0;
+    object_glow_reset();
+#endif
 }
 
 //------------------------------------------------------------------------------
@@ -744,14 +799,28 @@ void render_object(object *obj)
             if ( PlayerCfg.AlphaEffects ) // set nice transparency/blending for certrain objects
                 gr_settransblend( GR_FADE_OFF, GR_BLEND_ADDITIVE_C );
 
+#ifdef OGL
+            ogl_fx_face_emissive = object_glow_fx(obj, 0.6f); // explosions glow in HDR (soft sprites, ogl_fx)
+#endif
             draw_fireball(obj);
+#ifdef OGL
+            ogl_fx_face_emissive = 0;
+            object_glow_reset();
+#endif
             break;
 
         case RT_WEAPON_VCLIP:
             if ( PlayerCfg.AlphaEffects && !is_proximity_bomb_or_smart_mine(obj->id)) // set nice transparency/blending for certain objects
                 gr_settransblend( 7, GR_BLEND_ADDITIVE_A );
 
+#ifdef OGL
+            ogl_fx_face_emissive = object_glow_fx(obj, 1.0f); // weapon blobs glow in HDR (soft sprites, ogl_fx)
+#endif
             draw_weapon_vclip(obj);
+#ifdef OGL
+            ogl_fx_face_emissive = 0;
+            object_glow_reset();
+#endif
             break;
 
         case RT_HOSTAGE:
@@ -778,7 +847,16 @@ void render_object(object *obj)
             if ( PlayerCfg.AlphaEffects ) // set nice transparency/blending for certrain objects
                 gr_settransblend( 7, GR_BLEND_ADDITIVE_A );
 
+#ifdef OGL
+            // blob shots (spreadfire, plasma...): glow in the colour of their bitmap (ogl_fx); mines don't
+            if (!is_proximity_bomb_or_smart_mine(obj->id))
+                ogl_fx_face_emissive = object_glow_fx(obj, 1.0f);
+#endif
             Laser_render(obj);
+#ifdef OGL
+            ogl_fx_face_emissive = 0;
+            object_glow_reset();
+#endif
             break;
 
         default:

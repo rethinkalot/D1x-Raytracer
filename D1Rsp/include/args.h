@@ -62,8 +62,8 @@ typedef struct Arg
 	int SndNoMusic;
 	int SndDisableSdlMixer;
 	int GfxHiresFNTAvailable;
+	int OglFixedFont; // -gl_fixedfont (OpenGL and raytracer)
 #ifdef OGL
-	int OglFixedFont;
 #endif
 	int EdiNoBm;
 	const char *MplUdpHostAddr;

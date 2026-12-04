@@ -47,6 +47,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #ifdef OGL
 #include "xmodel.h"
 #include "gauss.h"
+#include "console.h"
 #endif
 
 int N_powerup_types = 0;
@@ -326,6 +327,9 @@ int do_powerup(object *obj)
             } else {
                 if (Newdemo_state == ND_STATE_RECORDING)
                     newdemo_record_laser_level(Players[Player_num].laser_level, Players[Player_num].laser_level + 1);
+                // laser pickup log (gamelog.txt): which powerup, when, and the level before/after
+                con_printf(CON_NORMAL, "LASER PICKUP: powerup object %d (segment %d) at time %.3f, laser level %d -> %d\n",
+                           (int)(obj-Objects), obj->segnum, f2fl((fix)GameTime64), Players[Player_num].laser_level+1, Players[Player_num].laser_level+2);
                 Players[Player_num].laser_level++;
 
                 powerup_basic(10, 0, 10, LASER_SCORE, "%s %s %d",TXT_LASER,TXT_BOOSTED_TO, Players[Player_num].laser_level+1);

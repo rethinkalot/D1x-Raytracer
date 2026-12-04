@@ -19,6 +19,7 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 #include <stdio.h>
 #include <string.h>	// for memset()
+#include <stdlib.h>
 
 #include "fix.h"
 #include "vecmat.h"
@@ -44,10 +45,274 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "bm.h"
 #include "rle.h"
 #include "wall.h"
+#ifdef OGL
+#include "ogl_fx.h"
+#include "args.h"
+#include "physfsx.h"
+#include "strutil.h"
+#include "console.h"
+#endif
 
 int	Do_dynamic_light=1;
 int use_fcd_lighting = 0;
 g3s_lrgb Dynamic_light[MAX_VERTICES];
+
+// push a light colour toward its hue at the same brightness (a texture's average colour is
+// washed out by white and grey pixels)
+static void light_color_vivid(float col[3], float k)
+{
+	float l = (col[0] + col[1] + col[2]) / 3.0f, sum = 0, gain;
+	int i;
+	for (i = 0; i < 3; i++)
+	{
+		col[i] = l + (col[i] - l) * k;
+		if (col[i] < 0)
+			col[i] = 0;
+		sum += col[i];
+	}
+	gain = sum > 0 ? 3.0f * l / sum : 1.0f;
+	for (i = 0; i < 3; i++)
+		col[i] *= gain;
+}
+
+// ---------------------------------------------------------
+// weapon_fx.cfg: the look of each weapon's shots, adjustable while the balance is found.
+// One line per weapon:  name  r g b | auto  light  radius  glow  core  white
+//   r g b   the colour of its light and glow, 0-255 ("auto" = from the weapon's own colours)
+//   light   how brightly it lights walls and the cockpit, percent of -shotlight
+//   radius  how far its light reaches, game units (0 = the game's own reach)
+//   glow    how strongly the bolt itself glows (bloom), percent
+//   core    how hot its centre burns, percent of -lasercore
+//   white   how far the core is pushed toward white, percent (0 = its own colour)
+// The file is written with defaults when missing and read again whenever it changes, so it
+// can be edited while the game runs. "default" covers every weapon not listed (robots'
+// shots too), "explosions" the blasts.
+
+#define WEAPON_FX_CFG "weapon_fx.cfg"
+#define WFX_EXPLOSIONS MAX_WEAPON_TYPES   // the slot after the weapons
+#define WFX_DEFAULT    (MAX_WEAPON_TYPES + 1)
+
+static weapon_fx Weapon_fx[MAX_WEAPON_TYPES + 2];
+static int Weapon_fx_loaded;
+static PHYSFS_sint64 Weapon_fx_mtime = -2;
+static fix64 Weapon_fx_checked;
+
+static const struct { const char *name; int id; int r, g, b; float light, radius, glow, core, white; } Weapon_fx_defaults[] = {
+	// RETHINK's stock values (2026-12-03, same as D2 for the weapons both games have)
+	// name           id                         colour        light rad  glow  core white
+	{ "flare",       FLARE_ID,                 -1,   0,   0,   100,  20,    50,   25,  10 },
+	{ "laser1",      LASER_ID_L1,              -1,   0,   0,    40,  60,    20,  120,  35 },
+	{ "laser2",      LASER_ID_L2,              -1,   0,   0,    40,  35,    20,  100,  20 },
+	{ "laser3",      LASER_ID_L3,              -1,   0,   0,    40,  35,    20,  100,  20 },
+	{ "laser4",      LASER_ID_L4,              -1,   0,   0,    40,  20,    20,  100,  35 },
+	{ "vulcan",      VULCAN_ID,               255, 179,  67,   125,  80,    30,   50,  10 },
+	{ "spreadfire",  SPREADFIRE_ID,            42,  39, 255,    60,  35,    40,   60,  20 },
+	{ "plasma",      PLASMA_ID,                -1,   0,   0,    40,  35,    15,   20,  20 },
+	{ "fusion",      FUSION_ID,                -1,   0,   0,    40,  40,     2,    5,   5 },
+	{ "concussion",  CONCUSSION_ID,            -1,   0,   0,    60,  40,    10,  100,  35 },
+	{ "homing",      HOMING_ID,               120, 200, 255,    60,  35,    20,   40,  35 },
+	{ "smart",       SMART_ID,                130, 255,  12,    40,  40,    10,  100,  35 },
+	{ "smartblob",   PLAYER_SMART_HOMING_ID,   -1,   0,   0,    50,  35,    10,   20,  20 },
+	{ "mega",        MEGA_ID,                  -1,   0,   0,    20,  50,    15,  100,  35 },
+	{ "proximity",   PROXIMITY_ID,            255,  71,  76,     0,  25,    10,   30,  35 },
+	{ "explosions",  WFX_EXPLOSIONS,          127,  43,  10,    60,  70,   100,  100,  35 },
+	{ "default",     WFX_DEFAULT,              -1,   0,   0,    50,  50,    20,   30,  35 },
+};
+// Descent 2 weapons: the same weapon_fx.cfg works in both games, so these names are
+// skipped quietly here instead of being reported as unknown
+static const char *const Weapon_fx_d2_names[] = {
+	"laser5", "laser6", "gauss", "helix", "phoenix", "omega", "mercury", "flash", "guided",
+	"smartmine", "earthshaker", "earthshaker_bomblet",
+};
+#define N_WEAPON_FX_DEFAULTS ((int)(sizeof(Weapon_fx_defaults) / sizeof(Weapon_fx_defaults[0])))
+
+static void weapon_fx_set_defaults(void)
+{
+	int i;
+	memset(Weapon_fx, 0, sizeof(Weapon_fx));
+	for (i = 0; i < MAX_WEAPON_TYPES + 2; i++)
+		Weapon_fx[i].set = 0;
+	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
+	{
+		weapon_fx *w = &Weapon_fx[Weapon_fx_defaults[i].id];
+		w->set = 1;
+		w->has_color = Weapon_fx_defaults[i].r >= 0;
+		w->color[0] = w->color[1] = w->color[2] = 1.0f;
+		if (w->has_color)
+		{
+			w->color[0] = Weapon_fx_defaults[i].r / 255.0f;
+			w->color[1] = Weapon_fx_defaults[i].g / 255.0f;
+			w->color[2] = Weapon_fx_defaults[i].b / 255.0f;
+		}
+		w->light = Weapon_fx_defaults[i].light / 100.0f;
+		w->radius = Weapon_fx_defaults[i].radius;
+		w->glow = Weapon_fx_defaults[i].glow / 100.0f;
+		w->core = Weapon_fx_defaults[i].core / 100.0f;
+		w->white = Weapon_fx_defaults[i].white / 100.0f;
+	}
+}
+
+static void weapon_fx_write_defaults(void)
+{
+	PHYSFS_file *f = PHYSFSX_openWriteBuffered(WEAPON_FX_CFG);
+	int i;
+	if (!f)
+		return;
+	PHYSFSX_printf(f, "# The look of each weapon's shots. Edit and save: the game picks it up within a second.\n");
+	PHYSFSX_printf(f, "#   colour  the colour of its light and glow, r g b 0-255, or auto (from the weapon's own colours)\n");
+	PHYSFSX_printf(f, "#   light   how brightly it lights the walls and the cockpit, percent of -shotlight\n");
+	PHYSFSX_printf(f, "#   radius  how far its light reaches, in game units (a wall segment is 20; 0 = the game's own reach)\n");
+	PHYSFSX_printf(f, "#   glow    how strongly the shot itself glows, percent\n");
+	PHYSFSX_printf(f, "#   core    how hot its centre burns, percent of -lasercore\n");
+	PHYSFSX_printf(f, "#   white   how far the centre is pushed toward white, percent (0 = keeps its own colour)\n");
+	PHYSFSX_printf(f, "# \"default\" is every weapon not listed (robots' shots too); \"explosions\" the blasts.\n");
+	PHYSFSX_printf(f, "#\n# name                 colour        light radius glow core white\n");
+	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
+	{
+		if (Weapon_fx_defaults[i].r >= 0)
+			PHYSFSX_printf(f, "%-22s %3d %3d %3d   ", Weapon_fx_defaults[i].name, Weapon_fx_defaults[i].r, Weapon_fx_defaults[i].g, Weapon_fx_defaults[i].b);
+		else
+			PHYSFSX_printf(f, "%-22s auto          ", Weapon_fx_defaults[i].name);
+		PHYSFSX_printf(f, "%5.0f %6.0f %4.0f %4.0f %5.0f\n", Weapon_fx_defaults[i].light, Weapon_fx_defaults[i].radius,
+			Weapon_fx_defaults[i].glow, Weapon_fx_defaults[i].core, Weapon_fx_defaults[i].white);
+	}
+	PHYSFS_close(f);
+}
+
+static int weapon_fx_slot(const char *name)
+{
+	int i;
+	char *end;
+	long id;
+	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
+		if (!d_stricmp(name, Weapon_fx_defaults[i].name))
+			return Weapon_fx_defaults[i].id;
+	id = strtol(name, &end, 10); // a weapon number works too
+	if (*name && !*end && id >= 0 && id < MAX_WEAPON_TYPES)
+		return (int)id;
+	for (i = 0; i < (int)(sizeof(Weapon_fx_d2_names) / sizeof(Weapon_fx_d2_names[0])); i++)
+		if (!d_stricmp(name, Weapon_fx_d2_names[i]))
+			return -2;
+	return -1;
+}
+
+static void weapon_fx_load(void)
+{
+	PHYSFS_file *f;
+	PHYSFS_sint64 len;
+	char *text, *line, *next;
+	int lineno = 0;
+
+	weapon_fx_set_defaults();
+	f = PHYSFSX_openReadBuffered(WEAPON_FX_CFG);
+	if (!f)
+	{
+		weapon_fx_write_defaults();
+		return;
+	}
+	len = PHYSFS_fileLength(f);
+	text = len > 0 ? (char *)malloc((size_t)len + 1) : NULL;
+	if (!text || PHYSFS_read(f, text, 1, (PHYSFS_uint32)len) != len)
+	{
+		free(text);
+		PHYSFS_close(f);
+		return;
+	}
+	PHYSFS_close(f);
+	text[len] = 0;
+	for (line = text; line && *line; line = next)
+	{
+		char name[64], c1[16];
+		float v[8];
+		int slot, n, pos = 0;
+		weapon_fx *w;
+		lineno++;
+		next = strpbrk(line, "\r\n");
+		if (next)
+		{
+			*next++ = 0;
+			while (*next == '\r' || *next == '\n')
+				next++;
+		}
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (!*line || *line == '#')
+			continue;
+		if (sscanf(line, "%63s %15s%n", name, c1, &pos) != 2)
+			continue;
+		if ((slot = weapon_fx_slot(name)) == -2)
+			continue; // a Descent 2 weapon
+		if (slot < 0)
+		{
+			con_printf(CON_NORMAL, "%s line %d: unknown weapon \"%s\"\n", WEAPON_FX_CFG, lineno, name);
+			continue;
+		}
+		w = &Weapon_fx[slot];
+		if (!d_stricmp(c1, "auto"))
+		{
+			n = sscanf(line + pos, "%f %f %f %f %f", &v[3], &v[4], &v[5], &v[6], &v[7]);
+			w->has_color = 0;
+		}
+		else
+		{
+			v[0] = (float)atof(c1);
+			n = sscanf(line + pos, "%f %f %f %f %f %f %f", &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) - 2;
+			if (n < 0)
+			{
+				con_printf(CON_NORMAL, "%s line %d: expected r g b\n", WEAPON_FX_CFG, lineno);
+				continue;
+			}
+			w->has_color = 1;
+			w->color[0] = v[0] / 255.0f; w->color[1] = v[1] / 255.0f; w->color[2] = v[2] / 255.0f;
+		}
+		w->set = 1;
+		if (n >= 1) w->light = v[3] / 100.0f;
+		if (n >= 2) w->radius = v[4];
+		if (n >= 3) w->glow = v[5] / 100.0f;
+		if (n >= 4) w->core = v[6] / 100.0f;
+		if (n >= 5) w->white = v[7] / 100.0f;
+	}
+	free(text);
+	Weapon_fx_loaded = 1;
+}
+
+static PHYSFS_sint64 weapon_fx_mtime(void)
+{
+	PHYSFS_Stat st;
+	return PHYSFS_stat(WEAPON_FX_CFG, &st) ? st.modtime : -1;
+}
+
+// read weapon_fx.cfg again when it changed (checked about once a second)
+void weapon_fx_poll(void)
+{
+	fix64 now = timer_query();
+	PHYSFS_sint64 mt;
+	if (Weapon_fx_mtime != -2 && now - Weapon_fx_checked < F1_0 && now >= Weapon_fx_checked)
+		return;
+	Weapon_fx_checked = now;
+	mt = weapon_fx_mtime();
+	if (mt == Weapon_fx_mtime && Weapon_fx_mtime != -2)
+		return;
+	weapon_fx_load();
+	if (Weapon_fx_mtime != -2)
+		con_printf(CON_NORMAL, "%s reloaded\n", WEAPON_FX_CFG);
+	Weapon_fx_mtime = weapon_fx_mtime();
+}
+
+// the look of a shot (or an explosion): its weapon's line, else "default"; NULL for anything else
+const weapon_fx *weapon_fx_get(const object *obj)
+{
+	if (Weapon_fx_mtime == -2)
+		weapon_fx_poll();
+	if (obj->type == OBJ_FIREBALL)
+		return &Weapon_fx[WFX_EXPLOSIONS];
+	if (obj->type != OBJ_WEAPON)
+		return NULL;
+	if (obj->id < MAX_WEAPON_TYPES && Weapon_fx[obj->id].set)
+		return &Weapon_fx[obj->id];
+	return &Weapon_fx[WFX_DEFAULT];
+}
+int Object_light_skip_dynamic;
 
 #define	HEADLIGHT_CONE_DOT	(F1_0*9/10)
 #define	HEADLIGHT_SCALE		(F1_0*10)
@@ -56,6 +321,76 @@ g3s_lrgb Dynamic_light[MAX_VERTICES];
 void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, int n_render_vertices, int *render_vertices, int *vert_segnum_list, int objnum)
 {
 	int	vv;
+
+#ifdef OGL
+	// the same light for the per-pixel lighting (ogl_fx): same falloff and range as below
+	if (((obj_light_emission.r+obj_light_emission.g+obj_light_emission.b)/3) > 0)
+	{
+		fix obji = abs(((obj_light_emission.r+obj_light_emission.g+obj_light_emission.b)/3)*64);
+		float pos[3], col[3], dir[3] = { 0, 0, 1 };  // (no headlight in Descent 1)
+		int type = OGL_FX_LIGHT_POINT;
+
+		pos[0] = f2fl(obj_pos->x); pos[1] = f2fl(obj_pos->y); pos[2] = f2fl(obj_pos->z);
+		col[0] = f2fl(obj_light_emission.r); col[1] = f2fl(obj_light_emission.g); col[2] = f2fl(obj_light_emission.b);
+		if (obji <= F1_0*8)
+			type = OGL_FX_LIGHT_DIM;
+		if (objnum != -1 && (Objects[objnum].type == OBJ_WEAPON || Objects[objnum].type == OBJ_FIREBALL))
+		{
+			// a shot's colour comes from its texture's average, which is washed out by its
+			// white-hot core: push it back toward the colour of the bolt (same brightness)
+			float lum, avg, k = 1.0f;
+			const weapon_fx *wfx = weapon_fx_get(&Objects[objnum]);
+			if (wfx && wfx->has_color)
+			{
+				// its colour from weapon_fx.cfg, at the same strength
+				float sum = col[0] + col[1] + col[2], csum = wfx->color[0] + wfx->color[1] + wfx->color[2];
+				if (csum > 0.0f)
+				{
+					col[0] = wfx->color[0] * sum / csum;
+					col[1] = wfx->color[1] * sum / csum;
+					col[2] = wfx->color[2] * sum / csum;
+				}
+			}
+			else
+				light_color_vivid(col, 1.4f);
+			// about as bright to the eye as the white light it replaces: blue and red read darker
+			// than white at the same strength (up to 1.5 times)
+			avg = (col[0] + col[1] + col[2]) / 3.0f;
+			lum = 0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2];
+			if (lum > 0.0f && avg > lum)
+				k = avg / lum < 1.5f ? avg / lum : 1.5f;
+			if (Objects[objnum].type == OBJ_WEAPON && Objects[objnum].id != FLARE_ID)
+			{
+				// weak shots (spreadfire blobs...) at least a modest light on the walls, then
+				// -shotlight <percent>; flares as they were
+				if (avg > 0.0f && avg < 1.0f)
+					k *= 1.0f / avg;
+				k *= GameArg.GfxShotLight / 100.0f;
+			}
+			if (wfx)
+				k *= wfx->light;
+			col[0] *= k; col[1] *= k; col[2] *= k;
+		}
+		{
+			// shots and explosions light the walls around them, not the whole corridor (-shotradius)
+			// (per weapon from weapon_fx.cfg; -shotradius scales them, 35 = as written)
+			float radius = 0;
+			const weapon_fx *wfx = objnum != -1 ? weapon_fx_get(&Objects[objnum]) : NULL;
+			if (wfx)
+				radius = wfx->radius * GameArg.GfxShotRadius / 35.0f;
+			// a ship's own light (Descent 1 ships light the walls around them): per pixel it
+			// floods the walls right around the ship and hides the colour of shots and blasts,
+			// so it is dimmer (-shiplight, 40% by default) and lights only the walls nearby
+			if (objnum != -1 && Objects[objnum].type == OBJ_PLAYER && GameArg.GfxShipLight < 100)
+			{
+				float k = GameArg.GfxShipLight / 100.0f;
+				col[0] *= k; col[1] *= k; col[2] *= k;
+				radius = 100.0f;
+			}
+			ogl_fx_add_light_radius(type, pos, col, f2fl(obji), dir, radius);
+		}
+	}
+#endif
 
 	if (((obj_light_emission.r+obj_light_emission.g+obj_light_emission.b)/3) > 0)
 	{
@@ -204,6 +539,174 @@ object *Headlights[MAX_HEADLIGHTS];
 int Num_headlights;
 
 // ---------------------------------------------------------
+// the colour of the light an object casts: from its model's or bitmaps' colours
+static void object_light_rgb(object *obj, g3s_lrgb *c)
+{
+	int i, t_idx_s = -1, t_idx_e = -1;
+
+	c->r = c->g = c->b = 255;
+
+	switch (obj->render_type)
+	{
+		case RT_NONE:
+			break; // no object - no light
+		case RT_POLYOBJ:
+		{
+			polymodel *po = &Polygon_models[obj->rtype.pobj_info.model_num];
+			if (po->n_textures <= 0)
+			{
+				// the colour of its outer shell (a laser bolt's colour); else all of its flat
+				// polygons, the coloured ones first (the old way took whichever polygon happened
+				// to face the camera last, often a laser's white core)
+				int rgb[3], shell15, core15;
+				if (g3_poly_get_shell_core(po->model_data, &shell15, &core15))
+				{
+					c->r = ((shell15 >> 10) & 31) * 255 / 31;
+					c->g = ((shell15 >> 5) & 31) * 255 / 31;
+					c->b = (shell15 & 31) * 255 / 31;
+				}
+				else if (g3_poly_get_vivid_rgb(po->model_data, rgb))
+				{
+					c->r = rgb[0];
+					c->g = rgb[1];
+					c->b = rgb[2];
+				}
+				else
+				{
+					int color = g3_poly_get_color(po->model_data);
+					if (color)
+					{
+						c->r = gr_current_pal[color*3];
+						c->g = gr_current_pal[color*3+1];
+						c->b = gr_current_pal[color*3+2];
+					}
+				}
+			}
+			else
+			{
+				t_idx_s = ObjBitmaps[ObjBitmapPtrs[po->first_texture]].index;
+				t_idx_e = t_idx_s + po->n_textures - 1;
+			}
+			break;
+		}
+		case RT_LASER:
+		{
+			t_idx_s = t_idx_e = Weapon_info[obj->id].bitmap.index;
+			break;
+		}
+		case RT_POWERUP:
+		{
+			t_idx_s = Vclip[obj->rtype.vclip_info.vclip_num].frames[0].index;
+			t_idx_e = Vclip[obj->rtype.vclip_info.vclip_num].frames[Vclip[obj->rtype.vclip_info.vclip_num].num_frames-1].index;
+			break;
+		}
+		case RT_WEAPON_VCLIP:
+		{
+			t_idx_s = Vclip[Weapon_info[obj->id].weapon_vclip].frames[0].index;
+			t_idx_e = Vclip[Weapon_info[obj->id].weapon_vclip].frames[Vclip[Weapon_info[obj->id].weapon_vclip].num_frames-1].index;
+			break;
+		}
+		default:
+		{
+			t_idx_s = Vclip[obj->id].frames[0].index;
+			t_idx_e = Vclip[obj->id].frames[Vclip[obj->id].num_frames-1].index;
+			break;
+		}
+	}
+
+	if (t_idx_s != -1 && t_idx_e != -1)
+	{
+		c->r = c->g = c->b = 0;
+		for (i = t_idx_s; i <= t_idx_e; i++)
+		{
+			grs_bitmap *bm = &GameBitmaps[i];
+			bitmap_index bi;
+			bi.index = i;
+			PIGGY_PAGE_IN(bi);
+			c->r += bm->avg_color_rgb[0];
+			c->g += bm->avg_color_rgb[1];
+			c->b += bm->avg_color_rgb[2];
+		}
+	}
+
+	// obviously this object did not give us any usable color. so let's do our own but with blackjack and hookers!
+	if (c->r <= 0 && c->g <= 0 && c->b <= 0)
+		c->r = c->g = c->b = 255;
+}
+
+// the colour a shot's or explosion's glow takes (ogl_fx): the colour of its light, strongest
+// channel 1. A white-hot core then glows in the colour of the bolt.
+void object_glow_tint(object *obj, float tint[3])
+{
+	g3s_lrgb c;
+	float mx;
+	const weapon_fx *wfx = weapon_fx_get(obj);
+	if (wfx && wfx->has_color)
+	{
+		tint[0] = wfx->color[0]; tint[1] = wfx->color[1]; tint[2] = wfx->color[2];
+	}
+	else
+	{
+		object_light_rgb(obj, &c);
+		tint[0] = (float)c.r; tint[1] = (float)c.g; tint[2] = (float)c.b;
+		light_color_vivid(tint, 1.7f);
+	}
+	mx = tint[0] > tint[1] ? (tint[0] > tint[2] ? tint[0] : tint[2]) : (tint[1] > tint[2] ? tint[1] : tint[2]);
+	if (mx <= 0)
+	{
+		tint[0] = tint[1] = tint[2] = 1.0f;
+		return;
+	}
+	tint[0] /= mx; tint[1] /= mx; tint[2] /= mx;
+}
+
+// a flat-shaded shot's core colour, as it is drawn (ogl_fx makes it outshine the shell):
+// core[3] = 1 when found, else 0
+void object_glow_core(object *obj, float core[4])
+{
+	core[0] = core[1] = core[2] = core[3] = 0;
+	if (obj->render_type == RT_POLYOBJ)
+	{
+		polymodel *po = &Polygon_models[obj->rtype.pobj_info.model_num];
+		int shell15, core15;
+		if (po->n_textures <= 0 && g3_poly_get_shell_core(po->model_data, &shell15, &core15) == 2)
+		{
+			int c = gr_find_closest_color_15bpp(core15);
+			core[0] = gr_palette[c*3] / 63.0f; // as drawn (ogl_pal)
+			core[1] = gr_palette[c*3+1] / 63.0f;
+			core[2] = gr_palette[c*3+2] / 63.0f;
+			core[3] = 1;
+		}
+	}
+}
+
+// set up a shot's or explosion's glow for ogl_fx (its colour, core strength and whiteness, from
+// weapon_fx.cfg); returns the glow strength to draw it with: base times the weapon's glow
+float object_glow_fx(object *obj, float base)
+{
+	const weapon_fx *wfx = weapon_fx_get(obj);
+	object_glow_tint(obj, ogl_fx_face_tint);
+	ogl_fx_face_shot[0] = 1.0f;
+	ogl_fx_face_shot[1] = wfx ? wfx->core : 1.0f;
+	ogl_fx_face_shot[2] = wfx ? wfx->white : 0.35f;
+	return base * (wfx ? wfx->glow : 1.0f);
+}
+
+void object_glow_reset(void)
+{
+	ogl_fx_face_tint[0] = ogl_fx_face_tint[1] = ogl_fx_face_tint[2] = 1.0f;
+	ogl_fx_face_core[3] = 0;
+	ogl_fx_face_shot[0] = ogl_fx_face_shot[1] = ogl_fx_face_shot[2] = 0;
+}
+
+// Enhanced Lighting Effects in a netgame: the host's switch (the netgame flag that was
+// "Allow Colored Dynamic Lighting") also turns HDR off for everyone (ogl_fx.c)
+int ogl_fx_enhanced_allowed(void)
+{
+	return !(Game_mode & GM_MULTI) || Netgame.AllowColoredLighting;
+}
+
+// ---------------------------------------------------------
 g3s_lrgb compute_light_emission(int objnum)
 {
 	object *obj = &Objects[objnum];
@@ -299,80 +802,10 @@ g3s_lrgb compute_light_emission(int objnum)
 
 	if (compute_color)
 	{
-		int i, t_idx_s = -1, t_idx_e = -1;
-
 		if (light_intensity < F1_0) // for every effect we want color, increase light_intensity so the effect becomes barely visible
 			light_intensity = F1_0;
 
-		obj_color.r = obj_color.g = obj_color.b = 255;
-
-		switch (obj->render_type)
-		{
-			case RT_NONE:
-				break; // no object - no light
-			case RT_POLYOBJ:
-			{
-				polymodel *po = &Polygon_models[obj->rtype.pobj_info.model_num];
-				if (po->n_textures <= 0)
-				{
-					int color = g3_poly_get_color(po->model_data);
-					if (color)
-					{
-						obj_color.r = gr_current_pal[color*3];
-						obj_color.g = gr_current_pal[color*3+1];
-						obj_color.b = gr_current_pal[color*3+2];
-					}
-				}
-				else
-				{
-					t_idx_s = ObjBitmaps[ObjBitmapPtrs[po->first_texture]].index;
-					t_idx_e = t_idx_s + po->n_textures - 1;
-				}
-				break;
-			}
-			case RT_LASER:
-			{
-				t_idx_s = t_idx_e = Weapon_info[obj->id].bitmap.index;
-				break;
-			}
-			case RT_POWERUP:
-			{
-				t_idx_s = Vclip[obj->rtype.vclip_info.vclip_num].frames[0].index;
-				t_idx_e = Vclip[obj->rtype.vclip_info.vclip_num].frames[Vclip[obj->rtype.vclip_info.vclip_num].num_frames-1].index;
-				break;
-			}
-			case RT_WEAPON_VCLIP:
-			{
-				t_idx_s = Vclip[Weapon_info[obj->id].weapon_vclip].frames[0].index;
-				t_idx_e = Vclip[Weapon_info[obj->id].weapon_vclip].frames[Vclip[Weapon_info[obj->id].weapon_vclip].num_frames-1].index;
-				break;
-			}
-			default:
-			{
-				t_idx_s = Vclip[obj->id].frames[0].index;
-				t_idx_e = Vclip[obj->id].frames[Vclip[obj->id].num_frames-1].index;
-				break;
-			}
-		}
-
-		if (t_idx_s != -1 && t_idx_e != -1)
-		{
-			obj_color.r = obj_color.g = obj_color.b = 0;
-			for (i = t_idx_s; i <= t_idx_e; i++)
-			{
-				grs_bitmap *bm = &GameBitmaps[i];
-				bitmap_index bi;
-				bi.index = i;
-				PIGGY_PAGE_IN(bi);
-				obj_color.r += bm->avg_color_rgb[0];
-				obj_color.g += bm->avg_color_rgb[1];
-				obj_color.b += bm->avg_color_rgb[2];
-			}
-		}
-
-		// obviously this object did not give us any usable color. so let's do our own but with blackjack and hookers!
-		if (obj_color.r <= 0 && obj_color.g <= 0 && obj_color.b <= 0)
-			obj_color.r = obj_color.g = obj_color.b = 255;
+		object_light_rgb(obj, &obj_color);
 
 		// scale color to light intensity
 		cscale = ((float)(light_intensity*3)/(obj_color.r+obj_color.g+obj_color.b));
@@ -394,17 +827,25 @@ void set_dynamic_light(void)
 	int	vert_segnum_list[MAX_VERTICES];
 	sbyte   render_vertex_flags[MAX_VERTICES];
 	int	render_seg,segnum, v;
-	static fix light_time; 
 
 	Num_headlights = 0;
+	weapon_fx_poll();
 
+#ifdef OGL
+	ogl_fx_lights_begin();
+#endif
 	if (!Do_dynamic_light)
+	{
+#ifdef OGL
+		ogl_fx_lights_end();
+#endif
 		return;
+	}
 
-	light_time += FrameTime;
-	if (light_time < (F1_0/60)) // it's enough to stress the CPU 60 times per second
-		return;
-	light_time = light_time - (F1_0/60);
+	// No longer limited to 60 times a second (as in D2): the per-pixel lighting (ogl_fx)
+	// starts each call with an empty light list, so a skipped call left that frame
+	// with no moving lights at all, and in VR the second eye was skipped most of the
+	// time. Lights flickered on and off.
 
 	memset(render_vertex_flags, 0, Highest_vertex_index+1);
 
@@ -451,6 +892,9 @@ void set_dynamic_light(void)
 		if (((obj_light_emission.r+obj_light_emission.g+obj_light_emission.b)/3) > 0)
 			apply_light(obj_light_emission, obj->segnum, objpos, n_render_vertices, render_vertices, vert_segnum_list, objnum);
 	}
+#ifdef OGL
+	ogl_fx_lights_end();
+#endif
 }
 
 // ---------------------------------------------------------
@@ -618,10 +1062,13 @@ g3s_lrgb compute_object_light(object *obj,vms_vector *rotated_pnt)
 	light.b += mlight;
  
 	//Finally, add in dynamic light for this segment
-	seg_dl = compute_seg_dynamic_light(obj->segnum);
-	light.r += seg_dl.r;
-	light.g += seg_dl.g;
-	light.b += seg_dl.b;
+	if (!Object_light_skip_dynamic) // unless the shader adds it per pixel (ogl_fx)
+	{
+		seg_dl = compute_seg_dynamic_light(obj->segnum);
+		light.r += seg_dl.r;
+		light.g += seg_dl.g;
+		light.b += seg_dl.b;
+	}
 
 	return light;
 }

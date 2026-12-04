@@ -23,6 +23,8 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 #include "game.h"
 #include "multi.h"
+#include "vclip.h"
+#include "shieldfx.h"
 #include "mission.h"
 #include "gameseg.h"
 #include "object.h"
@@ -66,6 +68,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "customsnd.h"
 #endif
 #include "args.h"
+#include "fvi.h"
 
 //
 // Local macros and prototypes
@@ -2243,7 +2246,8 @@ void multi_do_obs_message(const ubyte *cbuf)
         return;
     }
     const char *buf = (const char*)cbuf;
-
+
+
     multi_chat_sound(1);
     HUD_init_message(HM_MULTI, "%c%c%s", CC_COLOR, BM_XRGB(8, 8, 32), buf+2);
 }
@@ -4265,6 +4269,69 @@ void multi_consistency_error(int reset)
     multi_reset_stuff();
 }
 
+// Extra Primaries: a copy goes a pickup's reach away from the original and from the other
+// copies, not on top of it. Stacked, flying through one grabbed them all at once, and a laser
+// went up two levels. Only a spot the powerup can reach in a straight line, clear of the
+// walls, is used: along the segment's sides first, then the axes, then shorter distances.
+// Where there is no room at all, the copy stays on the original as before.
+static int dup_powerup_spot(object *orig, vms_vector *taken, int ntaken, vms_vector *spot)
+{
+	static const signed char axes[][3] = {
+		{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1},
+		{1,1,0},{1,-1,0},{-1,1,0},{-1,-1,0},{1,0,1},{1,0,-1},
+		{-1,0,1},{-1,0,-1},{0,1,1},{0,1,-1},{0,-1,1},{0,-1,-1} };
+	int nsides = MAX_SIDES_PER_SEGMENT, ndirs = nsides + (int)(sizeof(axes) / sizeof(axes[0]));
+	fix reach = 2 * (orig->size + Polygon_models[Player_ship->model_num].rad) + F1_0;
+	int step, d, i;
+
+	for (step = 4; step >= 2; step--)
+	{
+		fix want = reach * step / 4;
+		for (d = 0; d < ndirs; d++)
+		{
+			vms_vector dir, end;
+			fvi_query fq;
+			fvi_info hit;
+
+			if (d < nsides)
+			{
+				compute_center_point_on_side(&dir, &Segments[orig->segnum], d);
+				vm_vec_sub2(&dir, &orig->pos);
+			}
+			else
+			{
+				dir.x = axes[d - nsides][0] * F1_0;
+				dir.y = axes[d - nsides][1] * F1_0;
+				dir.z = axes[d - nsides][2] * F1_0;
+			}
+			if (vm_vec_normalize_quick(&dir) == 0)
+				continue;
+			vm_vec_scale_add(&end, &orig->pos, &dir, want);
+
+			fq.p0 = &orig->pos;
+			fq.p1 = &end;
+			fq.startseg = orig->segnum;
+			fq.rad = orig->size;
+			fq.thisobjnum = orig - Objects;
+			fq.ignore_obj_list = NULL;
+			fq.flags = 0;
+			if (find_vector_intersection(&fq, &hit) != HIT_NONE || hit.hit_seg < 0)
+				continue;
+
+			for (i = 0; i < ntaken; i++)
+				if (vm_vec_dist_quick(&end, &taken[i]) < want)
+					break;
+			if (i < ntaken)
+				continue;
+
+			*spot = end;
+			return hit.hit_seg;
+		}
+	}
+	*spot = orig->pos;
+	return orig->segnum;
+}
+
 int is_dupable_primary(int id) {
     switch(id) {
         case POW_LASER:
@@ -4506,8 +4573,15 @@ multi_prep_level(void)
             {
                 if(Netgame.PrimaryDupFactor > 1) {
                     if(is_dupable_primary(Objects[i].id)) {
+                        vms_vector taken[8];	// the original and its copies (up to 8 in all)
+                        int ntaken = 1;
+                        taken[0] = Objects[i].pos;
                         for(int dup = 0; dup < Netgame.PrimaryDupFactor - 1; dup++) {
-                            objnum = obj_create(OBJ_POWERUP, Objects[i].id, Objects[i].segnum, &Objects[i].pos, &vmd_identity_matrix, Powerup_info[Objects[i].id].size, CT_POWERUP, MT_PHYSICS, RT_POWERUP);
+                            vms_vector spot;
+                            int spot_seg = dup_powerup_spot(&Objects[i], taken, ntaken, &spot);
+                            if (ntaken < 8)
+                                taken[ntaken++] = spot;
+                            objnum = obj_create(OBJ_POWERUP, Objects[i].id, spot_seg, &spot, &vmd_identity_matrix, Powerup_info[Objects[i].id].size, CT_POWERUP, MT_PHYSICS, RT_POWERUP);
                             // con_printf(CON_NORMAL, "Duped %d (%d) as %d\n", i, objnum, Objects[i].id); 							
                             if (objnum != -1)
                             {
@@ -6202,4 +6276,7 @@ multi_do_create_explosion2(const ubyte *buf)
     type = GET_INTEL_INT(buf + count); count += 4;
 
     object_create_explosion(segnum, &new_pos, size, type);
+    // a confirmed hit on that player: their shield bubble ripples too (shieldfx.c)
+    if (type == VCLIP_PLAYER_HIT)
+        shieldfx_confirmed_hit(pnum, &new_pos);
 }

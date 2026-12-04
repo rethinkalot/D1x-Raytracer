@@ -23,6 +23,8 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 #include "game.h"
 #include "multi.h"
+#include "vclip.h"
+#include "shieldfx.h"
 #include "mission.h"
 #include "gameseg.h"
 #include "object.h"
@@ -2243,7 +2245,7 @@ void multi_do_obs_message(const ubyte *cbuf)
         return;
     }
     const char *buf = (const char*)cbuf;
-
+
     multi_chat_sound(1);
     HUD_init_message(HM_MULTI, "%c%c%s", CC_COLOR, BM_XRGB(8, 8, 32), buf+2);
 }
@@ -6202,4 +6204,7 @@ multi_do_create_explosion2(const ubyte *buf)
     type = GET_INTEL_INT(buf + count); count += 4;
 
     object_create_explosion(segnum, &new_pos, size, type);
+    // a confirmed hit on that player: their shield bubble ripples too (shieldfx.c)
+    if (type == VCLIP_PLAYER_HIT)
+        shieldfx_confirmed_hit(pnum, &new_pos);
 }
