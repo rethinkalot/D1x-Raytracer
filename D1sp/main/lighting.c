@@ -36,6 +36,7 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "timer.h"
 #include "player.h"
 #include "playsave.h"
+#include "config.h"
 #include "weapon.h"
 #include "powerup.h"
 #include "fvi.h"
@@ -84,9 +85,10 @@ static void light_color_vivid(float col[3], float k)
 //   glow    how strongly the bolt itself glows (bloom), percent
 //   core    how hot its centre burns, percent of -lasercore
 //   white   how far the core is pushed toward white, percent (0 = its own colour)
-// The file is written with defaults when missing and read again whenever it changes, so it
-// can be edited while the game runs. "default" covers every weapon not listed (robots'
-// shots too), "explosions" the blasts.
+// The values below are the defaults. The game no longer writes the file; one placed in the
+// game folder by hand is still read (and again whenever it changes), so it can be edited
+// while the game runs. "default" covers every weapon not listed (robots' shots too),
+// "explosions" the blasts.
 
 #define WEAPON_FX_CFG "weapon_fx.cfg"
 #define WFX_EXPLOSIONS MAX_WEAPON_TYPES   // the slot after the weapons
@@ -98,33 +100,33 @@ static PHYSFS_sint64 Weapon_fx_mtime = -2;
 static fix64 Weapon_fx_checked;
 
 static const struct { const char *name; int id; int r, g, b; float light, radius, glow, core, white; } Weapon_fx_defaults[] = {
-	// RETHINK's stock values (2026-12-03, same as D2 for the weapons both games have)
-	// name           id                         colour        light rad  glow  core white
-	{ "flare",       FLARE_ID,                 -1,   0,   0,   100,  20,    50,   25,  10 },
-	{ "laser1",      LASER_ID_L1,              -1,   0,   0,    40,  60,    20,  120,  35 },
-	{ "laser2",      LASER_ID_L2,              -1,   0,   0,    40,  35,    20,  100,  20 },
-	{ "laser3",      LASER_ID_L3,              -1,   0,   0,    40,  35,    20,  100,  20 },
-	{ "laser4",      LASER_ID_L4,              -1,   0,   0,    40,  20,    20,  100,  35 },
-	{ "vulcan",      VULCAN_ID,               255, 179,  67,   125,  80,    30,   50,  10 },
-	{ "spreadfire",  SPREADFIRE_ID,            42,  39, 255,    60,  35,    40,   60,  20 },
-	{ "plasma",      PLASMA_ID,                -1,   0,   0,    40,  35,    15,   20,  20 },
-	{ "fusion",      FUSION_ID,                -1,   0,   0,    40,  40,     2,    5,   5 },
-	{ "concussion",  CONCUSSION_ID,            -1,   0,   0,    60,  40,    10,  100,  35 },
-	{ "homing",      HOMING_ID,               120, 200, 255,    60,  35,    20,   40,  35 },
-	{ "smart",       SMART_ID,                130, 255,  12,    40,  40,    10,  100,  35 },
-	{ "smartblob",   PLAYER_SMART_HOMING_ID,   -1,   0,   0,    50,  35,    10,   20,  20 },
-	{ "mega",        MEGA_ID,                  -1,   0,   0,    20,  50,    15,  100,  35 },
-	{ "proximity",   PROXIMITY_ID,            255,  71,  76,     0,  25,    10,   30,  35 },
-	{ "explosions",  WFX_EXPLOSIONS,          127,  43,  10,    60,  70,   100,  100,  35 },
-	{ "default",     WFX_DEFAULT,              -1,   0,   0,    50,  50,    20,   30,  35 },
+	// RETHINK's stock values (2026-12-03): homing light blue, explosions dark orange
+	// name                   id                         colour        light rad  glow  core white
+	{ "flare",               FLARE_ID,                     -1,   0,   0,   100,  20,    50,   25,  10 },
+	{ "laser1",              LASER_ID_L1,                  -1,   0,   0,    40,  60,    20,  120,  35 },
+	{ "laser2",              LASER_ID_L2,                  -1,   0,   0,    40,  35,    20,  100,  20 },
+	{ "laser3",              LASER_ID_L3,                  -1,   0,   0,    40,  35,    20,  100,  20 },
+	{ "laser4",              LASER_ID_L4,                  -1,   0,   0,    40,  20,    20,  100,  35 },
+	{ "vulcan",              VULCAN_ID,                   255, 179,  67,   125,  80,    30,   50,  10 },
+	{ "spreadfire",          SPREADFIRE_ID,                42,  39, 255,    60,  35,    40,   60,  20 },
+	{ "plasma",              PLASMA_ID,                    -1,   0,   0,    40,  35,    15,   20,  20 },
+	{ "fusion",              FUSION_ID,                    -1,   0,   0,    40,  40,     2,    5,   5 },
+	{ "concussion",          CONCUSSION_ID,                -1,   0,   0,    60,  40,    10,  100,  35 },
+	{ "homing",              HOMING_ID,                   120, 200, 255,    60,  35,    20,   40,  35 },
+	{ "smart",               SMART_ID,                    130, 255,  12,    40,  40,    10,  100,  35 },
+	{ "smartblob",           PLAYER_SMART_HOMING_ID,       -1,   0,   0,    50,  35,    10,   20,  20 },
+	{ "mega",                MEGA_ID,                      -1,   0,   0,    20,  50,    15,  100,  35 },
+	{ "proximity",           PROXIMITY_ID,                255,  71,  76,     0,  25,    10,   30,  35 },
+	{ "explosions",          WFX_EXPLOSIONS,              127,  43,  10,    60,  70,   100,  100,  35 },
+	{ "default",             WFX_DEFAULT,                  -1,   0,   0,    50,  50,    20,   30,  35 },
 };
+#define N_WEAPON_FX_DEFAULTS ((int)(sizeof(Weapon_fx_defaults) / sizeof(Weapon_fx_defaults[0])))
 // Descent 2 weapons: the same weapon_fx.cfg works in both games, so these names are
 // skipped quietly here instead of being reported as unknown
 static const char *const Weapon_fx_d2_names[] = {
 	"laser5", "laser6", "gauss", "helix", "phoenix", "omega", "mercury", "flash", "guided",
 	"smartmine", "earthshaker", "earthshaker_bomblet",
 };
-#define N_WEAPON_FX_DEFAULTS ((int)(sizeof(Weapon_fx_defaults) / sizeof(Weapon_fx_defaults[0])))
 
 static void weapon_fx_set_defaults(void)
 {
@@ -150,33 +152,6 @@ static void weapon_fx_set_defaults(void)
 		w->core = Weapon_fx_defaults[i].core / 100.0f;
 		w->white = Weapon_fx_defaults[i].white / 100.0f;
 	}
-}
-
-static void weapon_fx_write_defaults(void)
-{
-	PHYSFS_file *f = PHYSFSX_openWriteBuffered(WEAPON_FX_CFG);
-	int i;
-	if (!f)
-		return;
-	PHYSFSX_printf(f, "# The look of each weapon's shots. Edit and save: the game picks it up within a second.\n");
-	PHYSFSX_printf(f, "#   colour  the colour of its light and glow, r g b 0-255, or auto (from the weapon's own colours)\n");
-	PHYSFSX_printf(f, "#   light   how brightly it lights the walls and the cockpit, percent of -shotlight\n");
-	PHYSFSX_printf(f, "#   radius  how far its light reaches, in game units (a wall segment is 20; 0 = the game's own reach)\n");
-	PHYSFSX_printf(f, "#   glow    how strongly the shot itself glows, percent\n");
-	PHYSFSX_printf(f, "#   core    how hot its centre burns, percent of -lasercore\n");
-	PHYSFSX_printf(f, "#   white   how far the centre is pushed toward white, percent (0 = keeps its own colour)\n");
-	PHYSFSX_printf(f, "# \"default\" is every weapon not listed (robots' shots too); \"explosions\" the blasts.\n");
-	PHYSFSX_printf(f, "#\n# name                 colour        light radius glow core white\n");
-	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
-	{
-		if (Weapon_fx_defaults[i].r >= 0)
-			PHYSFSX_printf(f, "%-22s %3d %3d %3d   ", Weapon_fx_defaults[i].name, Weapon_fx_defaults[i].r, Weapon_fx_defaults[i].g, Weapon_fx_defaults[i].b);
-		else
-			PHYSFSX_printf(f, "%-22s auto          ", Weapon_fx_defaults[i].name);
-		PHYSFSX_printf(f, "%5.0f %6.0f %4.0f %4.0f %5.0f\n", Weapon_fx_defaults[i].light, Weapon_fx_defaults[i].radius,
-			Weapon_fx_defaults[i].glow, Weapon_fx_defaults[i].core, Weapon_fx_defaults[i].white);
-	}
-	PHYSFS_close(f);
 }
 
 static int weapon_fx_slot(const char *name)
@@ -206,10 +181,7 @@ static void weapon_fx_load(void)
 	weapon_fx_set_defaults();
 	f = PHYSFSX_openReadBuffered(WEAPON_FX_CFG);
 	if (!f)
-	{
-		weapon_fx_write_defaults();
-		return;
-	}
+		return; // no file: the built-in values above (the game no longer writes one)
 	len = PHYSFS_fileLength(f);
 	text = len > 0 ? (char *)malloc((size_t)len + 1) : NULL;
 	if (!text || PHYSFS_read(f, text, 1, (PHYSFS_uint32)len) != len)
@@ -706,6 +678,67 @@ int ogl_fx_enhanced_allowed(void)
 	return !(Game_mode & GM_MULTI) || Netgame.AllowColoredLighting;
 }
 
+int enhanced_lighting_effects_on(void)
+{
+#ifdef OGL
+	return PlayerCfg.DynLightColor && GameCfg.Hdr && !GameArg.GfxNoHdr && ogl_fx_enhanced_allowed();
+#else
+	return 0;
+#endif
+}
+
+// Spawn-in flare (Enhanced Lighting Effects): where a ship appears, a bright blue-white light
+// flares up and fades in a little over a second, lighting the walls round it (per pixel, so
+// with their bumps and shine) and blooming in HDR. Only drawn, nothing sent over the network:
+// every player's game makes its own when it shows a ship appearing.
+#define SPAWN_PULSES        8
+#define SPAWN_PULSE_RISE    0.08f   // seconds to full brightness
+#define SPAWN_PULSE_LENGTH  1.2f    // seconds in all
+#define SPAWN_PULSE_RADIUS  60.0f   // game units (a wall segment is 20)
+static struct { float pos[3]; fix64 start; int on; } Spawn_pulse[SPAWN_PULSES];
+static int Spawn_pulse_next;
+
+void spawn_light_pulse(const vms_vector *pos)
+{
+	if (!enhanced_lighting_effects_on())
+		return;
+	Spawn_pulse[Spawn_pulse_next].pos[0] = f2fl(pos->x);
+	Spawn_pulse[Spawn_pulse_next].pos[1] = f2fl(pos->y);
+	Spawn_pulse[Spawn_pulse_next].pos[2] = f2fl(pos->z);
+	Spawn_pulse[Spawn_pulse_next].start = GameTime64;
+	Spawn_pulse[Spawn_pulse_next].on = 1;
+	Spawn_pulse_next = (Spawn_pulse_next + 1) % SPAWN_PULSES;
+}
+
+#ifdef OGL
+static void spawn_light_pulses_add(void)
+{
+	static const float dir[3] = { 0, 0, 1 };
+	int i;
+	for (i = 0; i < SPAWN_PULSES; i++)
+	{
+		float age, k, col[3];
+		if (!Spawn_pulse[i].on)
+			continue;
+		age = f2fl(GameTime64 - Spawn_pulse[i].start);
+		if (age < 0.0f || age >= SPAWN_PULSE_LENGTH || !enhanced_lighting_effects_on())
+		{
+			Spawn_pulse[i].on = 0; // done, or the clock went back (new level, loaded game)
+			continue;
+		}
+		if (age < SPAWN_PULSE_RISE)
+			k = age / SPAWN_PULSE_RISE;
+		else
+		{
+			k = 1.0f - (age - SPAWN_PULSE_RISE) / (SPAWN_PULSE_LENGTH - SPAWN_PULSE_RISE);
+			k *= k;
+		}
+		col[0] = 2.2f * k; col[1] = 3.4f * k; col[2] = 6.0f * k;
+		ogl_fx_add_light_radius(OGL_FX_LIGHT_POINT, Spawn_pulse[i].pos, col, 3.8f * 64.0f, dir, SPAWN_PULSE_RADIUS);
+	}
+}
+#endif
+
 // ---------------------------------------------------------
 g3s_lrgb compute_light_emission(int objnum)
 {
@@ -893,6 +926,7 @@ void set_dynamic_light(void)
 			apply_light(obj_light_emission, obj->segnum, objpos, n_render_vertices, render_vertices, vert_segnum_list, objnum);
 	}
 #ifdef OGL
+	spawn_light_pulses_add();
 	ogl_fx_lights_end();
 #endif
 }

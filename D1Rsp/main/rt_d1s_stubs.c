@@ -158,3 +158,23 @@ void ogl_set_bitmap_tint(float r, float g, float b, float a)
 {
 	(void)r; (void)g; (void)b; (void)a;
 }
+
+// The Descent icon (resource 101, arch/win32/raytracer-icon.rc) on the game window: title bar,
+// taskbar and Alt-Tab. SDL 1.2 only looks for an icon named after the app.
+void rt_set_window_icon(void)
+{
+	SDL_SysWMinfo info;
+	HICON big, small;
+
+	SDL_VERSION(&info.version);
+	if (SDL_GetWMInfo(&info) <= 0 || !info.window)
+		return;
+	big = (HICON)LoadImage(GetModuleHandle(NULL), MAKEINTRESOURCE(101), IMAGE_ICON,
+		GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+	small = (HICON)LoadImage(GetModuleHandle(NULL), MAKEINTRESOURCE(101), IMAGE_ICON,
+		GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+	if (big)
+		SendMessage(info.window, WM_SETICON, ICON_BIG, (LPARAM)big);
+	if (small)
+		SendMessage(info.window, WM_SETICON, ICON_SMALL, (LPARAM)small);
+}

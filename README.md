@@ -2,6 +2,26 @@
 
 **Two Descent 1 engines. One battlefield.**
 
+## ⬇️ Download (build 4.0)
+
+| Build | Zip | What's in it |
+|---|---|---|
+| D1X Raytracer SLikeNet | [D1x-Raytracer-Slikenet.zip](download/D1x-Raytracer-Slikenet.zip) | `D1x-Raytracer-Slikenet.exe`, its DLLs, `assets/` (shaders, render presets, splash, cockpit, the original texture set) and `lights/` |
+| D1X-Redux SLikeNet GL | [D1x-Redux-Slikenet-GL.zip](download/D1x-Redux-Slikenet-GL.zip) | `D1x-Redux-Slikenet-GL.exe` and its DLLs |
+
+Unzip into your Descent 1 game folder (the game's own HOG/PIG files are needed). Both builds join each other's games. The HD texture packs (X/Z Textures) and the HD menu/font DXAs are separate downloads; the raytracer runs on the original texture set without them.
+
+## 🆕 Latest (Dec 3, build 4.0)
+
+All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the same build number at the bottom of the main menu: "D1X Raytracer … SLikeNet 4.0" and "D1X-Redux … SLikeNet GL 4.0".
+
+- **OpenGL effects (SLikeNet GL, DMAX's Update 12):** HDR, bloom, per-pixel dynamic light, glowing shots and explosions, the "Enhanced Lighting Effects" switch (also a host option), "Reduced Shield Flash", a spawn-in flash with the shield bubble forming, and DMAX's newer 3D cockpit model. SSAO was dropped.
+- **Stock weapon lights:** RETHINK's tuned `weapon_fx` values are built in (homing missiles light the walls light blue, explosions dark orange). A `weapon_fx.cfg` in the game folder still overrides them and is re-read while the game runs. Missiles never go darker than 45%, so they stay visible without glowing.
+- **Shield bubbles:** the bubble is now the ship's real hit sphere. With "Only Show Confirmed Hit Sparks" on, another pilot's bubble only ripples when their game confirms the hit, so lag no longer makes it flash without damage.
+- **Host option: Allow Enhanced Turning** plus a "Max Turn Limit" slider (16 = uncapped). Off = classic turn caps for everyone; on = each pilot's own Enhanced Turn Limits, never above the slider. A host without the option allows everything, as before.
+- **Two copies on one PC:** the 1 ms timer and the opt-out from Windows' background throttling now run in every build, so the window without focus no longer stalls.
+- **Raytracer:** the briefing robot is drawn the stock way (crisp base colour from the selected pack, no ray tracing); `-gl_fixedfont` keeps menus their normal size; the exe and window have the Descent icon.
+
 This repo holds two Descent 1 builds side by side, so they can play in the same match. It is the Descent 1 twin of [D2x-Raytracer](https://github.com/rethinkalot/D2x-Raytracer) (D2x-Pairity-WorkBranch).
 
 - **D1X Raytracer** (`D1Rsp/` + `RT/`): Descent 1 on DMAX 12's DirectX 12 path tracer, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. The game code is D1X-Redux 1.1 SLikeNet with the raytracer hooks put back in. `RT/` is the same renderer as the D2 raytracer.

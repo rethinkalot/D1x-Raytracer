@@ -632,7 +632,7 @@ void game_render_frame_mono(int flip)
 {
 	gr_set_current_canvas(&Screen_3d_window);
 	
-	if (!VR_eyes_rendered)	// -OpenVR: the eyes drew the world; the panel only gets the HUD
+	if (!VR_eyes_rendered && !cockpit3d_render_cloaked_view())	// -OpenVR: the eyes drew the world; the panel only gets the HUD
 		render_frame(0);
 
 	update_cockpits();

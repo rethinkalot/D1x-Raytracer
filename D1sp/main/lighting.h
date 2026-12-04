@@ -69,6 +69,12 @@ void weapon_fx_poll(void);                           // read the file again if i
 float object_glow_fx(object *obj, float base);      // set a shot's glow up for ogl_fx; its glow strength
 void object_glow_reset(void);
 
+// Enhanced Lighting Effects (Graphics menu; in a netgame also the host's switch): coloured
+// dynamic light and HDR both on
+int enhanced_lighting_effects_on(void);
+// a ship has just appeared here (respawn, level start): a short flare of light
+void spawn_light_pulse(const vms_vector *pos);
+
 // a flat-shaded shot's core colour as drawn; core[3] = 1 when it has one
 void object_glow_core(object *obj, float core[4]);
 

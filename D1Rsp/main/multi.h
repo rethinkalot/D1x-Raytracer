@@ -530,6 +530,8 @@ typedef struct netgame_info
 	ubyte						RemoteHitSpark;
 	ubyte						AllowCustomModelsTextures;
 	ubyte AllowShieldEffects; // host: shield bubbles allowed (sent at the very end of the game info)
+	ubyte AllowEnhancedTurning; // host: Enhanced Turning allowed (sent after AllowShieldEffects)
+	ubyte EnhancedTurningMax;   // host: highest turn limit allowed, 0 = classic .. 16 = uncapped
 	ubyte						ReducedFlash;
 	ubyte						GaussAmmoStyle;
 	ubyte						team_color[2];
