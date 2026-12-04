@@ -22,6 +22,8 @@ All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the sam
 - **Two copies on one PC:** the 1 ms timer and the opt-out from Windows' background throttling now run in every build, so the window without focus no longer stalls.
 - **Raytracer:** the briefing robot is drawn the stock way (crisp base colour from the selected pack, no ray tracing); `-gl_fixedfont` keeps menus their normal size; the exe and window have the Descent icon.
 
+## About
+
 This repo holds two Descent 1 builds side by side, so they can play in the same match. It is the Descent 1 twin of [D2x-Raytracer](https://github.com/rethinkalot/D2x-Raytracer) (D2x-Pairity-WorkBranch).
 
 - **D1X Raytracer** (`D1Rsp/` + `RT/`): Descent 1 on DMAX 12's DirectX 12 path tracer, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. The game code is D1X-Redux 1.1 SLikeNet with the raytracer hooks put back in. `RT/` is the same renderer as the D2 raytracer.
