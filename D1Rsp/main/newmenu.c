@@ -1928,6 +1928,16 @@ int newmenu_handler(window *wind, d_event *event, newmenu *menu)
 			return newmenu_mouse(wind, event, menu, button);
 		}
 
+		case EVENT_MOUSE_DOUBLE_CLICKED:
+			// double-click on a text box (e.g. New Game > starting level) = Enter
+			if (event_mouse_get_button(event) == MBTN_LEFT && menu->citem > -1 &&
+				(menu->items[menu->citem].type == NM_TYPE_INPUT || menu->items[menu->citem].type == NM_TYPE_INPUT_MENU))
+			{
+				struct { event_type type; int keycode; } enter = { EVENT_KEY_COMMAND, KEY_ENTER };
+				return newmenu_key_command(wind, (d_event *)&enter, menu);
+			}
+			break;
+
 		case EVENT_KEY_COMMAND:
 			return newmenu_key_command(wind, event, menu);
 			break;

@@ -32,5 +32,8 @@ bool dx12_ubitblt(int dw, int dh, int dx, int dy, int sw, int sh, int sx, int sy
 void dx12_freebmtexture(grs_bitmap *bm);
 void dx12_mark_gamebitmap_obsolete(int index);
 void dx12_load_png(grs_bitmap *bm, const char *basename);
+extern int g_rt_gauge_variant_b;
+// Switch the HUD art between the 2D cockpit's "b" set and the plain set; reloads the PNG gauges when it changes.
+void RT_SetGaugeVariant(int use_b);
 
 #endif //_DX_12_H

@@ -60,6 +60,7 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 #ifdef RT_DX12
 #include "dx12.h"
+#include "piggy.h"
 #include "GLTFLoader.h"
 #include "Core/Arena.h"
 #include "Core/MiniMath.h"
@@ -765,6 +766,22 @@ void update_cockpits()
 			bm = &GameBitmaps[cockpit_bitmap[PlayerCfg.CurrentCockpitMode].index];
 		}
 
+#ifdef RT_DX12
+		// The cockpit bitmaps get RETHINK's PNGs (cockpit/rearview/status_basecolor.png) when a level's textures load,
+		// but the hi-res cockpit from the HUD DXA replaces the bitmap afterwards and drops it: the 640x480 original
+		// (RLE_BIG, decoded wrongly here) was drawn as streaks. Attach the PNG at draw time, once per bitmap swap.
+		RT_SetGaugeVariant(PlayerCfg.CurrentCockpitMode == CM_FULL_COCKPIT || PlayerCfg.CurrentCockpitMode == CM_REAR_VIEW ||
+		                   PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR);
+		if (PlayerCfg.CurrentCockpitMode < N_COCKPIT_BITMAPS && bm && (!bm->dxtexture || !bm->dxtexture->is_png)) {
+			static const void *tried_data[N_COCKPIT_BITMAPS];
+			if (tried_data[PlayerCfg.CurrentCockpitMode] != bm->bm_data) {
+				char name[16];
+				tried_data[PlayerCfg.CurrentCockpitMode] = bm->bm_data;
+				piggy_get_bitmap_name(cockpit_bitmap[PlayerCfg.CurrentCockpitMode].index, name);
+				dx12_load_png(bm, name);
+			}
+		}
+#endif
 		switch( PlayerCfg.CurrentCockpitMode )	{
 			case CM_FULL_COCKPIT:
 				gr_set_current_canvas(NULL);

@@ -96,13 +96,15 @@ bool g3_draw_line(g3s_point *p0,g3s_point *p1)
 
 //returns true if a plane is facing the viewer. takes the unrotated surface 
 //normal of the plane, and a point on it.  The normal need not be normalized
+int g3_facing_flip = 0; // briefing robot (raytracer): its faces come out inside out otherwise (titles.c)
+
 bool g3_check_normal_facing(vms_vector *v,vms_vector *norm)
 {
 	vms_vector tempv;
 
 	vm_vec_sub(&tempv,&View_position,v);
 
-	return (vm_vec_dot(&tempv,norm) > 0);
+	return g3_facing_flip ? (vm_vec_dot(&tempv,norm) < 0) : (vm_vec_dot(&tempv,norm) > 0);
 }
 
 bool do_facing_check(vms_vector *norm,g3s_point **vertlist,vms_vector *p)
@@ -147,6 +149,8 @@ bool g3_check_and_draw_tmap(int nv,g3s_point **pointlist,g3s_uvl *uvl_list,g3s_l
 		return 255;
 }
 
+g3s_point **g3_flat_points = NULL; // the points of the flat face being drawn (briefing robot depth)
+
 //deal with face that must be clipped
 bool must_clip_flat_face(int nv,g3s_codes cc)
 {
@@ -173,6 +177,7 @@ bool must_clip_flat_face(int nv,g3s_codes cc)
 			Vertex_list[i*2+1] = p->p3_sy;
 		}
 	
+		g3_flat_points = bufptr;
 		(*flat_drawer_ptr)(nv,(int *)Vertex_list);
 	}
 	else 
@@ -233,6 +238,7 @@ bool g3_draw_poly(int nv,g3s_point **pointlist)
 		Vertex_list[i*2+1] = p->p3_sy;
 	}
 
+	g3_flat_points = bufptr;
 	(*flat_drawer_ptr)(nv,(int *)Vertex_list);
 
 	return 0;	//say it drew

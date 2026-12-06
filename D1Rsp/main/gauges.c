@@ -739,6 +739,17 @@ static inline void hud_bitblt_free (int x, int y, int w, int h, grs_bitmap *bm)
 #endif
 }
 
+// Classic crosshair bitmaps, tinted with the Reticle Color slider (RETHINK 2026-12-06): the art is white/grey, so
+// white takes the slider colour and grey a darker shade of it (default green: bright and dark green).
+static inline void hud_bitblt_reticle (int x, int y, int w, int h, grs_bitmap *bm)
+{
+#if defined(OGL) || defined(RT_DX12)
+    ogl_ubitmapm_cs (x,y,w,h,bm,BM_XRGB(PlayerCfg.ReticleRGBA[0],PlayerCfg.ReticleRGBA[1],PlayerCfg.ReticleRGBA[2]),F1_0);
+#else
+    gr_ubitmapm(x, y, bm);
+#endif
+}
+
 static inline void hud_bitblt (int x, int y, grs_bitmap *bm)
 {
 #if defined(OGL) || defined(RT_DX12)
@@ -2324,15 +2335,15 @@ void show_reticle(int reticle_type, int secondary_display)
 
             PIGGY_PAGE_IN(Gauges[RETICLE_CROSS + cross_bm_num]);
             cross = &GameBitmaps[Gauges[RETICLE_CROSS + cross_bm_num].index];
-            hud_bitblt_free(x+HUD_SCALE_X_AR(cross_offsets[ofs].x),y+HUD_SCALE_Y_AR(cross_offsets[ofs].y), HUD_SCALE_X_AR(cross->bm_w), HUD_SCALE_Y_AR(cross->bm_h), cross);
+            hud_bitblt_reticle(x+HUD_SCALE_X_AR(cross_offsets[ofs].x),y+HUD_SCALE_Y_AR(cross_offsets[ofs].y), HUD_SCALE_X_AR(cross->bm_w), HUD_SCALE_Y_AR(cross->bm_h), cross);
 
             PIGGY_PAGE_IN(Gauges[RETICLE_PRIMARY + primary_bm_num]);
             primary = &GameBitmaps[Gauges[RETICLE_PRIMARY + primary_bm_num].index];
-            hud_bitblt_free(x+HUD_SCALE_X_AR(primary_offsets[ofs].x),y+HUD_SCALE_Y_AR(primary_offsets[ofs].y), HUD_SCALE_X_AR(primary->bm_w), HUD_SCALE_Y_AR(primary->bm_h), primary);
+            hud_bitblt_reticle(x+HUD_SCALE_X_AR(primary_offsets[ofs].x),y+HUD_SCALE_Y_AR(primary_offsets[ofs].y), HUD_SCALE_X_AR(primary->bm_w), HUD_SCALE_Y_AR(primary->bm_h), primary);
 
             PIGGY_PAGE_IN(Gauges[RETICLE_SECONDARY + secondary_bm_num]);
             secondary = &GameBitmaps[Gauges[RETICLE_SECONDARY + secondary_bm_num].index];
-            hud_bitblt_free(x+HUD_SCALE_X_AR(secondary_offsets[ofs].x),y+HUD_SCALE_Y_AR(secondary_offsets[ofs].y), HUD_SCALE_X_AR(secondary->bm_w), HUD_SCALE_Y_AR(secondary->bm_h), secondary);
+            hud_bitblt_reticle(x+HUD_SCALE_X_AR(secondary_offsets[ofs].x),y+HUD_SCALE_Y_AR(secondary_offsets[ofs].y), HUD_SCALE_X_AR(secondary->bm_w), HUD_SCALE_Y_AR(secondary->bm_h), secondary);
             break;
         }
         case RET_TYPE_CLASSIC_REBOOT:

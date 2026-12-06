@@ -1,7 +1,5 @@
-fsr2_reactive_mask = 1
-blackbody = 0
+fsr2_reactive_mask = 0
+blackbody = 1
 is_light = 0
-albedo_texture = misc062_basecolor.png
 no_casting_shadow = 0
-roughness_texture = misc062_roughness.png
-metalness_texture = misc062_metallic.png
+emissive_strength = 8.000000

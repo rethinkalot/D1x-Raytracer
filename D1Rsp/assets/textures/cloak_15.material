@@ -1,5 +1,7 @@
-fsr2_reactive_mask = 1
+fsr2_reactive_mask = 0
 blackbody = 1
 is_light = 0
-no_casting_shadow = 0
-emissive_strength = 3.500000
+no_casting_shadow = 1
+emissive_strength = 6.500000
+emissive_color = 0.968778, 0.502825, 1.000000
+flicker = 0

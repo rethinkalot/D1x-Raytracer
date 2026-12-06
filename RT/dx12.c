@@ -296,13 +296,33 @@ void dx12_loadbmtexture_f(grs_bitmap* bm, int texfilt)
 
 char *RT_TexturePath(struct RT_Arena *arena, const char *rel); // RTmaterials.c: texture pack file if the pack has it, else Original
 
+// 1 while a 2D cockpit view is up (full cockpit, rear view, status bar): the HUD then takes RETHINK's "b" art
+// (<name>b_basecolor.png: cockpitb, gauge03b...) where it exists; DMAX's 3D cockpit and the rest use the plain names.
+int g_rt_gauge_variant_b = 0;
+
 void dx12_load_png(grs_bitmap *bm, const char *basename)
 {
 	RT_ArenaMemoryScope(&g_thread_arena)
 	{
-		char *file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s_basecolor.png", basename));
-
-		RT_Image image = RT_LoadImageFromDisk(&g_thread_arena, file, 4, false);
+		RT_Image image = { 0 };
+		char *file = NULL;
+		if (g_rt_gauge_variant_b)
+		{
+			// animated frames: targ01_0 -> targ01b_0 (the b goes before the frame number); others: cockpit -> cockpitb
+			char bname[32];
+			const char *us = strrchr(basename, '_');
+			if (us && us[1] >= '0' && us[1] <= '9' && (size_t)(us - basename) < sizeof(bname) - 8)
+				snprintf(bname, sizeof(bname), "%.*sb%s", (int)(us - basename), basename, us);
+			else
+				snprintf(bname, sizeof(bname), "%sb", basename);
+			file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s_basecolor.png", bname));
+			image = RT_LoadImageFromDisk(&g_thread_arena, file, 4, false);
+		}
+		if (!image.pixels)
+		{
+			file = RT_TexturePath(&g_thread_arena, RT_ArenaPrintF(&g_thread_arena, "%s_basecolor.png", basename));
+			image = RT_LoadImageFromDisk(&g_thread_arena, file, 4, false);
+		}
 
 		if (image.pixels)
 		{

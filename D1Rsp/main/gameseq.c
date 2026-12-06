@@ -68,6 +68,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #ifdef RT_DX12
 #include "RTgr.h"
 #endif
+#include "shieldfx.h"
 #include "gameseq.h"
 #include "gamefont.h"
 #include "newmenu.h"
@@ -815,6 +816,7 @@ void create_player_appearance_effect(object *player_obj)
     else
         pos = player_obj->pos;
 
+    shieldfx_player_spawned(player_obj); // the shield bubble forms round the ship as it appears (as SLikeNet)
     effect_obj = object_create_explosion(player_obj->segnum, &pos, player_obj->size, VCLIP_PLAYER_APPEARANCE );
 
     if (effect_obj) {

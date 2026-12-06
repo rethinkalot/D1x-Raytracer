@@ -29,12 +29,18 @@ cd /d "%ROOT%"
 
 rem Keep what was tuned in the testbench: newer light settings, render profiles and material
 rem files there are pulled back into the source first, so this build ships them and later builds
-rem keep them. gamer.vars is owned by the source (it is reset to the shipped one every build), as in D2.
+rem keep them. That includes gamer.vars: the profile saved in the game is the one shipped (RETHINK 2026-12-06).
 if exist "%DEPLOY%\lights" robocopy "%DEPLOY%\lights" "%ROOT%D1Rsp\lights" /E /XO /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
-if exist "%DEPLOY%\assets\render_presets" robocopy "%DEPLOY%\assets\render_presets" "%ROOT%D1Rsp\assets\render_presets" *.vars /XO /XF gamer.vars .vars /NJH /NJS /NDL /NP /NFL
+if exist "%DEPLOY%\assets\render_presets" robocopy "%DEPLOY%\assets\render_presets" "%ROOT%D1Rsp\assets\render_presets" *.vars /XO /XF .vars /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
-if exist "%DEPLOY%\assets\textures" robocopy "%DEPLOY%\assets\textures" "%ROOT%D1Rsp\assets\textures" *.material /XO /NJH /NJS /NDL /NP /NFL
+rem The render settings as last adjusted in the game ship as the RTX-X profile (RETHINK 2026-12-06).
+if exist "%DEPLOY%\render_settings.vars" copy /Y "%DEPLOY%\render_settings.vars" "%ROOT%D1Rsp\assets\render_presets\RTX-X.vars" >nul
+if exist "%DEPLOY%\assets\textures" robocopy "%DEPLOY%\assets\textures" "%ROOT%D1Rsp\assets\textures" *.material /S /XO /NJH /NJS /NDL /NP /NFL
+if errorlevel 8 goto :fail
+rem Texture images too (RETHINK 2026-12-06: a build never undoes anything done in the game folder).
+rem The Basecolors browse copy stays in the testbench only.
+if exist "%DEPLOY%\assets\textures" robocopy "%DEPLOY%\assets\textures" "%ROOT%D1Rsp\assets\textures" *_basecolor.png *_emissive.png *_normal.png *_metallic.png *_roughness.png *.dds /S /XO /XD Basecolors /XF "* *" /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
 
 cmake --preset %PRESET% -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_MAKE_PROGRAM="%T%\ninja\ninja.exe" -DVCPKG_TARGET_TRIPLET=x64-windows-d2rs -DVCPKG_HOST_TRIPLET=x64-windows-d2rs || goto :fail
@@ -47,7 +53,11 @@ if not exist "%OUT%\descent1.exe" (
 taskkill /F /IM %EXE% >nul 2>&1
 timeout /t 1 /nobreak >nul
 rem Copy game files only; never deletes anything already in the testbench (game data).
-robocopy "%OUT%" "%DEPLOY%" /E /NJH /NJS /NDL /NP /XD CMakeFiles /XF *.cmake *.ninja *.obj *.lib *.exp *.ilk descent1.exe
+robocopy "%OUT%" "%DEPLOY%" /E /NJH /NJS /NDL /NP /XD CMakeFiles /XF *.cmake *.ninja *.obj *.lib *.exp *.ilk descent1.exe *.material
+if errorlevel 8 goto :fail
+rem Material files: only new ones, or ones newer in the build than in the testbench (/XO). A setting saved in the
+rem editor while this build was compiling is newer than the build's copy, so it is never overwritten.
+robocopy "%OUT%\assets\textures" "%DEPLOY%\assets\textures" *.material /S /XO /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
 if exist "%ROOT%D1Rsp\lights" robocopy "%ROOT%D1Rsp\lights" "%DEPLOY%\lights" /E /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail

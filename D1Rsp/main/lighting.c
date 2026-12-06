@@ -471,6 +471,12 @@ g3s_lrgb compute_light_emission(int objnum)
 			obj_color.r = obj_color.r * 3 / 10;
 			obj_color.g = obj_color.g * 5 / 10;
 		}
+		// Laser level 3: its bitmap averages to lavender, so its glow on walls looked purple. RETHINK wants it bluer.
+		if (obj->type == OBJ_WEAPON && obj->id == LASER_ID_L3)
+		{
+			obj_color.r = obj_color.r * 4 / 10;
+			obj_color.g = obj_color.g * 7 / 10;
+		}
 #endif
 
 		// scale color to light intensity
@@ -510,11 +516,11 @@ g3s_lrgb compute_light_emission(int objnum)
 				radius = g_rt_dynamic_light_info.weaponRadiusMod;
 
 				//LASER_ID is not for lasers, ID 0-7 for weapons is for the level of the laser.
-				//So make an exception for that.
+				//So make an exception for that. (Was LASER_ID_L1 - offset = index -8, outside the table: laser lights read garbage, often 0.)
 				if (obj->id < CONCUSSION_ID)
 				{
-					brightness = brightness * rt_light_adjusts[LASER_ID_L1 - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].brightMul;
-					radius = radius * rt_light_adjusts[LASER_ID_L1 - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].radiusMul;
+					brightness = brightness * rt_light_adjusts[(FLARE_ID + 1) - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].brightMul;
+					radius = radius * rt_light_adjusts[(FLARE_ID + 1) - RT_LIGHT_ADJUST_ARRAY_SUBTRACT_OFFSET].radiusMul;
 				}
 
 				if (obj->id >= CONCUSSION_ID && obj->id <= SPREADFIRE_ID)

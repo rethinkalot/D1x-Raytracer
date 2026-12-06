@@ -4,14 +4,14 @@
 
 **Two Descent 1 engines. One battlefield.**
 
-## ⬇️ Download (build 4.0)
+## ⬇️ Download (build 1.2)
 
 | Build | Zip | What's in it |
 |---|---|---|
-| D1X Raytracer SLikeNet | [D1x-Raytracer-Slikenet.zip](download/D1x-Raytracer-Slikenet.zip) | `D1x-Raytracer-Slikenet.exe`, its DLLs, `assets/` (shaders, render presets, splash, cockpit, the original texture set) and `lights/` |
-| D1X-Redux SLikeNet GL | [D1x-Redux-Slikenet-GL.zip](download/D1x-Redux-Slikenet-GL.zip) | `D1x-Redux-Slikenet-GL.exe` and its DLLs |
+| D1X Raytracer SLikeNet | [D1x-RayTracer-SLikeNet1.2.zip](download/D1x-RayTracer-SLikeNet1.2.zip) | `D1x-RayTracer-Slikenet1.2.exe`, its DLLs, `assets/` (shaders, the RTX-X render profile, splash, both cockpits, the original texture set's settings) and `lights/` |
+| D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe`, its DLLs and DMAX's 3D cockpit (`assets/`, `cockpit_3d.cfg`) |
 
-Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The HD texture packs (XTextures, ZTextures) and the HD menu/font DXAs are separate downloads; the raytracer runs on the original texture set without them.
+Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
 
 ## 🆕 Latest (Dec 3, build 4.0)
 
@@ -23,15 +23,6 @@ All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the sam
 - **Host option: Allow Enhanced Turning** plus a "Max Turn Limit" slider (16 = uncapped). Off = classic turn caps for everyone; on = each pilot's own Enhanced Turn Limits, never above the slider. A host without the option allows everything, as before.
 - **Two copies on one PC:** the 1 ms timer and the opt-out from Windows' background throttling now run in every build, so the window without focus no longer stalls.
 - **Raytracer:** the briefing robot is drawn the stock way (crisp base colour from the selected pack, no ray tracing); `-gl_fixedfont` keeps menus their normal size; the exe and window have the Descent icon.
-
-## About
-
-This repo holds two Descent 1 builds side by side, and they can play in the same match:
-
-- **D1X Raytracer (DMAX 12)** (`D1Rsp/` + `RT/`): the original Descent running on a real-time **DirectX 12 path tracer**, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. Under the hood it's D1X-Redux 1.1 SLikeNet game code with DMAX 12's raytracer hooks put back in, and `RT/` is the same renderer that drives the D2 raytracer. The 1995 mines, lit like never before.
-- **D1X-Redux SLikeNet** (`D1sp/`): the fast, tight, competitive OpenGL build with SLikeNet networking, observers, demos, OBS support, and DMAX's VR and 3D cockpit.
-
-One pilot can fly path-traced and the other classic OpenGL, in the same game. That's what *parity* means here. It's the Descent 1 twin of [D2x-Raytracer](https://github.com/rethinkalot/D2x-Raytracer) (D2x-Pairity-WorkBranch).
 
 ---
 

@@ -1721,6 +1721,10 @@ void ogl_loadrgbtexture(grs_bitmap *bm, unsigned char *rgb, int texfilt)
 	ogl_loadtexture(rgb, 0, 0, bm->gltexture, bm->bm_flags, 3, texfilt);
 }
 
+// 1 while a 2D cockpit view is up (full cockpit, rear view, status bar): HUD bitmaps then take RETHINK's "b" art
+// (<name>b.png: gauge03b...) where it exists; DMAX's 3D cockpit and the rest use the plain names (2026-12-06).
+int ogl_hud_variant_b = 0;
+
 void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt, const char *bitmapname)
 {
 	unsigned char *buf;
@@ -1739,8 +1743,23 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt, const char *bitmapname)
 		char filename[64];
 		png_data pdata;
 
-		sprintf(filename, /*"textures/"*/ "%s.png", bitmapname);
-		if (read_png(filename, &pdata))
+		int have_png = 0;
+		if (ogl_hud_variant_b)
+		{
+			// animated frames: targ01#0 -> targ01b#0 (the b goes before the frame number); others: gauge03 -> gauge03b
+			const char *hash = strchr(bitmapname, '#');
+			if (hash)
+				sprintf(filename, "%.*sb%s.png", (int)(hash - bitmapname), bitmapname, hash);
+			else
+				sprintf(filename, "%sb.png", bitmapname);
+			have_png = read_png(filename, &pdata);
+		}
+		if (!have_png)
+		{
+			sprintf(filename, /*"textures/"*/ "%s.png", bitmapname);
+			have_png = read_png(filename, &pdata);
+		}
+		if (have_png)
 		{
 			/* con_printf(CON_DEBUG,"%s: %ux%ux%i p=%i(%i) c=%i a=%i chans=%i\n", filename, pdata.width, pdata.height, pdata.depth, pdata.paletted, pdata.num_palette, pdata.color, pdata.alpha, pdata.channels); */
 			if (pdata.depth == 8 && pdata.color)

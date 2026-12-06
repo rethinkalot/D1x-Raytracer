@@ -61,6 +61,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "ogl_init.h"
 #endif
 #include "vr.h"
+#include "cockpit3d.h"
 
 #ifdef EDITOR
 #include "editor/editor.h"
@@ -1009,7 +1010,9 @@ void endlevel_render_mine(fix eye_offset)
 
 	Viewer_eye = Viewer->pos;
 
-	if (Viewer->type == OBJ_PLAYER )
+	// (the eye moved up to the ship's nose; not with the 3D cockpit, which is built around
+	// the eye at the ship's centre as in normal play: from the nose it was all behind you)
+	if (Viewer->type == OBJ_PLAYER && PlayerCfg.CurrentCockpitMode != CM_MODEL_3D)
 		vm_vec_scale_add2(&Viewer_eye,&Viewer->orient.fvec,(Viewer->size*3)/4);
 
 	if (eye_offset)
@@ -1054,6 +1057,13 @@ void render_endlevel_frame(fix eye_offset)
 		endlevel_render_mine(eye_offset);
 	else
 		render_external_scene(eye_offset);
+
+	// The 3D cockpit while you still fly out of the mine yourself (until the camera leaves
+	// the ship for the outside view). Without it the cockpit's half of the screen stayed
+	// black: the world view is the 3D cockpit's (the top part), the model fills the rest.
+	if (Endlevel_sequence == EL_FLYTHROUGH && PlayerCfg.CurrentCockpitMode == CM_MODEL_3D &&
+	    Viewer == ConsoleObject && !eye_offset)
+		cockpit3d_draw();
 
 	g3_end_frame();
 

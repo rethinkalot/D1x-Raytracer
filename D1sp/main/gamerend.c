@@ -56,6 +56,8 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 #ifdef OGL
 #include "ogl_init.h"
+#include "weapon.h"
+#include "piggy.h"
 #endif
 
 int netplayerinfo_on=0;
@@ -703,8 +705,34 @@ int last_drawn_cockpit = -1;
 extern void ogl_loadbmtexture(grs_bitmap *bm, int filter_blueship_wing);
 
 // This actually renders the new cockpit onto the screen.
+#ifdef OGL
+// 2D cockpit views use the "b" HUD art, everything else (DMAX's 3D cockpit) the plain art: on a switch, drop the
+// HUD bitmaps' textures so they reload from the other set (ogl.c ogl_hud_variant_b).
+extern int ogl_hud_variant_b;
+static void set_hud_variant(int use_b)
+{
+	int i;
+	if (use_b == ogl_hud_variant_b)
+		return;
+	ogl_hud_variant_b = use_b;
+	for (i = 0; i < MAX_GAUGE_BMS; i++)
+		if (Gauges[i].index)
+			ogl_freebmtexture(&GameBitmaps[Gauges[i].index]);
+	for (i = 0; i < N_COCKPIT_BITMAPS; i++)
+		if (cockpit_bitmap[i].index)
+			ogl_freebmtexture(&GameBitmaps[cockpit_bitmap[i].index]);
+	for (i = 0; i < N_weapon_types; i++)
+		if (Weapon_info[i].picture.index)
+			ogl_freebmtexture(&GameBitmaps[Weapon_info[i].picture.index]);
+}
+#endif
+
 void update_cockpits()
 {
+#ifdef OGL
+	set_hud_variant(PlayerCfg.CurrentCockpitMode == CM_FULL_COCKPIT || PlayerCfg.CurrentCockpitMode == CM_REAR_VIEW ||
+	                PlayerCfg.CurrentCockpitMode == CM_STATUS_BAR);
+#endif
 	if (is_observer() && !can_draw_observer_cockpit()) {
 		// Do not draw cockpit.
 	} else {

@@ -94,5 +94,6 @@ extern struct Cfg GameCfg;
 
 extern int ReadConfigFile(void);
 extern int WriteConfigFile(void);
+extern void config_fix_rt_pack_profile(void);
 
 #endif
