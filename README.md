@@ -24,6 +24,13 @@ All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the sam
 - **Two copies on one PC:** the 1 ms timer and the opt-out from Windows' background throttling now run in every build, so the window without focus no longer stalls.
 - **Raytracer:** the briefing robot is drawn the stock way (crisp base colour from the selected pack, no ray tracing); `-gl_fixedfont` keeps menus their normal size; the exe and window have the Descent icon.
 
+
+## About
+
+Two Descent 1 builds side by side and they can play in the same match:
+- D1x-Raytracer with SLikeNet: the original Descent running on a real-time DirectX 12 path tracer, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. Under the hood it's D1x-Redux-SLikeNet game code with DMAX's RayTracer hooks put back in. Full RTX assets not included.
+- D1x-Redux-GL with SLikeNet: the fast, tight, competitive OpenGL build with SLikeNet networking, observers, demos, OBS support, and DMAX's VR and 3D cockpit. One pilot can fly path-traced and the other classic OpenGL, in the same game. That's what parity means here. Game data not included.
+
 ---
 
 ## 🤝 Crossplay: how the two builds fit together
