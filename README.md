@@ -13,9 +13,9 @@
 
 Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
 
-## 🆕 Latest (Dec 3, build 4.0)
+## 🆕 Latest (Dec 3, build 0.4.0)
 
-All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the same build number at the bottom of the main menu: "D1X Raytracer … SLikeNet 4.0" and "D1X-Redux … SLikeNet GL 4.0".
+All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the same build number at the bottom of the main menu: "D1X Raytracer … SLikeNet 0.4.0" and "D1X-Redux … SLikeNet GL 0.4.0".
 
 - **OpenGL effects (SLikeNet GL, DMAX's Update 12):** HDR, bloom, per-pixel dynamic light, glowing shots and explosions, the "Enhanced Lighting Effects" switch (also a host option), "Reduced Shield Flash", a spawn-in flash with the shield bubble forming, and DMAX's newer 3D cockpit model. SSAO was dropped.
 - **Stock weapon lights:** RETHINK's tuned `weapon_fx` values are built in (homing missiles light the walls light blue, explosions dark orange). A `weapon_fx.cfg` in the game folder still overrides them and is re-read while the game runs. Missiles never go darker than 45%, so they stay visible without glowing.
@@ -83,13 +83,13 @@ Two Descent 1 builds side by side and they can play in the same match:
 
 ## 📜 Full update history
 
-### 2026-12-03: Build 4.0
+### 2026-12-03: Build 0.4.0
 - **D1sp:** DMAX's Update 12 (spawn-in effect, cloaked cockpit view, bubble shader tweaks). Our cockpit assets kept.
 - **All four builds:** host option "Allow Enhanced Turning" + "Max Turn Limit".
 - **Raytracer:** Descent icon on the exe and window.
 - **Downloads:** ready-to-unzip builds in `download/`, with update notes inside each zip and a Discord release post.
 
-### 2026-12-03: Build 3.8
+### 2026-12-03: Build 0.3.8
 - **D1sp:** DMAX's OpenGL effects update (HDR, bloom, per-pixel light, glow, Enhanced Lighting Effects, Reduced Shield Flash, `weapon_fx.cfg`). SSAO removed, and sprites no longer fade into walls.
 - **Stock weapon lights** built in; missiles never lit below 45%.
 - **DMAX's salad cockpit model** with the approved 3D cockpit defaults.
