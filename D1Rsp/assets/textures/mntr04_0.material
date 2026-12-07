@@ -1,7 +1,9 @@
 fsr2_reactive_mask = 1
 blackbody = 0
 is_light = 0
-albedo_texture = mntr04_basecolor.png
 no_casting_shadow = 0
-roughness_texture = mntr04_roughness.png
-metalness_texture = mntr04_metallic.png
+albedo_texture = mntr04_0_basecolor.png
+normal_texture = mntr04_0_normal.png
+metalness_texture = mntr04_0_metallic.png
+roughness_texture = mntr04_0_roughness.png
+emissive_texture = mntr04_0_emissive.png

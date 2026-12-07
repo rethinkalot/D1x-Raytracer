@@ -1724,6 +1724,7 @@ void ogl_loadrgbtexture(grs_bitmap *bm, unsigned char *rgb, int texfilt)
 // 1 while a 2D cockpit view is up (full cockpit, rear view, status bar): HUD bitmaps then take RETHINK's "b" art
 // (<name>b.png: gauge03b...) where it exists; DMAX's 3D cockpit and the rest use the plain names (2026-12-06).
 int ogl_hud_variant_b = 0;
+extern int hud_bitmap_takes_b(grs_bitmap *bm);   // gamerend.c
 
 void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt, const char *bitmapname)
 {
@@ -1744,7 +1745,7 @@ void ogl_loadbmtexture_f(grs_bitmap *bm, int texfilt, const char *bitmapname)
 		png_data pdata;
 
 		int have_png = 0;
-		if (ogl_hud_variant_b)
+		if (ogl_hud_variant_b && hud_bitmap_takes_b(bm))
 		{
 			// animated frames: targ01#0 -> targ01b#0 (the b goes before the frame number); others: gauge03 -> gauge03b
 			const char *hash = strchr(bitmapname, '#');

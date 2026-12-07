@@ -1467,7 +1467,7 @@ void RT_SetGaugeVariant(int use_b)
 	for (int bm_index = 1; bm_index < MAX_BITMAP_FILES; bm_index++)
 	{
 		grs_bitmap *bm = &GameBitmaps[bm_index];
-		if (!bm->dxtexture || !bm->dxtexture->is_png)
+		if (!bm->dxtexture || !bm->dxtexture->is_png || !hud_bitmap_takes_b(bm))
 			continue;
 		char name[13];
 		piggy_get_bitmap_name(bm_index, name);

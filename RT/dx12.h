@@ -35,5 +35,6 @@ void dx12_load_png(grs_bitmap *bm, const char *basename);
 extern int g_rt_gauge_variant_b;
 // Switch the HUD art between the 2D cockpit's "b" set and the plain set; reloads the PNG gauges when it changes.
 void RT_SetGaugeVariant(int use_b);
+int hud_bitmap_takes_b(grs_bitmap *bm);   // D1Rsp/main/gamerend.c
 
 #endif //_DX_12_H

@@ -1,6 +1,6 @@
 @echo off
 rem PARITY TEST BUILD: D1X Raytracer (D1Rsp) from C:\Games\D1sRestore.
-rem Deploys only to C:\Games\D1xR3 as D1x-RayTracer3.exe (never the real testbenches).
+rem Deploys only to C:\Games\D1xR3 as D1x-RayTracer-Slikenet1.2.exe (never the real testbenches).
 rem Everything below lives only in this process (setlocal). Nothing touches the
 rem Windows/user env, global PATH, or the MSYS2 MinGW toolchain used by D1s/D2s.
 rem Uses D2sRestore's portable toolchain (MSVC, cmake, ninja, vcpkg) instead of a second copy.
@@ -10,7 +10,7 @@ set "T=C:\Games\D2sRestore\toolchain"
 set "PRESET=directx12-win-release"
 set "OUT=%ROOT%out\build\%PRESET%\D1Rsp"
 set "DEPLOY=C:\Games\D1xR3"
-set "EXE=D1x-RayTracer3.exe"
+set "EXE=D1x-RayTracer-Slikenet1.2.exe"
 
 rem Minimal PATH: Windows + Git (vcpkg registry) + local cmake/ninja. No mingw64.
 set "PATH=%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0;C:\Program Files\Git\cmd;%T%\cmake\bin;%T%\ninja"
@@ -40,6 +40,11 @@ if exist "%DEPLOY%\assets\textures" robocopy "%DEPLOY%\assets\textures" "%ROOT%D
 if errorlevel 8 goto :fail
 rem Texture images too (RETHINK 2026-12-06: a build never undoes anything done in the game folder).
 rem The Basecolors browse copy stays in the testbench only.
+rem New-pilot template (RETHINK 2026-12-06: "my ingame settings default for any user profile starting off"):
+rem his own pilot "re" becomes Players\~default.plx + ~default-<pack>.rtpilot, read by every new pilot (menu.c).
+if not exist "%ROOT%D1Rsp\Players" mkdir "%ROOT%D1Rsp\Players"
+if exist "%DEPLOY%\Players\re.plx" copy /Y "%DEPLOY%\Players\re.plx" "%ROOT%D1Rsp\Players\~default.plx" >nul
+for %%P in (RTX-X Original) do if exist "%DEPLOY%\Players\re-RTX-X.rtpilot" copy /Y "%DEPLOY%\Players\re-RTX-X.rtpilot" "%ROOT%D1Rsp\Players\~default-%%P.rtpilot" >nul
 if exist "%DEPLOY%\assets\textures" robocopy "%DEPLOY%\assets\textures" "%ROOT%D1Rsp\assets\textures" *_basecolor.png *_emissive.png *_normal.png *_metallic.png *_roughness.png *.dds /S /XO /XD Basecolors /XF "* *" /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
 
@@ -60,6 +65,8 @@ rem editor while this build was compiling is newer than the build's copy, so it 
 robocopy "%OUT%\assets\textures" "%DEPLOY%\assets\textures" *.material /S /XO /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
 if exist "%ROOT%D1Rsp\lights" robocopy "%ROOT%D1Rsp\lights" "%DEPLOY%\lights" /E /NJH /NJS /NDL /NP /NFL
+if errorlevel 8 goto :fail
+if exist "%ROOT%D1Rsp\Players" robocopy "%ROOT%D1Rsp\Players" "%DEPLOY%\Players" ~default* /NJH /NJS /NDL /NP /NFL
 if errorlevel 8 goto :fail
 rem Add-on data that ships with the source (HD menus/fonts/briefing, HUD, sounds); the game's own HOG/PIG are not in it.
 if exist "%ROOT%D1Rsp\Data" robocopy "%ROOT%D1Rsp\Data" "%DEPLOY%\Data" *.dxa /NJH /NJS /NDL /NP /NFL

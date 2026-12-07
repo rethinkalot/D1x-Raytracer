@@ -701,6 +701,28 @@ void toggle_cockpit()
 	write_player_file();
 }
 
+// RETHINK's "b" art is for the HUD bitmaps only (gauges, cockpit/status bar, weapon pictures). Level textures with a
+// b name of their own (ceil024b, misc065b, blown06b, rbot051b...) are different art and must keep their plain names.
+int hud_bitmap_takes_b(grs_bitmap *bm)
+{
+	int i, idx;
+	if (bm < GameBitmaps || bm >= GameBitmaps + MAX_BITMAP_FILES)
+		return 0;
+	idx = (int)(bm - GameBitmaps);
+	if (!idx)
+		return 0;
+	for (i = 0; i < MAX_GAUGE_BMS; i++)
+		if (Gauges[i].index == idx)
+			return 1;
+	for (i = 0; i < N_COCKPIT_BITMAPS; i++)
+		if (cockpit_bitmap[i].index == idx)
+			return 1;
+	for (i = 0; i < N_weapon_types; i++)
+		if (Weapon_info[i].picture.index == idx)
+			return 1;
+	return 0;
+}
+
 int last_drawn_cockpit = -1;
 extern void ogl_loadbmtexture(grs_bitmap *bm, int filter_blueship_wing);
 

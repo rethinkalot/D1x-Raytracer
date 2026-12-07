@@ -477,6 +477,14 @@ g3s_lrgb compute_light_emission(int objnum)
 			obj_color.r = obj_color.r * 4 / 10;
 			obj_color.g = obj_color.g * 7 / 10;
 		}
+		// Smart missile: its model averages to red; RETHINK wants its light green (same overall brightness).
+		if (obj->type == OBJ_WEAPON && obj->id == SMART_ID)
+		{
+			int sum = obj_color.r + obj_color.g + obj_color.b;
+			obj_color.r = sum * 15 / 100;
+			obj_color.g = sum * 75 / 100;
+			obj_color.b = sum * 10 / 100;
+		}
 #endif
 
 		// scale color to light intensity

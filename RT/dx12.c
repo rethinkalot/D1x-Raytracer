@@ -306,7 +306,7 @@ void dx12_load_png(grs_bitmap *bm, const char *basename)
 	{
 		RT_Image image = { 0 };
 		char *file = NULL;
-		if (g_rt_gauge_variant_b)
+		if (g_rt_gauge_variant_b && hud_bitmap_takes_b(bm))
 		{
 			// animated frames: targ01_0 -> targ01b_0 (the b goes before the frame number); others: cockpit -> cockpitb
 			char bname[32];

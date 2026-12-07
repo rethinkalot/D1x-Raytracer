@@ -219,6 +219,16 @@ try_again:
 	strncpy(Players[Player_num].callsign, text, CALLSIGN_LEN);
 	d_strlwr(Players[Player_num].callsign);
 
+	// A new pilot starts with RETHINK's own settings (cockpit, reticle, weapon order, toggles, pack/profile):
+	// the shipped template Players/~default.plx, read over the built-in defaults.
+	{
+		extern int read_player_d1x(char *filename);
+		char tmpl[PATH_MAX];
+		snprintf(tmpl, sizeof(tmpl), GameArg.SysUsePlayersDir ? "Players/~default.plx" : "~default.plx");
+		if (PHYSFSX_exists(tmpl, 0))
+			read_player_d1x(tmpl);
+	}
+
 	write_player_file();
 
 	return 1;
@@ -2367,6 +2377,9 @@ static void gr_pilot_pack_load(const char *pack)
 		return;
 	rt_pilot_neutral();
 	gr_pilot_pack_path(path, sizeof(path), pack);
+	// A pack this pilot never set: start from the shipped template, RETHINK's own settings (Players/~default-<pack>.rtpilot)
+	if (!PHYSFSX_exists(path, 0))
+		snprintf(path, sizeof(path), GameArg.SysUsePlayersDir ? "Players/~default-%s.rtpilot" : "~default-%s.rtpilot", pack);
 	RT_InitializeConfig(&cfg, &g_thread_arena);
 	if (!PHYSFSX_exists(path, 0) || !RT_DeserializeConfigFromFile(&cfg, path))
 		return;
@@ -2547,12 +2560,12 @@ static float *rt_pilot_field(const char *key)
 static void rt_pilot_neutral(void)
 {
 	RT_RendererIO *io = RT_GetRendererIO();
-	// Shipped defaults = RETHINK's own slider settings (re-RTX-X.rtpilot, 2026-12-06), so a new pilot sees his look.
-	io->pilot_bloom = 1.0f; io->pilot_sharpen = 0.85f; io->pilot_vignette = 0.0f;
-	io->pilot_specular = 1.0f; io->pilot_roughness = 0.9f;
-	io->pilot_exposure = -0.2f; io->pilot_gamma = 0.2f;
-	io->pilot_surface_glow = 0.0f;
-	io->pilot_light_glow = 1.0f; io->pilot_effect_glow = 1.0f;
+	// Shipped defaults = RETHINK's own sliders (re-RTX-X.rtpilot, saved 2026-12-06 16:00): "what i always want".
+	io->pilot_bloom = 1.0f; io->pilot_sharpen = 0.0f; io->pilot_vignette = 0.0f;
+	io->pilot_specular = 0.9f; io->pilot_roughness = 0.35f;
+	io->pilot_exposure = -1.6f; io->pilot_gamma = 0.55f;
+	io->pilot_surface_glow = 0.48555f;
+	io->pilot_light_glow = 0.6f; io->pilot_effect_glow = 1.0f;
 	io->pilot_set = true;
 }
 

@@ -1,6 +1,8 @@
+metalness = 1.000000
+roughness = 1.000000
+emissive_strength = 12.000000
 fsr2_reactive_mask = 0
 blackbody = 1
 is_light = 0
-no_casting_shadow = 0
 emissive_color = 0.661765, 0.609862, 0.609862
-emissive_strength = 12.000000
+no_casting_shadow = 0
