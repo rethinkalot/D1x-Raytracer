@@ -13,7 +13,24 @@
 
 Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
 
-## 🆕 Latest (Dec 3, build 0.4.0)
+## 🆕 Latest (Dec 6, build 1.2)
+
+Menu and window text: "D1x-RayTracer SLikeNet 1.2" and "D1x-Redux-GL SLikeNet 1.2". Exes: `D1x-RayTracer-Slikenet1.2.exe` and `D1x-Redux-GL-SLikeNet1.2.exe`.
+
+- **One pack, one profile: RTX-X.** The raytracer has a single HD texture pack and a single render profile, both named RTX-X. A fresh install starts on them, and old pack and profile names (XTextures, gamer, …) fall back to RTX-X automatically.
+- **RETHINK's look ships as stock.** The RTX-X profile is RETHINK's own tuned render settings, every texture carries RETHINK's material values, and new pilots start with RETHINK's Raytracing Options. The Original texture set has the same lighting values, so it looks right without the pack too.
+- **3D cockpit like the OpenGL build:** SLikeNet's salad cockpit, lit by the scene with a minimum brightness. Gauges and monitors are always full, invulnerability glows navy, and cloak makes the hull see-through (50 %, screens 70 %) with a shimmer.
+- **2D cockpit art:** the full, rear and status views use RETHINK's "b" HUD art (HD cockpit, transparent energy bars, reduced crosshairs). DMAX's 3D cockpit keeps the plain set. Crosshairs follow the Reticle Color slider.
+- **Shield effects from SLikeNet:** spawn-in bubble, navy invulnerability, and your own bubble fixed.
+- **Lights:** laser lights fixed, laser level 3 tinted bluer like spreadfire, see-through doors and grates punch through again, and linear texture filtering is the default.
+- **Material editor:** saves into the selected pack, writes every value (nothing comes back from the Original files), and shows a thumbnail for every texture. Models with pack art keep their own metal and roughness.
+- **Pack switching** frees the old pack before loading the new one, so two packs are never in video memory together.
+- **Briefing robots** draw in the right order, with every face textured (the drone's eyes are back).
+- **Change Map in single player:** the Esc menu can jump to any mission and level (all four builds).
+- **SLikeNet GL (DMAX 4.0.1):** cloaked 3D cockpit 50 % hull / 70 % screens, the 3D cockpit stays on during the exit sequence, VR spawn bubble across the whole view, and `-vrlights` / `-vrglow`.
+- **Builds never undo in-game work:** materials, textures, lights and settings saved in the game folder are pulled back into the source before every build.
+
+## Earlier (Dec 3, test build 0.4.0)
 
 All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the same build number at the bottom of the main menu: "D1X Raytracer … SLikeNet 0.4.0" and "D1X-Redux … SLikeNet GL 0.4.0".
 
@@ -69,7 +86,7 @@ Two Descent 1 builds side by side and they can play in the same match:
 - **Briefings:** robots drawn crisp with their textures, the stock way.
 - **Cockpits (F3):** your HD 2D cockpit → status bar → DMAX's 3D cockpit → full screen.
 - **Sound:** D1sp's mixer, "D2 Sound Occlusion" in the Sound menu, and HD sounds from `Data/XHDSOUNDS.DXA` / `XSOUNDS.DXA`.
-- **Window title** comes from the exe name, for example "Dmax 12 D1x-RayTracer3", and the exe and window carry the Descent icon.
+- **Window title** "D1x-RayTracer SLikeNet 1.2", and the exe and window carry the Descent icon.
 
 ---
 
@@ -82,6 +99,14 @@ Two Descent 1 builds side by side and they can play in the same match:
 ---
 
 ## 📜 Full update history
+
+### 2026-12-06: Build 1.2
+- **RTX-X:** one texture pack and one render profile; old names fall back. XTextures became RTX-X, ZTextures and the other profiles were retired.
+- **RETHINK's settings and materials ship as stock;** new pilots start from them (`Players/~default*`).
+- **3D cockpit effects** (scene lighting, invulnerability glow, cloak see-through), **"b" HUD art** for the 2D cockpit views, **SLikeNet shield effects**.
+- **Fixes:** laser lights, see-through doors, briefing robot faces, pack-switch memory, material editor values coming back.
+- **All four builds:** single-player Change Map, new version text "… SLikeNet 1.2".
+- **D1sp:** DMAX's 4.0.1 patches (cockpit cloak, exit sequence, VR bubble, `-vrlights` / `-vrglow`).
 
 ### 2026-12-03: Build 0.4.0
 - **D1sp:** DMAX's Update 12 (spawn-in effect, cloaked cockpit view, bubble shader tweaks). Our cockpit assets kept.
@@ -112,13 +137,13 @@ Two Descent 1 builds side by side and they can play in the same match:
 
 | Game | Source | Build | Testbench | Exe |
 |---|---|---|---|---|
-| D1X Raytracer | `D1Rsp/` + `RT/` | `build.bat` | `C:/Games/D1xR3` | `D1x-RayTracer3.exe` |
-| D1X-Redux SLikeNet | `D1sp/` | `./build-d1s.sh` (Git Bash) | `C:/Games/D1x3` | `D1x-Redux-SLikeNet-GL.exe` |
+| D1X Raytracer | `D1Rsp/` + `RT/` | `build.bat` | `C:/Games/D1xR3` | `D1x-RayTracer-Slikenet1.2.exe` |
+| D1X-Redux SLikeNet | `D1sp/` | `./build-d1s.sh` (Git Bash) | `C:/Games/D1x3` | `D1x-Redux-GL-SLikeNet1.2.exe` |
 
 - **Raytracer:** `build.bat` uses the toolchain in `C:/Games/D2sRestore/toolchain` (MSVC, CMake, Ninja, vcpkg) and deploys the exe and `Data/*.dxa` to the testbench. All environment setup stays inside `build.bat`'s own process.
 - **Redux SLikeNet:** MSYS2 MinGW64 from Git Bash.
 
-To play, add `DESCENT.HOG` and `DESCENT.PIG` from your own Descent 1 install. The texture packs (XTextures, ZTextures) are not in git; they ship separately in `DescentSharedTexture/- D1RayTracer` and go in `assets/textures/<pack>/`.
+To play, add `DESCENT.HOG` and `DESCENT.PIG` from your own Descent 1 install. The RTX-X texture pack is not in git; it ships separately and goes in `assets/textures/RTX-X/`.
 
 ---
 
