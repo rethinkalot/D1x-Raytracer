@@ -8,7 +8,7 @@
 
 | Build | Zip | What's in it |
 |---|---|---|
-| D1X Raytracer SLikeNet | [D1x-RayTracer-SLikeNet1.2.zip](download/D1x-RayTracer-SLikeNet1.2.zip) | `D1x-RayTracer-Slikenet1.2.exe`, its DLLs, `assets/` (shaders, the RTX-X render profile, splash, both cockpits, the original texture set's settings) and `lights/` |
+| D1X Raytracer SLikeNet | [D1x-RayTracer-SLikeNet1.2.zip](download/D1x-RayTracer-SLikeNet1.2.zip) | `D1x-RayTracer-Slikenet1.2.exe`, its DLLs, `assets/` (shaders, the RTX-X render profile, splash, both cockpits, the original texture set's settings), `lights/` and the new-pilot defaults (`Players/~default*`) |
 | D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe`, its DLLs and DMAX's 3D cockpit (`assets/`, `cockpit_3d.cfg`) |
 
 Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
@@ -47,6 +47,12 @@ All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the sam
 Two Descent 1 builds side by side and they can play in the same match:
 - D1x-Raytracer with SLikeNet: the original Descent running on a real-time DirectX 12 path tracer, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. Under the hood it's D1x-Redux-SLikeNet game code with DMAX's RayTracer hooks put back in. Full RTX assets not included.
 - D1x-Redux-GL with SLikeNet: the fast, tight, competitive OpenGL build with SLikeNet networking, observers, demos, OBS support, and DMAX's VR and 3D cockpit. One pilot can fly path-traced and the other classic OpenGL, in the same game. That's what parity means here. Game data not included.
+
+**Update news (build 1.2, Dec 6):**
+- Raytracer: one RTX-X pack and profile, RETHINK's tuned look as stock (new pilots start with it), 3D cockpit lit by the scene with invulnerability glow and cloak see-through, HD "b" HUD art in the 2D cockpit, SLikeNet shield effects.
+- Raytracer fixes: laser lights, see-through doors and grates, briefing robots, pack-switch memory.
+- OpenGL: walls with signs or lamps no longer darker than plain walls, cloaked 3D cockpit, VR spawn bubble, -vrlights / -vrglow.
+- Both: single-player Change Map in the Esc menu.
 
 ---
 
