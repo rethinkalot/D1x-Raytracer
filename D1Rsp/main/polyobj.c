@@ -536,7 +536,11 @@ void draw_polygon_model(_RT_DRAW_POLY vms_vector *pos,vms_matrix *orient,vms_ang
 	if (model_num < 0)
 		return;
 
-#ifdef OGL
+#if defined(OGL) || defined(RT_DX12)
+#ifdef RT_DX12
+	xmodel_rt_key = signature;
+	if (!Polyobj_draw_stock) // the briefing draws with Descent's own drawer
+#endif
 	if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures))
 		if (xmodel_show_if_loaded(XM_POLYOBJ, model_num, pos, orient, alt_textures_to_ship_color(alt_textures), &light))
 			return;

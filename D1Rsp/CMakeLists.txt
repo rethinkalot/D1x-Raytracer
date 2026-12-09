@@ -215,6 +215,12 @@ target_sources(descent1 PRIVATE
 	#D1sp OpenGL-only features (3D cockpit, OpenVR, xmodel, PNG textures) stubbed out for the raytracer
 	"main/rt_d1s_stubs.c"
 	"main/vers_id.c"
+
+	#ASE models (D1sp's xmodel: powerups, mines, pyrogl.ase), drawn as raytraced meshes
+	"xmodel/aseread.cpp"
+	"xmodel/submodel.cpp"
+	"xmodel/tga.cpp"
+	"xmodel/xmodel.cpp"
 	
 	${Graphic_Includes}
 )

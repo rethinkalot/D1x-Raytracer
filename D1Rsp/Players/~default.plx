@@ -61,7 +61,7 @@ fsindi=0
 0=0xb,0xff,0xff
 [end]
 [cockpit]
-mode=5
+mode=3
 hud=0
 rettype=0
 retrgba=0,32,0,0

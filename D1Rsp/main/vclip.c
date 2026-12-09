@@ -64,7 +64,10 @@ void draw_weapon_vclip(object *obj)
 
 	vclip_num = Weapon_info[obj->id].weapon_vclip;
 
-#ifdef OGL
+#if defined(OGL) || defined(RT_DX12)
+#ifdef RT_DX12
+	xmodel_rt_key = obj->signature;
+#endif
 	if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures) &&
 		xmodel_exists(XM_WEAPON, obj->id)) {
 		vms_matrix orient;

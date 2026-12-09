@@ -256,6 +256,7 @@ void multi_send_hostage_door_status(int wallnum);
 void multi_send_damage(fix damage, fix shields, ubyte killer_type, ubyte killer_id, ubyte damage_type, object* source);
 void multi_do_damage( const ubyte *buf );
 void multi_send_repair(fix repair, fix shields, ubyte sourcetype);
+void multi_send_shield_state(void); // shield level for other players' shield bubbles (a MULTI_REPAIR, same protocol)
 void multi_do_repair( const ubyte *buf );
 void multi_send_ship_status();
 void multi_do_ship_status( const ubyte *buf );

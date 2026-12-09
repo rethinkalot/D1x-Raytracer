@@ -53,6 +53,9 @@ typedef struct RT_ModelTree
 } RT_ModelTree;
 
  // todo(lily): HACK HACK HACK we should 100% delete this once we have raytraced briefing models
+#ifdef __cplusplus
+extern // one definition only: C++ files (polymodel_viewer, xmodel) must not each define it; RTgr.c's C tentative definition does
+#endif
 RT_UploadMeshParams meshVerticesRawHack[MAX_POLYGON_MODELS];
 #endif
 

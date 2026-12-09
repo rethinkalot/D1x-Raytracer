@@ -1404,6 +1404,8 @@ void multi_do_frame(void)
 
     multi_send_message(); // Send any waiting messages
 
+    multi_send_shield_state(); // for other players' shield bubbles
+
     if (Game_mode & GM_MULTI_ROBOTS)
     {
         multi_check_robot_timeout();
@@ -5061,6 +5063,8 @@ void multi_send_damage(fix damage, fix shields, ubyte killer_type, ubyte killer_
 
 void multi_do_damage( const ubyte *buf )
 {
+    if (buf[1] < MAX_PLAYERS)
+        shieldfx_remote_state(buf[1], GET_INTEL_INT(buf + 6) > 0 ? GET_INTEL_INT(buf + 6) : 0, 0, 0, 0, 0);
     {
         fix old_shields = Players[buf[1]].shields;
         fix new_shields = GET_INTEL_INT(buf + 6);
@@ -5107,8 +5111,38 @@ void multi_send_repair(fix repair, fix shields, ubyte sourcetype)
     multi_send_data_direct( multibuf, 11, multi_who_is_master(), 2);
 }
 
+// Our shield level, for the other players' shield bubbles (low-shield flicker, collapse at 0,
+// back up at 1). No new message type, so the protocol stays the same: it is a MULTI_REPAIR with
+// no repair in it, a message every D1 game already reads (older games just note the shields).
+// Sent to everyone when the whole points change (at most ~12 a second) and once a second.
+void multi_send_shield_state(void)
+{
+    static fix64 last_sent = 0;
+    static int last_points = -1000;
+    ubyte buf[11];
+    const fix shields = Players[Player_num].shields;
+    const int points = shields < F1_0 ? (shields < 0 ? -1 : 0) : f2i(shields);
+    const fix64 since = GameTime64 - last_sent;
+
+    if (!(Game_mode & GM_NETWORK) || Player_num < 0 || is_observer())
+        return;
+    if (since >= 0 && since < F1_0 && !(points != last_points && since >= F1_0 / 12))
+        return;
+    last_sent = GameTime64;
+    last_points = points;
+
+    buf[0] = MULTI_REPAIR;
+    buf[1] = (ubyte)Player_num;
+    PUT_INTEL_INT(buf + 2, 0);                          // no repair
+    PUT_INTEL_INT(buf + 6, shields > 0 ? shields : 0);  // shields now
+    buf[10] = 0;
+    multi_send_data(buf, 11, 0);
+}
+
 void multi_do_repair( const ubyte *buf )
 {
+    if (buf[1] < MAX_PLAYERS)
+        shieldfx_remote_state(buf[1], GET_INTEL_INT(buf + 6) > 0 ? GET_INTEL_INT(buf + 6) : 0, 0, 0, 0, 0);
     {
         fix old_shields = Players[buf[1]].shields;
         fix new_shields = GET_INTEL_INT(buf + 6);

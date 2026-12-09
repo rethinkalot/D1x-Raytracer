@@ -28,6 +28,7 @@
 #include "piggy.h"
 #include "console.h"
 #include "args.h"
+#include "config.h"
 #ifdef RT_DX12
 #include "RTgr.h"
 #elif defined(OGL)
@@ -243,7 +244,16 @@ void shieldfx_remote_state(int pnum, fix shields, int invulnerable, int converti
 // their game confirms the hit (the hit spark it sends, see shieldfx_confirmed_hit), the same way
 // the sparks do. Until then only the shot's colour and strength are remembered here.
 #define PREDICTED_HIT_KEEP 1.5   // seconds a remembered shot's look is used for its confirmation
-static struct { double at; float color[3]; float strength; } Predicted_hit[MAX_PLAYERS];
+static struct { double at; float color[3]; float strength; float shields_before; } Predicted_hit[MAX_PLAYERS];
+// Under 1 point the gauge reads 0 and the shield is down: a hit then gets no bubble ripple.
+#define SHIELD_DOWN_BELOW 1.0f
+// invulnerable: the gold bubble still shows every hit, whatever the shields
+static int shield_invulnerable(int pnum)
+{
+	if (pnum == Player_num)
+		return (Players[Player_num].flags & PLAYER_FLAGS_INVULNERABLE) != 0;
+	return Shield_players[pnum].invulnerable;	// D1: from MULTI_INVULN, kept up to date each frame
+}
 
 static void add_impact(object *playerobj, const vms_vector *hit_point, float strength, const float color[3], float shield_fraction)
 {
@@ -323,8 +333,11 @@ void shieldfx_player_hit(object *playerobj, object *weapon, vms_vector *hit_poin
 		Predicted_hit[pnum].color[1] = color[1];
 		Predicted_hit[pnum].color[2] = color[2];
 		Predicted_hit[pnum].strength = strength;
+		Predicted_hit[pnum].shields_before = known_shields;
 		return;
 	}
+	if (known_shields < SHIELD_DOWN_BELOW && !shield_invulnerable(pnum))
+		return;	// no shield left to show the hit
 	add_impact(playerobj, hit_point, strength, color, saturatef((known_shields - f2fl(damage)) / SHIELD_REFERENCE));
 }
 
@@ -345,6 +358,13 @@ void shieldfx_confirmed_hit(int pnum, const vms_vector *hit_point)
 	sp = &Shield_players[pnum];
 	// the shot we saw hit them a moment ago gives the ripple its colour and strength
 	recent = now_seconds() - Predicted_hit[pnum].at < PREDICTED_HIT_KEEP;
+	// their shields when the shot struck (the confirmation can arrive after the update that dropped them)
+	if ((recent ? Predicted_hit[pnum].shields_before : (sp->known ? sp->shields : SHIELD_REFERENCE)) < SHIELD_DOWN_BELOW &&
+		!shield_invulnerable(pnum))
+	{
+		Predicted_hit[pnum].at = -100.0;
+		return;	// no shield left to show the hit
+	}
 	add_impact(obj, hit_point, recent ? Predicted_hit[pnum].strength : 0.85f,
 		recent ? Predicted_hit[pnum].color : warm, saturatef((sp->known ? sp->shields : SHIELD_REFERENCE) / SHIELD_REFERENCE));
 	Predicted_hit[pnum].at = -100.0;
@@ -426,6 +446,19 @@ static void build_player_bubble(RT_ShieldEffects *fx, int pnum, double now)
 		sp->invul_end = sp->invul_start + f2fl(INVULNERABLE_TIME_MAX);
 		sp->converting_until = Local_converting_until;
 	}
+	else
+	{
+		// Another pilot: D1 has no shield message of its own, so invulnerability comes from the
+		// game's MULTI_INVULN (the flag and when it arrived; it lasts INVULNERABLE_TIME_MAX), and the
+		// shield level from the MULTI_REPAIR every D1 game sends (see multi_send_shield_state)
+		const fix64 since = GameTime64 - Players[pnum].invulnerable_time;
+		sp->invulnerable = (Players[pnum].flags & PLAYER_FLAGS_INVULNERABLE) && since >= 0 && since < INVULNERABLE_TIME_MAX;
+		if (sp->invulnerable)
+		{
+			sp->invul_start = now - f2fl(since);
+			sp->invul_end = sp->invul_start + f2fl(INVULNERABLE_TIME_MAX);
+		}
+	}
 
 	{
 		// Ease the transfer effect in and out.
@@ -437,7 +470,7 @@ static void build_player_bubble(RT_ShieldEffects *fx, int pnum, double now)
 	}
 
 	hp = sp->known ? sp->shields : SHIELD_REFERENCE;
-	invulnerable = sp->known && sp->invulnerable && now < sp->invul_end + 0.25;
+	invulnerable = sp->invulnerable && now < sp->invul_end + 0.25;
 
 	if (sp->last_shields < 0.0f)
 	{
@@ -487,6 +520,14 @@ static void build_player_bubble(RT_ShieldEffects *fx, int pnum, double now)
 	collapse_age = (float)(now - sp->collapse_started);
 	collapsing = !restarting && collapse_age >= 0.0f && collapse_age < FADE_DURATION;
 	collapse_fade = collapsing ? saturatef(collapse_age / FADE_DURATION) : 0.0f;
+	// Reduced Shield Flash: no low-shield flicker, collapse or power-up effects on any bubble
+	// (hits, invulnerability and the spawn bubble still show)
+	if (GameCfg.ReducedShieldFlash)
+	{
+		destabilizing = restarting = collapsing = 0;
+		restart_fade = 1.0f;
+		collapse_fade = 0.0f;
+	}
 
 	// Just appeared: the bubble grows with the appearance flash (see SPAWN_BUBBLE_*)
 	{

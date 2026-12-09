@@ -211,7 +211,7 @@ int gamedata_init()
     RT_RaytraceSetSkyColors((RT_Vec3){ 0.0f,0.0f,0.000f }, (RT_Vec3){ 0.0f,0.0f,0.000f });
 #endif
 
-#ifdef OGL
+#if defined(OGL) || defined(RT_DX12)
 	if (GameCfg.UseCustomModels)
 		xmodel_load_all();
 #endif
