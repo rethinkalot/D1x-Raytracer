@@ -71,6 +71,9 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "collide.h"
 #include "multibot.h"
 #include "shieldfx.h"
+#ifdef OGL
+#include "ogl_particles.h"
+#endif
 
 #define WALL_DAMAGE_SCALE (128) // Was 32 before 8:55 am on Thursday, September 15, changed by MK, walls were hurting me more than robots!
 #define WALL_DAMAGE_THRESHOLD (F1_0/3)
@@ -431,7 +434,13 @@ int check_effect_blowup(segment *seg,int side,vms_vector *pnt)
 
 					vc = Effects[ec].dest_vclip;
 
+#ifdef OGL
+					ogl_particles_quiet = 1; // a light or monitor shot out: a few sparks, no smoke or shimmer
+#endif
 					object_create_explosion( seg-Segments, pnt, Effects[ec].dest_size, vc );
+#ifdef OGL
+					ogl_particles_quiet = 0;
+#endif
 
 					if ((sound_num = Vclip[vc].sound_num) != -1)
 			  			digi_link_sound_to_pos( sound_num, seg-Segments, 0, pnt,  0, F1_0 );

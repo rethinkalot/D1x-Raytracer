@@ -115,7 +115,7 @@ int new_player_config()
     PlayerCfg.AlphaEffects = 0;
     PlayerCfg.ShieldEffects = 1;
     memset(PlayerCfg.VRRecenterSettings, 255, sizeof(PlayerCfg.VRRecenterSettings));
-    PlayerCfg.DynLightColor = 0;
+    PlayerCfg.DynLightColor = 1;
     PlayerCfg.DisableCockpit = 0;  /* DisableCockpit */ 
     PlayerCfg.StickyRearview = 0; /* StickyRearview */
     PlayerCfg.LastInputWins = 0;

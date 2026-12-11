@@ -63,6 +63,7 @@ typedef struct weapon_fx {
 	float glow;          // x the shot's glow
 	float core;          // x -lasercore
 	float white;         // 0-1: how far the core goes toward white
+	float vivid;         // 0 = as drawn; >0 pushes a flat-coloured bolt's colours away from white
 } weapon_fx;
 const weapon_fx *weapon_fx_get(const object *obj);   // NULL unless a shot or an explosion
 void weapon_fx_poll(void);                           // read the file again if it changed

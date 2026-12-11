@@ -62,6 +62,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #ifdef OGL
 #include "ogl_init.h"
 #include "ogl_fx.h"
+#include "ogl_particles.h"
 #endif
 #include "args.h"
 
@@ -101,10 +102,17 @@ int	N_render_segs;
 
 fix Render_zoom = 0x9000;					//the player's zoom factor
 
-// FOV slider: single player and co-op only. Every other multiplayer mode is standard 90.
+// FOV slider: single player and co-op get the full range. Every other multiplayer mode
+// (anarchy, team, CTF, hoard, bounty...) is capped at 110, so nobody sees much wider than the rest.
+#define GAME_FOV_ANARCHY_MAX 110
+int game_fov_max(void)
+{
+	return ((Game_mode & GM_MULTI) && !(Game_mode & GM_MULTI_COOP)) ? GAME_FOV_ANARCHY_MAX : 120;
+}
+
 int game_fov(void)
 {
-	return (!(Game_mode & GM_MULTI) || (Game_mode & GM_MULTI_COOP)) ? GameCfg.FOV : 90;
+	return GameCfg.FOV > game_fov_max() ? game_fov_max() : GameCfg.FOV;
 }
 
 // Horizontal FOV (Graphics menu) -> zoom, the same math as D2 and the raytracer: vertical FOV from
@@ -345,7 +353,29 @@ void render_face(int segnum, int sidenum, int nv, int *vp, int tmap1, int tmap2,
 		ogl_fx_face_lit = 1;
 		ogl_fx_face_emissive = glow > 0 ? (f2fl(glow) * 2 > 1 ? 1 : f2fl(glow) * 2) : 0;
 		if ((TmapInfo[tmap1].flags & TMI_VOLATILE) || (tmap2 && (TmapInfo[tmap2&0x3FFF].flags & TMI_VOLATILE)))
+		{
 			ogl_fx_face_emissive *= GameArg.GfxLavaGlow / 100.0f; // lava: a softer glow (-lavaglow)
+			if (ogl_particles_enabled())
+			{
+				// Enhanced Explosions: the air above lava shimmers (HDR)
+				float hv[8 * 3];
+				for (i = 0; i < nv; i++)
+				{
+					hv[i * 3] = f2fl(pointlist[i]->p3_vec.x);
+					hv[i * 3 + 1] = f2fl(pointlist[i]->p3_vec.y);
+					hv[i * 3 + 2] = -f2fl(pointlist[i]->p3_vec.z);
+				}
+				ogl_fx_heat_face(nv, hv);
+				// and gives off a little smoke (from the pool at the bottom of a lava fall)
+				for (i = 0; i < nv; i++)
+				{
+					hv[i * 3] = f2fl(Vertices[vp[i]].x);
+					hv[i * 3 + 1] = f2fl(Vertices[vp[i]].y);
+					hv[i * 3 + 2] = f2fl(Vertices[vp[i]].z);
+				}
+				ogl_particles_lava_face(segnum * 6 + sidenum, nv, hv);
+			}
+		}
 		{
 			// overlay faces: the rock under a lamp/sign overlay is lit like a plain wall (oglprog.c tex2 shaders)
 			fix g1 = TmapInfo[tmap1].lighting;
@@ -1527,10 +1557,16 @@ void render_frame(fix eye_offset)
 	}
 
 #ifdef OGL
+	if (VR_eye_pass <= 1)
+		ogl_particles_update((double)GameTime64 / 65536.0); // Enhanced Explosions move on (once per frame)
 	ogl_fx_vr_eye = VR_eye_pass; // VR eyes: lighter HDR targets
 	ogl_fx_scene_begin(); // HDR target and per-pixel lights for this view (ogl_fx)
 #endif
 	render_mine(start_seg_num,eye_offset);
+
+#ifdef OGL
+	ogl_particles_draw(); // Enhanced Explosions: sparks, embers, smoke, heat shimmer
+#endif
 
 #ifdef OGL
 	// Shield bubbles on players (same effect as the raytracer).

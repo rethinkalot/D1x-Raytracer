@@ -721,6 +721,24 @@ int gr_disk(fix x,fix y,fix r)
 /*
  * Draw flat-shaded Polygon (Lasers, Drone-arms, Driller-ears)
  */
+// A flat-coloured bolt drawn more vividly (weapon_fx.cfg "vivid", set while a shot is drawn):
+// its colours pushed away from white, the strongest channel kept. The stock laser 3 bolt (a
+// pale blue shell plus a pale blue core added on top) otherwise looks white.
+float ogl_flat_vivid;
+void ogl_vivid_rgb(float rgb[3], float vivid)
+{
+	float m;
+	int i;
+	if (vivid <= 0)
+		return;
+	m = rgb[0] > rgb[1] ? (rgb[0] > rgb[2] ? rgb[0] : rgb[2]) : (rgb[1] > rgb[2] ? rgb[1] : rgb[2]);
+	for (i = 0; i < 3; i++)
+	{
+		rgb[i] = m - (m - rgb[i]) * (1.0f + vivid);
+		if (rgb[i] < 0)
+			rgb[i] = 0;
+	}
+}
 bool g3_draw_poly(int nv,g3s_point **pointlist)
 {
 	int c, index3, index4;
@@ -738,6 +756,12 @@ bool g3_draw_poly(int nv,g3s_point **pointlist)
 	color_r = PAL2Tr(c);
 	color_g = PAL2Tg(c);
 	color_b = PAL2Tb(c);
+	if (ogl_flat_vivid > 0)
+	{
+		float rgb[3] = { color_r, color_g, color_b };
+		ogl_vivid_rgb(rgb, ogl_flat_vivid);
+		color_r = rgb[0]; color_g = rgb[1]; color_b = rgb[2];
+	}
 
 	if (grd_curcanv->cv_fade_level >= GR_FADE_OFF)
 		color_a = 1.0;

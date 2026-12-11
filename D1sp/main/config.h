@@ -69,6 +69,7 @@ int VSync;
 	// in game.c for how the two combine.
 	int ReducedFlash;
 	int ReducedShieldFlash; // your own shield / invulnerability bubble only faint when you are hit (shieldgl.c)
+	int EnhancedExplosions; // OpenGL effects: sparks, embers, smoke and heat shimmer (ogl_particles)
 	int Hdr;  // OpenGL effects: HDR (bloom, tone curve, soft sprites, cockpit reflections); -nohdr still forces it off
 	int FPSIndicator;
 	int Grabinput;

@@ -97,6 +97,7 @@ void project_list(int nv, int *pointnumlist);
 void render_mine(int start_seg_num,fix eye_offset);
 
 int game_fov(void); // render.c: FOV slider value, or 90 in non-co-op multiplayer
+int game_fov_max(void); // render.c: the most the FOV slider goes to right now (110 in non-co-op multiplayer, else 120)
 
 #endif
 

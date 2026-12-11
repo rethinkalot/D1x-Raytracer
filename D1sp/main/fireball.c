@@ -51,6 +51,9 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "cntrlcen.h"
 #include "gameseg.h"
 #include "shieldfx.h"
+#ifdef OGL
+#include "ogl_particles.h"
+#endif
 
 #define EXPLOSION_SCALE fl2f(2.5)		//explosion is the obj size times this  
 
@@ -74,6 +77,21 @@ object *object_create_explosion_sub(object *objp, short segnum, vms_vector * pos
 	}
 
 	obj = &Objects[objnum];
+
+#ifdef OGL
+	{
+		// Enhanced Explosions: sparks, embers, smoke and heat shimmer (ogl_particles); not for
+		// the effects that only use the explosion machinery (a ship or robot appearing, a powerup
+		// vanishing)
+		if (vclip_type != VCLIP_PLAYER_APPEARANCE && vclip_type != VCLIP_MORPHING_ROBOT &&
+			vclip_type != VCLIP_POWERUP_DISAPPEARANCE)
+		{
+			float p[3];
+			p[0] = f2fl(position->x); p[1] = f2fl(position->y); p[2] = f2fl(position->z);
+			ogl_particles_explosion(p, f2fl(size), vclip_type == VCLIP_PLAYER_HIT ? OGL_PT_IMPACT : 0);
+		}
+	}
+#endif
 
 	//now set explosion-specific data
 

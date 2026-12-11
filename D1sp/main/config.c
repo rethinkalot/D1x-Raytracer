@@ -69,6 +69,7 @@ static const char ReducedFlashStr[] = "ReducedFlash";
 static const char ReducedShieldFlashStr[] = "ReducedShieldFlash";
 static const char FOVStr[] ="FOV";
 static const char HdrStr[] ="HDR";
+static const char EnhancedExplosionsStr[] ="EnhancedExplosions";
 
 static const char FPSIndicatorStr[] ="FPSIndicator";
 static const char GrabinputStr[] ="GrabInput";
@@ -148,6 +149,7 @@ int ReadConfigFile()
 	GameCfg.ReducedShieldFlash = 0;
 	GameCfg.FOV = 90;
 	GameCfg.Hdr = 1;
+	GameCfg.EnhancedExplosions = 1;
 	GameCfg.FPSIndicator = 0;
 	GameCfg.Grabinput = 1;
 	GameCfg.BorderlessWindow = 0;
@@ -281,6 +283,8 @@ int ReadConfigFile()
 			}
 			else if (!strcmp(token, HdrStr))
 				GameCfg.Hdr = strtol(value, NULL, 10);
+			else if (!strcmp(token, EnhancedExplosionsStr))
+				GameCfg.EnhancedExplosions = strtol(value, NULL, 10);
 			else if (!strcmp(token, FPSIndicatorStr))
 				GameCfg.FPSIndicator = strtol(value, NULL, 10);
 			else if (!strcmp(token, GrabinputStr))
@@ -364,6 +368,7 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%i\n", BorderlessWindowStr, GameCfg.BorderlessWindow);
 	PHYSFSX_printf(infile, "%s=%i\n", GamePortStr, GameCfg.GamePort);
 	PHYSFSX_printf(infile, "%s=%i\n", HdrStr, GameCfg.Hdr);
+	PHYSFSX_printf(infile, "%s=%i\n", EnhancedExplosionsStr, GameCfg.EnhancedExplosions);
 	PHYSFSX_printf(infile, "%s=%i\n", ResCustomStr, GameCfg.ResCustom);
 	PHYSFSX_printf(infile, "%s=%ix%i\n", ResFilterStr, GameCfg.ResFilterW, GameCfg.ResFilterH);
 	PHYSFSX_printf(infile, "%s=%ix%i\n", ResExtra1Str, SM_W(GameCfg.ResExtra[0]), SM_H(GameCfg.ResExtra[0]));

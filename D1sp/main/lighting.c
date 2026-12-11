@@ -48,7 +48,9 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "wall.h"
 #ifdef OGL
 #include "ogl_fx.h"
+extern float ogl_flat_vivid;                  // arch/ogl/ogl.c
 extern int ogl_fx_vr_eye;                     // arch/ogl/ogl_fx.c: 1/2 = drawing a VR eye
+void ogl_vivid_rgb(float rgb[3], float vivid); // arch/ogl/ogl.c
 #include "args.h"
 #include "physfsx.h"
 #include "strutil.h"
@@ -79,13 +81,15 @@ static void light_color_vivid(float col[3], float k)
 
 // ---------------------------------------------------------
 // weapon_fx.cfg: the look of each weapon's shots, adjustable while the balance is found.
-// One line per weapon:  name  r g b | auto  light  radius  glow  core  white
+// One line per weapon:  name  r g b | auto  light  radius  glow  core  white  [vivid]
 //   r g b   the colour of its light and glow, 0-255 ("auto" = from the weapon's own colours)
 //   light   how brightly it lights walls and the cockpit, percent of -shotlight
 //   radius  how far its light reaches, game units (0 = the game's own reach)
 //   glow    how strongly the bolt itself glows (bloom), percent
 //   core    how hot its centre burns, percent of -lasercore
 //   white   how far the core is pushed toward white, percent (0 = its own colour)
+//   vivid   optional: how far a flat-coloured bolt's colours are pushed away from white,
+//           percent (0 = as the model has them; laser 3 uses it, its stock bolt looked white)
 // The values below are the defaults. The game no longer writes the file; one placed in the
 // game folder by hand is still read (and again whenever it changes), so it can be edited
 // while the game runs. "default" covers every weapon not listed (robots' shots too),
@@ -100,13 +104,13 @@ static int Weapon_fx_loaded;
 static PHYSFS_sint64 Weapon_fx_mtime = -2;
 static fix64 Weapon_fx_checked;
 
-static const struct { const char *name; int id; int r, g, b; float light, radius, glow, core, white; } Weapon_fx_defaults[] = {
+static const struct { const char *name; int id; int r, g, b; float light, radius, glow, core, white, vivid; } Weapon_fx_defaults[] = {
 	// RETHINK's stock values (2026-12-03): homing light blue, explosions dark orange
 	// name                   id                         colour        light rad  glow  core white
 	{ "flare",               FLARE_ID,                     -1,   0,   0,   100,  20,    50,   25,  10 },
 	{ "laser1",              LASER_ID_L1,                  -1,   0,   0,    40,  60,    20,  120,  35 },
 	{ "laser2",              LASER_ID_L2,                  -1,   0,   0,    40,  35,    20,  100,  20 },
-	{ "laser3",              LASER_ID_L3,                  -1,   0,   0,    40,  35,    20,  100,  20 },
+	{ "laser3",              LASER_ID_L3,                  -1,   0,   0,    40,  35,    20,  100,   0, 200 }, // vivid: stock bolt washed out to white
 	{ "laser4",              LASER_ID_L4,                  -1,   0,   0,    40,  20,    20,  100,  35 },
 	{ "vulcan",              VULCAN_ID,                   255, 179,  67,   125,  80,    30,   50,  10 },
 	{ "spreadfire",          SPREADFIRE_ID,                42,  39, 255,    60,  35,    40,   60,  20 },
@@ -152,6 +156,7 @@ static void weapon_fx_set_defaults(void)
 		w->glow = Weapon_fx_defaults[i].glow / 100.0f;
 		w->core = Weapon_fx_defaults[i].core / 100.0f;
 		w->white = Weapon_fx_defaults[i].white / 100.0f;
+		w->vivid = Weapon_fx_defaults[i].vivid / 100.0f;
 	}
 }
 
@@ -196,7 +201,7 @@ static void weapon_fx_load(void)
 	for (line = text; line && *line; line = next)
 	{
 		char name[64], c1[16];
-		float v[8];
+		float v[9];
 		int slot, n, pos = 0;
 		weapon_fx *w;
 		lineno++;
@@ -223,13 +228,13 @@ static void weapon_fx_load(void)
 		w = &Weapon_fx[slot];
 		if (!d_stricmp(c1, "auto"))
 		{
-			n = sscanf(line + pos, "%f %f %f %f %f", &v[3], &v[4], &v[5], &v[6], &v[7]);
+			n = sscanf(line + pos, "%f %f %f %f %f %f", &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]);
 			w->has_color = 0;
 		}
 		else
 		{
 			v[0] = (float)atof(c1);
-			n = sscanf(line + pos, "%f %f %f %f %f %f %f", &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) - 2;
+			n = sscanf(line + pos, "%f %f %f %f %f %f %f %f", &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) - 2;
 			if (n < 0)
 			{
 				con_printf(CON_NORMAL, "%s line %d: expected r g b\n", WEAPON_FX_CFG, lineno);
@@ -244,6 +249,7 @@ static void weapon_fx_load(void)
 		if (n >= 3) w->glow = v[5] / 100.0f;
 		if (n >= 4) w->core = v[6] / 100.0f;
 		if (n >= 5) w->white = v[7] / 100.0f;
+		if (n >= 6) w->vivid = v[8] / 100.0f;
 	}
 	free(text);
 	Weapon_fx_loaded = 1;
@@ -649,6 +655,7 @@ void object_glow_core(object *obj, float core[4])
 			core[1] = gr_palette[c*3+1] / 63.0f;
 			core[2] = gr_palette[c*3+2] / 63.0f;
 			core[3] = 1;
+			ogl_vivid_rgb(core, ogl_flat_vivid); // as drawn (g3_draw_poly)
 		}
 	}
 }
@@ -662,6 +669,7 @@ float object_glow_fx(object *obj, float base)
 	ogl_fx_face_shot[0] = 1.0f;
 	ogl_fx_face_shot[1] = wfx ? wfx->core : 1.0f;
 	ogl_fx_face_shot[2] = wfx ? wfx->white : 0.35f;
+	ogl_flat_vivid = wfx ? wfx->vivid : 0.0f;
 	// VR eyes: energy weapons' shots glow (and so bloom) more, -vrglow (missiles and other
 	// matter weapons as on the desktop)
 	if (ogl_fx_vr_eye && obj->type == OBJ_WEAPON && !Weapon_info[obj->id].matter)
@@ -674,6 +682,7 @@ void object_glow_reset(void)
 	ogl_fx_face_tint[0] = ogl_fx_face_tint[1] = ogl_fx_face_tint[2] = 1.0f;
 	ogl_fx_face_core[3] = 0;
 	ogl_fx_face_shot[0] = ogl_fx_face_shot[1] = ogl_fx_face_shot[2] = 0;
+	ogl_flat_vivid = 0;
 }
 
 // Enhanced Lighting Effects in a netgame: the host's switch (the netgame flag that was
