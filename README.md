@@ -11,7 +11,7 @@ Pairs with [D1x-Redux-GL SLikeNet](https://github.com/rethinkalot/D1x-Slikenet/t
 | Build | Zip | What's in it |
 |---|---|---|
 | D1X Raytracer SLikeNet | [D1x-RayTracer-SLikeNet1.2.zip](download/D1x-RayTracer-SLikeNet1.2.zip) | `D1x-RayTracer-Slikenet1.2.exe`, its DLLs, `assets/` (shaders, the RTX-X render profile, splash, both cockpits, the original texture set's settings), `lights/` and the new-pilot defaults (`Players/~default*`) |
-| D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe` (build 1.2.1), its DLLs, DMAX's 3D cockpit (`assets/`, `cockpit_3d.cfg`) and the small DXAs in `Data/`, with the new pyro (`ZMODEL2.DXA`) |
+| D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](https://github.com/rethinkalot/D1x-Slikenet/raw/D1-SlikeNet-WorkBranch/download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe` and its DLLs. This one is downloaded from its own repo, [D1x-Slikenet](https://github.com/rethinkalot/D1x-Slikenet/tree/D1-SlikeNet-WorkBranch). |
 
 Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
 
