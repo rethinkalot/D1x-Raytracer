@@ -4,16 +4,41 @@
 
 **Two Descent 1 engines. One battlefield.**
 
-## ⬇️ Download (build 1.2)
+## ⬇️ Download (build 1.2.1)
 
 | Build | Zip | What's in it |
 |---|---|---|
 | D1X Raytracer SLikeNet | [D1x-RayTracer-SLikeNet1.2.zip](download/D1x-RayTracer-SLikeNet1.2.zip) | `D1x-RayTracer-Slikenet1.2.exe`, its DLLs, `assets/` (shaders, the RTX-X render profile, splash, both cockpits, the original texture set's settings), `lights/` and the new-pilot defaults (`Players/~default*`) |
-| D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe`, its DLLs and DMAX's 3D cockpit (`assets/`, `cockpit_3d.cfg`) |
+| D1X-Redux SLikeNet GL | [D1x-Redux-GL-SLikeNet1.2.zip](download/D1x-Redux-GL-SLikeNet1.2.zip) | `D1x-Redux-GL-SLikeNet1.2.exe` (build 1.2.1), its DLLs, DMAX's 3D cockpit (`assets/`, `cockpit_3d.cfg`) and the small DXAs in `Data/`, with the new pyro (`ZMODEL2.DXA`) |
 
 Unzip into your Descent 1 game folder (you need the game's own HOG/PIG files). Both builds join each other's games. The RTX-X HD texture pack and the HD DXAs (HUD, menus, OpenGL textures) are separate downloads; both builds run on the original game art without them.
 
-## 🆕 Latest (Dec 6, build 1.2)
+## 🆕 Latest (Dec 12, build 1.2.1)
+
+SLikeNet GL only; the raytracer build and its zip are unchanged. The exe keeps its name, `D1x-Redux-GL-SLikeNet1.2.exe`.
+
+- **Advanced Netgame Options Menu, Rearranged**
+Host options are grouped the way you think about a game: rules and extra weapons, respawns, spawn style, Vulcan ammo, ships and colors, players and automap, network, then an "OpenGL Additions" block. Items that only matter in some games now appear only then: Limit Duplicate Proxy Spawning once Extra Secondaries is x2 or more, Reduced Gauss Splash with Vulcan Becomes Gauss, Max Turn Limit with Allow Enhanced Turning, friendly fire only in coop and team games. Retro Protocol is always on, so it is gone from the menu. New host switches: Enable Particle Effects, and Allow custom models and Allow custom textures as two separate boxes.
+- **Gauss And Proxy Fixes For Hosts**
+Reduced Gauss Splash gives the Gauss a small push and no splash damage, the way D2 has it. Either way the Gauss does 12.5 a hit, on every skill level. Limit Duplicate Proxy Spawning stops x2 and x3 Extra Secondaries from flooding the level with proximity packs.
+- **Lighting Fixes, Enhanced Lighting Off Looks Like Classic Descent**
+With Enhanced Lighting off you still get per-pixel light, but it now reads like normal Descent: shots and blasts reach as far as the old vertex light did, the light is grey with a faint weapon tint, and the Enhanced-on look is exactly as before. Free-flight and netgame lights follow the host's switch. New arguments: `-offlight`, `-enhlight`, `-enhshot`, `-offreach`, `-offblast`, `-shipradius`, `-shiplight`, `-softfade`, each listed with its real built-in value in the ini.
+- **Particles: Colored Hits, Trails And Cleaner Explosions**
+Hit sparks, flash and light take the color of the weapon that hit. Missiles leave a shorter, thinner trail in their own color (concussion orange, homing blue, smart green, mega red). Firing no longer sprays sparks at your own ship (the Vulcan keeps them), small hits leave no dark smoke blob behind, and sprites stop cutting holes in smoke and each other, so explosions have no hard edges. `-noblastsmoke` removes explosion smoke only.
+- **Weapon Look Tuned And Built In**
+Lasers are brighter with lights off while the lit look stays as approved, missiles are whiter, the proximity bomb glows on the floor, the flare is a warm white, and the spreadfire hit is blue again. Per-weapon hit looks can be edited with `<weapon>_hit` lines in `weapon_fx.cfg`.
+- **New Pyro Model**
+`ZMODEL2.DXA` is the new HD pyro: team-color wing panels, a dark thruster pod with a fan, and a deep red see-through flame. It is in the zip and in the Models and Textures pack.
+- **Demos: dem2 From Arne, Integrated And Fixed Up**
+Arne, who has worked on Redux from day one, wrote dem2, the new demo recording format, and gave it to us. We folded it into SLikeNet and made it work well. Effects now show in playback (lights, shield bubbles, particles, custom models), the Bounty bubble is recorded, speed follows the speed it was recorded at, and sounds are heard from the player you watch, not from the one who recorded.
+- **Demo Viewing: Free Flight, Chase Cam And A Ghost Ship**
+Next and Previous player work from every view and skip empty slots. The chase cam sits a little above the ship and stops at walls, first person hides the ship you sit in, and free flight keeps your status bar or cockpit with a ghost ship that slowly breathes in and out. Flight keys fly the free camera even when they share a key with an observer bind. Demo FOV is capped at 110.
+- **Demo Controls: Your Own Binds**
+Play and pause, fast forward, rewind and a frame-step modifier are binds in Controls > Observer controls (Space, the arrow keys and Shift to start with). A demo no longer quits at its end, it holds on the last picture so you can rewind.
+- **Crash Fixes**
+Switching views or the 3D cockpit in a demo could crash the game; that is fixed. If the game ever ends through `abort()`, an ABORT line with the game code addresses is written to the gamelog.
+
+## Earlier (Dec 6, build 1.2)
 
 Menu and window text: "D1x-RayTracer SLikeNet 1.2" and "D1x-Redux-GL SLikeNet 1.2". Exes: `D1x-RayTracer-Slikenet1.2.exe` and `D1x-Redux-GL-SLikeNet1.2.exe`.
 
@@ -47,6 +72,9 @@ All four builds (D1/D2 Raytracer SLikeNet, D1/D2 Redux SLikeNet GL) show the sam
 Two Descent 1 builds side by side and they can play in the same match:
 - D1x-Raytracer with SLikeNet: the original Descent running on a real-time DirectX 12 path tracer, with soft shadows, path-traced global illumination, bloom, TAA and physically based materials. Under the hood it's D1x-Redux-SLikeNet game code with DMAX's RayTracer hooks put back in. Full RTX assets not included.
 - D1x-Redux-GL with SLikeNet: the fast, tight, competitive OpenGL build with SLikeNet networking, observers, demos, OBS support, and DMAX's VR and 3D cockpit. One pilot can fly path-traced and the other classic OpenGL, in the same game. That's what parity means here. Game data not included.
+
+**Update news (build 1.2.1, Dec 12):**
+- OpenGL: rearranged Advanced netgame options menu, Enhanced Lighting off that looks like classic Descent, colored hit sparks and missile trails, a new pyro model, and Arne's dem2 demos integrated with free flight, chase cam, your own demo binds and a crash fixed.
 
 **Update news (build 1.2, Dec 6):**
 - Raytracer: one RTX-X pack and profile, RETHINK's tuned look as stock (new pilots start with it), 3D cockpit lit by the scene with invulnerability glow and cloak see-through, HD "b" HUD art in the 2D cockpit, SLikeNet shield effects.
@@ -105,6 +133,13 @@ Two Descent 1 builds side by side and they can play in the same match:
 ---
 
 ## 📜 Full update history
+
+### 2026-12-12: Build 1.2.1 (SLikeNet GL)
+- **Advanced netgame options:** regrouped, with hide-and-show items, Retro Protocol always on, Limit Duplicate Proxy Spawning, Reduced Gauss Splash (12.5 a hit), Enable Particle Effects, custom models and textures as separate switches.
+- **Lighting:** Enhanced Lighting off reads like classic Descent, tuned weapon values built in, new `-offlight`, `-enhlight`, `-enhshot`, `-offreach`, `-offblast`, `-shipradius`, `-shiplight`, `-softfade`.
+- **Particles:** colored hit sparks and missile trails, no muzzle sparks, no smoke blobs, no cut-out edges, `-noblastsmoke`.
+- **Pyro:** new `ZMODEL2.DXA` model.
+- **Demos (Arne's dem2):** effects and sound in playback, view switching, free flight, chase cam, ghost status bar, FOV 110 cap, your own demo binds, holds at the end, crash fixes.
 
 ### 2026-12-06: Build 1.2
 - **RTX-X:** one texture pack and one render profile; old names fall back. XTextures became RTX-X, ZTextures and the other profiles were retired.
