@@ -1,6 +1,8 @@
 ![D1X Parity](images/banner.png)
 
-# D1X Parity: Raytracer × Redux SLikeNet
+# D1X Raytracer SLikeNet
+
+Pairs with [D1x-Redux-GL SLikeNet](https://github.com/rethinkalot/D1x-Slikenet/tree/D1-SlikeNet-WorkBranch), the OpenGL game in its own repo with its own downloads. Both share one multiplayer protocol, so players of either game find and join each other's games.
 
 **Two Descent 1 engines. One battlefield.**
 
@@ -89,7 +91,7 @@ Two Descent 1 builds side by side and they can play in the same match:
 | | D1X Raytracer | D1X-Redux SLikeNet |
 |---|---|---|
 | Networking | SLikeNet | SLikeNet |
-| Protocol / game version | same as D1sp (1.1.0) | 1.1.0 |
+| Protocol / game version | same as D1x-Redux SLikeNet (1.1.0) | 1.1.0 |
 | Shield bubbles | host option "Allow shield bubbles" | same |
 | Enhanced Turning | host option + "Max Turn Limit" | same |
 | FOV | single player and co-op only, standard 90 otherwise | same |
@@ -119,7 +121,7 @@ Two Descent 1 builds side by side and they can play in the same match:
 ### Game feel
 - **Briefings:** robots drawn crisp with their textures, the stock way.
 - **Cockpits (F3):** your HD 2D cockpit → status bar → DMAX's 3D cockpit → full screen.
-- **Sound:** D1sp's mixer, "D2 Sound Occlusion" in the Sound menu, and HD sounds from `Data/XHDSOUNDS.DXA` / `XSOUNDS.DXA`.
+- **Sound:** D1x-Redux SLikeNet's mixer, "D2 Sound Occlusion" in the Sound menu, and HD sounds from `Data/XHDSOUNDS.DXA` / `XSOUNDS.DXA`.
 - **Window title** "D1x-RayTracer SLikeNet 1.2", and the exe and window carry the Descent icon.
 
 ---
@@ -134,6 +136,9 @@ Two Descent 1 builds side by side and they can play in the same match:
 
 ## 📜 Full update history
 
+### 2026-12-13: Four games, four repos
+- **Separate repos.** D1x-Redux SLikeNet now lives in its own repo, `D1x-Slikenet`. This repo is the Raytracer only. Each game has its own downloads and links to the other for crossplay.
+
 ### 2026-12-12: Build 1.2.1 (SLikeNet GL)
 - **Advanced netgame options:** regrouped, with hide-and-show items, Retro Protocol always on, Limit Duplicate Proxy Spawning, Reduced Gauss Splash (12.5 a hit), Enable Particle Effects, custom models and textures as separate switches.
 - **Lighting:** Enhanced Lighting off reads like classic Descent, tuned weapon values built in, new `-offlight`, `-enhlight`, `-enhshot`, `-offreach`, `-offblast`, `-shipradius`, `-shiplight`, `-softfade`.
@@ -147,16 +152,16 @@ Two Descent 1 builds side by side and they can play in the same match:
 - **3D cockpit effects** (scene lighting, invulnerability glow, cloak see-through), **"b" HUD art** for the 2D cockpit views, **SLikeNet shield effects**.
 - **Fixes:** laser lights, see-through doors, briefing robot faces, pack-switch memory, material editor values coming back.
 - **All four builds:** single-player Change Map, new version text "… SLikeNet 1.2".
-- **D1sp:** DMAX's 4.0.1 patches (cockpit cloak, exit sequence, VR bubble, `-vrlights` / `-vrglow`).
+- **D1x-Redux SLikeNet:** DMAX's 4.0.1 patches (cockpit cloak, exit sequence, VR bubble, `-vrlights` / `-vrglow`).
 
 ### 2026-12-03: Build 0.4.0
-- **D1sp:** DMAX's Update 12 (spawn-in effect, cloaked cockpit view, bubble shader tweaks). Our cockpit assets kept.
+- **D1x-Redux SLikeNet:** DMAX's Update 12 (spawn-in effect, cloaked cockpit view, bubble shader tweaks). Our cockpit assets kept.
 - **All four builds:** host option "Allow Enhanced Turning" + "Max Turn Limit".
 - **Raytracer:** Descent icon on the exe and window.
 - **Downloads:** ready-to-unzip builds in `download/`, with update notes inside each zip and a Discord release post.
 
 ### 2026-12-03: Build 0.3.8
-- **D1sp:** DMAX's OpenGL effects update (HDR, bloom, per-pixel light, glow, Enhanced Lighting Effects, Reduced Shield Flash, `weapon_fx.cfg`). SSAO removed, and sprites no longer fade into walls.
+- **D1x-Redux SLikeNet:** DMAX's OpenGL effects update (HDR, bloom, per-pixel light, glow, Enhanced Lighting Effects, Reduced Shield Flash, `weapon_fx.cfg`). SSAO removed, and sprites no longer fade into walls.
 - **Stock weapon lights** built in; missiles never lit below 45%.
 - **DMAX's salad cockpit model** with the approved 3D cockpit defaults.
 - **Shield bubble = ship hit sphere,** and confirmed-hit ripples.
@@ -164,13 +169,13 @@ Two Descent 1 builds side by side and they can play in the same match:
 - **Raytracer:** briefing robot drawn the stock way; `-gl_fixedfont` works.
 
 ### 2026-11-30: The D1 raytracer joins the parity branch
-- **D1Rsp** moved onto D1X-Redux 1.1 SLikeNet game code with DMAX 12's raytracer hooks restored (titles, endlevel, timer, menus, render, gauges), on the same protocol and version as D1sp.
+- **D1Rsp** moved onto D1X-Redux 1.1 SLikeNet game code with DMAX 12's raytracer hooks restored (titles, endlevel, timer, menus, render, gauges), on the same protocol and version as D1x-Redux SLikeNet.
 - **Shared renderer:** `RT/` is the D2 raytracer's renderer: texture packs, render profiles, pilot settings, glow sliders, file index and parallel PNG decode.
 - **D2-style menus,** PNG menu backgrounds, HD title and menu, and `Data/XHDMENUS.DXA`.
 - **Briefing robots** textured; the spreadfire light uses blob01's blue.
 
 ### 2026-11-29: Repository start
-- Baseline parity folder: `D1sp` (a copy of D1s) with `build-d1s.sh`, and `D1Rsp` with DMAX 12's D1 raytracer source and `build.bat`.
+- Baseline parity folder: `D1sp` (a copy of D1x-Redux SLikeNet) with `build-d1s.sh`, and `D1Rsp` with DMAX 12's D1 raytracer source and `build.bat`.
 
 ---
 
@@ -179,10 +184,8 @@ Two Descent 1 builds side by side and they can play in the same match:
 | Game | Source | Build | Testbench | Exe |
 |---|---|---|---|---|
 | D1X Raytracer | `D1Rsp/` + `RT/` | `build.bat` | `C:/Games/D1xR3` | `D1x-RayTracer-Slikenet1.2.exe` |
-| D1X-Redux SLikeNet | `D1sp/` | `./build-d1s.sh` (Git Bash) | `C:/Games/D1x3` | `D1x-Redux-GL-SLikeNet1.2.exe` |
 
 - **Raytracer:** `build.bat` uses the toolchain in `C:/Games/D2sRestore/toolchain` (MSVC, CMake, Ninja, vcpkg) and deploys the exe and `Data/*.dxa` to the testbench. All environment setup stays inside `build.bat`'s own process.
-- **Redux SLikeNet:** MSYS2 MinGW64 from Git Bash.
 
 To play, add `DESCENT.HOG` and `DESCENT.PIG` from your own Descent 1 install. The RTX-X texture pack is not in git; it ships separately and goes in `assets/textures/RTX-X/`.
 
