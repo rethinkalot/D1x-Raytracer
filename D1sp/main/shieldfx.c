@@ -18,6 +18,7 @@
 #include "game.h"
 #include "gameseq.h"
 #include "multi.h"
+#include "newdemo.h"
 #include "endlevel.h"
 #include "laser.h"
 #include "playsave.h"
@@ -141,7 +142,7 @@ static float clampf(float v, float lo, float hi)
 // Pilot setting, and in multiplayer the host's "Allow shield bubbles".
 static int shield_effects_wanted(void)
 {
-	return PlayerCfg.ShieldEffects && (!(Game_mode & GM_MULTI) || Netgame.AllowShieldEffects);
+	return PlayerCfg.ShieldEffects && (!(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowShieldEffects);
 }
 
 static int effects_enabled(void)
@@ -765,6 +766,49 @@ static void build_first_person_sweep(RT_ShieldEffects *fx, double now)
 }
 #endif
 
+// The bounty target's faint red bubble. It belongs to the game mode, so it ignores every switch (the Shield
+// Effects option, the host's allow flag, Enhanced Lighting) and shows in observer mode and in demos too.
+// Not around the ship you are looking out of (your own, first person); a cloaked target stays hidden.
+#if defined(RT_DX12) || defined(OGL)
+static void build_bounty_bubble(RT_ShieldEffects *fx, int pnum)
+{
+	const float glow = GameArg.GfxBountyGlow / 100.0f;
+	object *obj = NULL;
+	RT_ShieldBubble *bubble;
+	int i;
+
+	if (glow <= 0.0f || pnum < 0 || pnum >= MAX_PLAYERS || fx->bubble_count >= RT_MAX_SHIELD_BUBBLES)
+		return;
+	if (Newdemo_state == ND_STATE_PLAYBACK)
+	{
+		// in a demo Players[].objnum is not reliable: find the ship by its player number
+		for (i = 0; i <= Highest_object_index; i++)
+			if ((Objects[i].type == OBJ_PLAYER || Objects[i].type == OBJ_GHOST) && Objects[i].id == pnum)
+			{
+				obj = &Objects[i];
+				break;
+			}
+	}
+	else if ((pnum == Player_num || Players[pnum].connected == CONNECT_PLAYING) && Players[pnum].objnum >= 0)
+		obj = &Objects[Players[pnum].objnum];
+	if (!obj || obj->type != OBJ_PLAYER)
+		return;
+	if (Players[pnum].flags & PLAYER_FLAGS_CLOAKED)
+		return;
+	if (Viewer == obj)
+		return;
+
+	bubble = &fx->bubbles[fx->bubble_count++];
+	memset(bubble, 0, sizeof(*bubble));
+	bubble->center = RT_Vec3Fromvms_vector(&obj->pos);
+	bubble->radius = f2fl(obj->size) * SHIELD_RADIUS_SCALE * RT_VRObjectScale();
+	bubble->impact_direction = RT_Vec3Fromvms_vector(&obj->orient.fvec);
+	bubble->shield_color = RT_Vec3Make(1.5f, 0.08f, 0.08f); // HDR red, like the invulnerability bubble's 1.5x
+	bubble->visibility = glow;
+	bubble->activation_fade = 1.0f;
+}
+#endif
+
 void shieldfx_frame(void)
 {
 #if defined(RT_DX12) || defined(OGL)
@@ -803,6 +847,10 @@ void shieldfx_frame(void)
 		if (Player_num >= 0 && Player_num < MAX_PLAYERS)
 			build_player_bubble(&fx, Player_num, now);
 	}
+
+	// Bounty mode: the target's red bubble, whatever the shield-effect switches say
+	if ((Game_mode & GM_BOUNTY) && !Endlevel_sequence)
+		build_bounty_bubble(&fx, Bounty_target);
 
 	RT_SetShieldEffects(&fx);
 #endif

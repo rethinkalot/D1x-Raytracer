@@ -123,6 +123,7 @@ extern int Game_suspended;          // if non-zero, nothing moves but player
 // from game.c
 void init_game(void);
 void game(void);
+struct window *game_setup(void);
 void close_game(void);
 void init_cockpit(void);
 void calc_frame_time(void);
@@ -243,4 +244,3 @@ extern game_cheats cheats;
 void game_disable_cheats();
 
 #endif
-

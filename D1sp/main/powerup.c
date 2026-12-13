@@ -104,7 +104,7 @@ void draw_blob_outline(void)
 void draw_powerup(object *obj)
 {
 #ifdef OGL
-    if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures) &&
+    if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowCustomModelsTextures) &&
         xmodel_exists(XM_POWERUP, obj->id)) {
         vms_matrix orient;
         vms_angvec angles;

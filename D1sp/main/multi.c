@@ -45,6 +45,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "endlevel.h"
 #include "key.h"
 #include "playsave.h"
+#include "slikenet_bridge.h"
 #include "timer.h"
 #include "digi.h"
 #include "sounds.h"
@@ -2161,6 +2162,16 @@ static int multi_is_link_message(const char *text)
     return !strncmp(text, "SLikeNet Link Success", 21);
 }
 
+// Another player's chat line "<my name>'s port closed to <them>" (net_udp.c): their lane to this PC failed
+static int multi_link_failure_about_me(const char *text)
+{
+    size_t n = strlen(Players[Player_num].callsign);
+
+    if (!n || d_strnicmp(text, Players[Player_num].callsign, n))
+        return 0;
+    return !strncmp(text + n, "'s port closed to ", 18);
+}
+
 // Chat sound: the SLikeNet handshake line and observer chat play slikenetmsg.wav when it is there, other chat the usual beep
 static void multi_chat_sound(int slikenet)
 {
@@ -2214,6 +2225,34 @@ void multi_do_message(const ubyte *cbuf)
         mesbuf[t+2] = from_obs_host ? BM_XRGB(8, 8, 32) : BM_XRGB(0, 31, 0);
         mesbuf[t+3] = 0;
 
+        if (multi_link_failure_about_me(buf+2))
+        {
+            // The host cannot reach this PC's SLikeNet and is about to remove us: the reason, over the frozen game,
+            // and OK leaves the game (the others carry on)
+            static int box_open;
+            unsigned my_port = 0, d1, d2, d3, d4;
+            char who[CALLSIGN_LEN + 1];
+
+            multi_sending_message[(int)buf[1]] = 0;
+            if (box_open || !(Game_mode & GM_NETWORK) || Network_status != NETSTAT_PLAYING)
+                return;
+            box_open = 1;
+            strncpy(who, Players[(int)buf[1]].callsign, sizeof(who) - 1);
+            who[sizeof(who) - 1] = 0;
+            slikenet_get_stats(&my_port, &d1, &d2, &d3, &d4);
+            multi_chat_sound(1);
+            nm_messagebox(TXT_WARNING, 1, TXT_OK, "SLikeNet: %s's port closed to %s\nOpen and forward UDP port %u\n(firewall and router).\n\nYou will leave the game.", Players[Player_num].callsign, who, my_port);
+            if (Game_mode & GM_NETWORK)
+            {
+                if (Network_status == NETSTAT_PLAYING)
+                    multi_leave_game();
+                multi_quit_game = 1;
+                game_leave_menus();
+                multi_reset_stuff();
+            }
+            box_open = 0;
+            return;
+        }
         multi_chat_sound(from_obs_host || multi_is_link_message((const char *)cbuf + 2));
         HUD_init_message(HM_MULTI, "%s %s", mesbuf, buf+2);
         multi_sending_message[(int)buf[1]] = 0;
@@ -4600,7 +4639,7 @@ multi_prep_level(void)
                 }
 
                 if(Netgame.SecondaryDupFactor > 1) {
-                    if(is_dupable_secondary(Objects[i].id)) {					
+                    if(is_dupable_secondary(Objects[i].id) && !(Netgame.LimitProxDup && Objects[i].id == POW_PROXIMITY_WEAPON)) {					
                         for(int dup = 0; dup < Netgame.SecondaryDupFactor - 1; dup++) {
                             objnum = obj_create(OBJ_POWERUP, Objects[i].id, Objects[i].segnum, &Objects[i].pos, &vmd_identity_matrix, Powerup_info[Objects[i].id].size, CT_POWERUP, MT_PHYSICS, RT_POWERUP);
 
@@ -5221,6 +5260,40 @@ void multi_do_ship_status( const ubyte *buf )
     }
 }
 
+// A joined observer starts on the free camera. Four seconds into the game, move the view to the first
+// connected player; later the observer chooses freely (the keys, or back to the free camera).
+void multi_observer_auto_pick(void)
+{
+    static fix64 start = 0;
+    static int done = 0;
+    int i;
+
+    if (!is_observer() || Newdemo_state == ND_STATE_PLAYBACK) {
+        done = 0;
+        start = 0;
+        return;
+    }
+    if (done)
+        return;
+    if (!start)
+        start = timer_query();
+    if (is_observing_player()) {
+        done = 1;
+        return;
+    }
+    if (timer_query() - start < 4 * F1_0)   // after the SLikeNet link line (2 s) and its chat line (3 s)
+        return;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (i != Player_num && Players[i].connected == CONNECT_PLAYING && !(Netgame.host_is_obs && i == 0)) {
+            set_obs(i);
+            Obs_at_distance = 1;                 // join in third person
+            init_cockpit();
+            done = 1;
+            return;
+        }
+    }
+}
+
 bool is_observing_player() {
     return is_observer() && (Current_obs_player != OBSERVER_PLAYER_ID && (!multi_i_am_master() || Current_obs_player != 0));
 }
@@ -5232,11 +5305,12 @@ bool object_is_observer(object* obj)
 
 int get_observer_game_mode()
 {
+    int mode = (Newdemo_state == ND_STATE_PLAYBACK) ? (Newdemo_game_mode & ~GM_OBSERVER) : Game_mode;
     // Co-op - check for flag
-    if (Game_mode & GM_MULTI_COOP)
+    if (mode & GM_MULTI_COOP)
         return 3;
     // Teams - check for flag
-    else if (Game_mode & GM_TEAM)
+    else if (mode & GM_TEAM)
         return 2;
     // We are some kind of free-for-all mode. Check the player count
     else if (N_players > 2)

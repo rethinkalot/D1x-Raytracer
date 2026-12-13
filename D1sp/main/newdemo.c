@@ -60,7 +60,119 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "collide.h"
 
 #include "lighting.h"
+#define newdemo_record_start_demo newdemo_v1_record_start_demo
+#define newdemo_record_start_frame newdemo_v1_record_start_frame
+#define newdemo_record_render_object newdemo_v1_record_render_object
+#define newdemo_record_viewer_object newdemo_v1_record_viewer_object
+#define newdemo_record_sound_3d newdemo_v1_record_sound_3d
+#define newdemo_record_sound_3d_once newdemo_v1_record_sound_3d_once
+#define newdemo_record_sound_once newdemo_v1_record_sound_once
+#define newdemo_record_sound newdemo_v1_record_sound
+#define newdemo_record_wall_hit_process newdemo_v1_record_wall_hit_process
+#define newdemo_record_hostage_rescued newdemo_v1_record_hostage_rescued
+#define newdemo_record_morph_frame newdemo_v1_record_morph_frame
+#define newdemo_record_player_stats newdemo_v1_record_player_stats
+#define newdemo_record_wall_toggle newdemo_v1_record_wall_toggle
+#define newdemo_record_control_center_destroyed newdemo_v1_record_control_center_destroyed
+#define newdemo_record_hud_message newdemo_v1_record_hud_message
+#define newdemo_record_palette_effect newdemo_v1_record_palette_effect
+#define newdemo_record_player_energy newdemo_v1_record_player_energy
+#define newdemo_record_player_shields newdemo_v1_record_player_shields
+#define newdemo_record_player_flags newdemo_v1_record_player_flags
+#define newdemo_record_player_weapon newdemo_v1_record_player_weapon
+#define newdemo_record_effect_blowup newdemo_v1_record_effect_blowup
+#define newdemo_record_homing_distance newdemo_v1_record_homing_distance
+#define newdemo_record_letterbox newdemo_v1_record_letterbox
+#define newdemo_record_rearview newdemo_v1_record_rearview
+#define newdemo_record_restore_cockpit newdemo_v1_record_restore_cockpit
+#define newdemo_record_wall_set_tmap_num1 newdemo_v1_record_wall_set_tmap_num1
+#define newdemo_record_wall_set_tmap_num2 newdemo_v1_record_wall_set_tmap_num2
+#define newdemo_record_multi_cloak newdemo_v1_record_multi_cloak
+#define newdemo_record_multi_decloak newdemo_v1_record_multi_decloak
+#define newdemo_set_new_level newdemo_v1_set_new_level
+#define newdemo_record_restore_rearview newdemo_v1_record_restore_rearview
+#define newdemo_record_multi_death newdemo_v1_record_multi_death
+#define newdemo_record_multi_kill newdemo_v1_record_multi_kill
+#define newdemo_record_multi_connect newdemo_v1_record_multi_connect
+#define newdemo_record_multi_reconnect newdemo_v1_record_multi_reconnect
+#define newdemo_record_multi_disconnect newdemo_v1_record_multi_disconnect
+#define newdemo_record_player_score newdemo_v1_record_player_score
+#define newdemo_record_multi_score newdemo_v1_record_multi_score
+#define newdemo_record_primary_ammo newdemo_v1_record_primary_ammo
+#define newdemo_record_secondary_ammo newdemo_v1_record_secondary_ammo
+#define newdemo_record_door_opening newdemo_v1_record_door_opening
+#define newdemo_record_laser_level newdemo_v1_record_laser_level
+#define newdemo_object_move_all newdemo_v1_object_move_all
+#define newdemo_playback_one_frame newdemo_v1_playback_one_frame
+#define newdemo_goto_end newdemo_v1_goto_end
+#define newdemo_goto_beginning newdemo_v1_goto_beginning
+#define newdemo_start_playback newdemo_v1_start_playback
+#define newdemo_stop_playback newdemo_v1_stop_playback
+#define newdemo_start_recording newdemo_v1_start_recording
+#define newdemo_stop_recording newdemo_v1_stop_recording
+#define newdemo_swap_endian newdemo_v1_swap_endian
+#define newdemo_get_percent_done newdemo_v1_get_percent_done
+#define newdemo_record_link_sound_to_object3 newdemo_v1_record_link_sound_to_object3
+#define newdemo_find_object newdemo_v1_find_object
+#define newdemo_record_kill_sound_linked_to_object newdemo_v1_record_kill_sound_linked_to_object
+#define newdemo_record_oneframeevent_update newdemo_v1_record_oneframeevent_update
 #include "newdemo.h"
+#undef newdemo_record_start_demo
+#undef newdemo_record_start_frame
+#undef newdemo_record_render_object
+#undef newdemo_record_viewer_object
+#undef newdemo_record_sound_3d
+#undef newdemo_record_sound_3d_once
+#undef newdemo_record_sound_once
+#undef newdemo_record_sound
+#undef newdemo_record_wall_hit_process
+#undef newdemo_record_hostage_rescued
+#undef newdemo_record_morph_frame
+#undef newdemo_record_player_stats
+#undef newdemo_record_wall_toggle
+#undef newdemo_record_control_center_destroyed
+#undef newdemo_record_hud_message
+#undef newdemo_record_palette_effect
+#undef newdemo_record_player_energy
+#undef newdemo_record_player_shields
+#undef newdemo_record_player_flags
+#undef newdemo_record_player_weapon
+#undef newdemo_record_effect_blowup
+#undef newdemo_record_homing_distance
+#undef newdemo_record_letterbox
+#undef newdemo_record_rearview
+#undef newdemo_record_restore_cockpit
+#undef newdemo_record_wall_set_tmap_num1
+#undef newdemo_record_wall_set_tmap_num2
+#undef newdemo_record_multi_cloak
+#undef newdemo_record_multi_decloak
+#undef newdemo_set_new_level
+#undef newdemo_record_restore_rearview
+#undef newdemo_record_multi_death
+#undef newdemo_record_multi_kill
+#undef newdemo_record_multi_connect
+#undef newdemo_record_multi_reconnect
+#undef newdemo_record_multi_disconnect
+#undef newdemo_record_player_score
+#undef newdemo_record_multi_score
+#undef newdemo_record_primary_ammo
+#undef newdemo_record_secondary_ammo
+#undef newdemo_record_door_opening
+#undef newdemo_record_laser_level
+#undef newdemo_object_move_all
+#undef newdemo_playback_one_frame
+#undef newdemo_goto_end
+#undef newdemo_goto_beginning
+#undef newdemo_start_playback
+#undef newdemo_stop_playback
+#undef newdemo_start_recording
+#undef newdemo_stop_recording
+#undef newdemo_swap_endian
+#undef newdemo_get_percent_done
+#undef newdemo_record_link_sound_to_object3
+#undef newdemo_find_object
+#undef newdemo_record_kill_sound_linked_to_object
+#undef newdemo_record_oneframeevent_update
 #include "gameseq.h"
 #include "gamesave.h"
 #include "gamemine.h"
@@ -86,6 +198,17 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #ifdef EDITOR
 #include "editor/editor.h"
 #endif
+
+/* v1 compatibility shims for API declarations that were present before the
+ * original recorder grew implementations for those events. */
+void newdemo_v1_record_sound_once(int soundno) { newdemo_v1_record_sound(soundno); }
+void newdemo_v1_record_player_stats(int shields, int energy, int score)
+{
+	newdemo_v1_record_player_shields(shields);
+	newdemo_v1_record_player_energy(energy);
+	newdemo_v1_record_player_score(score);
+}
+void newdemo_v1_object_move_all(void) {}
 
 #define ND_EVENT_EOF				0	// EOF
 #define ND_EVENT_START_DEMO			1	// Followed by 16 character, NULL terminated filename of .SAV file to use
@@ -185,7 +308,7 @@ static ubyte nd_playback_v_dead = 0, nd_playback_v_rear = 0;
 // playing at 120fps only stored ~20 keyframes per second and playback had to
 // interpolate across 50ms gaps -- which looked choppy at high framerates.
 //
-// The grid stays TIME-based (see newdemo_record_start_frame): every recorded
+// The grid stays TIME-based (see newdemo_v1_record_start_frame): every recorded
 // frame stores its elapsed GameTime64 delta, so playback speed remains
 // wall-clock accurate and identical no matter what rate a demo was captured at.
 // This only controls how finely motion is sampled, i.e. playback smoothness.
@@ -195,7 +318,7 @@ static ubyte nd_playback_v_dead = 0, nd_playback_v_rear = 0;
 #define REC_DELAY_DEFAULT F1_0/20
 static fix nd_rec_delay = REC_DELAY_DEFAULT;
 
-// Defined further down, near newdemo_start_recording().
+// Defined further down, near newdemo_v1_start_recording().
 static void newdemo_set_record_delay(void);
 
 // Rolling recorded-rate estimate used by the HUD during playback.
@@ -218,11 +341,11 @@ static int nd_record_v_primary_ammo = -1;
 static int nd_record_v_secondary_ammo = -1;
 static int nd_record_v_bomb_ammo[MAX_SECONDARY_WEAPONS]; // last recorded count per bomb, -1 = not yet
 
-void newdemo_record_oneframeevent_update(int wallupdate);
+void newdemo_v1_record_oneframeevent_update(int wallupdate);
 extern int digi_link_sound_to_object3( int org_soundnum, short objnum, int forever, fix max_volume, fix  max_distance, int loop_start, int loop_end );
 extern window *game_setup(void);
 
-int newdemo_get_percent_done()	{
+int newdemo_v1_get_percent_done()	{
     if ( Newdemo_state == ND_STATE_PLAYBACK ) {
         return (PHYSFS_tell(infile) * 100) / nd_playback_v_demosize;
     }
@@ -274,7 +397,7 @@ int newdemo_read( void *buffer, int elsize, int nelem )
     return num_read;
 }
 
-int newdemo_find_object( int signature )
+int newdemo_v1_find_object( int signature )
 {
     int i;
     object * objp;
@@ -300,7 +423,7 @@ int newdemo_write(const void *buffer, int elsize, int nelem )
         return num_written;
 
     nd_record_v_no_space=2;
-    newdemo_stop_recording(0);
+	newdemo_v1_stop_recording(0, 0);
     return -1;
 }
 
@@ -841,12 +964,12 @@ void nd_write_object(object *obj)
 
 }
 
-void newdemo_record_start_demo()
+void newdemo_v1_record_start_demo()
 {
     int i;
 
     // Re-derive here as well: newdemo_set_record_delay() is called by
-    // newdemo_start_recording(), but ensure the interval matches the cap even if
+    // newdemo_v1_start_recording(), but ensure the interval matches the cap even if
     // this entry point is ever reached first, so the very first recorded frame
     // is not stamped with the stale compile-time default.
     newdemo_set_record_delay();
@@ -921,13 +1044,13 @@ void newdemo_record_start_demo()
     nd_write_byte((sbyte)Players[Player_num].primary_weapon);
     nd_write_byte((sbyte)Players[Player_num].secondary_weapon);
     nd_record_v_start_frame = nd_record_v_frame_number = 0;
-    newdemo_set_new_level(Current_level_num);
-    newdemo_record_oneframeevent_update(1);
+    newdemo_v1_set_new_level(Current_level_num);
+    newdemo_v1_record_oneframeevent_update(1);
     start_time();
 
 }
 
-void newdemo_record_start_frame(fix frame_time )
+void newdemo_v1_record_start_frame(fix frame_time )
 {
     // Re-derive the record interval every frame, so a demo that changes framerate
     // mid-recording (e.g. 167 -> 250 -> 320 via the menu or -maxfps) starts
@@ -937,7 +1060,7 @@ void newdemo_record_start_frame(fix frame_time )
         newdemo_set_record_delay();
 
     if (nd_record_v_no_space) {
-        newdemo_stop_playback();
+        newdemo_v1_stop_playback();
         return;
     }
 
@@ -978,7 +1101,7 @@ void newdemo_record_start_frame(fix frame_time )
 
 }
 
-void newdemo_record_render_object(object * obj)
+void newdemo_v1_record_render_object(object * obj)
 {
     if (!nd_record_v_recordframe)
         return;
@@ -991,7 +1114,7 @@ void newdemo_record_render_object(object * obj)
     start_time();
 }
 
-void newdemo_record_viewer_object(object * obj)
+void newdemo_v1_record_viewer_object(object * obj)
 {
     if (!nd_record_v_recordframe)
         return;
@@ -1014,7 +1137,7 @@ void newdemo_record_viewer_object(object * obj)
     start_time();
 }
 
-void newdemo_record_sound( int soundno )
+void newdemo_v1_record_sound( int soundno )
 {
     stop_time();
     nd_write_byte(ND_EVENT_SOUND);
@@ -1022,7 +1145,7 @@ void newdemo_record_sound( int soundno )
     start_time();
 }
 
-void newdemo_record_sound_3d( int soundno, int angle, int volume )
+void newdemo_v1_record_sound_3d( int soundno, int angle, int volume )
 {
     stop_time();
     nd_write_byte( ND_EVENT_SOUND_3D );
@@ -1032,7 +1155,7 @@ void newdemo_record_sound_3d( int soundno, int angle, int volume )
     start_time();
 }
 
-void newdemo_record_sound_3d_once( int soundno, int angle, int volume )
+void newdemo_v1_record_sound_3d_once( int soundno, int angle, int volume )
 {
     stop_time();
     nd_write_byte( ND_EVENT_SOUND_3D_ONCE );
@@ -1043,7 +1166,7 @@ void newdemo_record_sound_3d_once( int soundno, int angle, int volume )
 }
 
 
-void newdemo_record_link_sound_to_object3( int soundno, short objnum, fix max_volume, fix  max_distance, int loop_start, int loop_end )
+void newdemo_v1_record_link_sound_to_object3( int soundno, short objnum, fix max_volume, fix  max_distance, int loop_start, int loop_end )
 {
     stop_time();
     nd_write_byte( ND_EVENT_LINK_SOUND_TO_OBJ );
@@ -1056,7 +1179,7 @@ void newdemo_record_link_sound_to_object3( int soundno, short objnum, fix max_vo
     start_time();
 }
 
-void newdemo_record_kill_sound_linked_to_object( int objnum )
+void newdemo_v1_record_kill_sound_linked_to_object( int objnum )
 {
     stop_time();
     nd_write_byte( ND_EVENT_KILL_SOUND_TO_OBJ );
@@ -1065,7 +1188,7 @@ void newdemo_record_kill_sound_linked_to_object( int objnum )
 }
 
 
-void newdemo_record_wall_hit_process( int segnum, int side, int damage, int playernum )
+void newdemo_v1_record_wall_hit_process( int segnum, int side, int damage, int playernum )
 {
     stop_time();
     nd_write_byte( ND_EVENT_WALL_HIT_PROCESS );
@@ -1076,7 +1199,7 @@ void newdemo_record_wall_hit_process( int segnum, int side, int damage, int play
     start_time();
 }
 
-void newdemo_record_hostage_rescued( int hostage_number )
+void newdemo_v1_record_hostage_rescued( int hostage_number )
 {
     stop_time();
     nd_write_byte( ND_EVENT_HOSTAGE_RESCUED );
@@ -1084,7 +1207,7 @@ void newdemo_record_hostage_rescued( int hostage_number )
     start_time();
 }
 
-void newdemo_record_morph_frame(morph_data *md)
+void newdemo_v1_record_morph_frame(morph_data *md)
 {
     if (!nd_record_v_recordframe)
         return;
@@ -1094,7 +1217,7 @@ void newdemo_record_morph_frame(morph_data *md)
     start_time();
 }
 
-void newdemo_record_wall_toggle( int segnum, int side )
+void newdemo_v1_record_wall_toggle( int segnum, int side )
 {
     stop_time();
     nd_write_byte( ND_EVENT_WALL_TOGGLE );
@@ -1103,7 +1226,7 @@ void newdemo_record_wall_toggle( int segnum, int side )
     start_time();
 }
 
-void newdemo_record_control_center_destroyed()
+void newdemo_v1_record_control_center_destroyed()
 {
     if (!nd_record_v_recordframe)
         return;
@@ -1113,7 +1236,7 @@ void newdemo_record_control_center_destroyed()
     start_time();
 }
 
-void newdemo_record_hud_message(const char * message )
+void newdemo_v1_record_hud_message(const char * message )
 {
     stop_time();
     nd_write_byte( ND_EVENT_HUD_MESSAGE );
@@ -1121,7 +1244,7 @@ void newdemo_record_hud_message(const char * message )
     start_time();
 }
 
-void newdemo_record_palette_effect(short r, short g, short b )
+void newdemo_v1_record_palette_effect(short r, short g, short b )
 {
     if (!nd_record_v_recordframe)
         return;
@@ -1133,7 +1256,7 @@ void newdemo_record_palette_effect(short r, short g, short b )
     start_time();
 }
 
-void newdemo_record_player_energy(int energy)
+void newdemo_v1_record_player_energy(int energy)
 {
     if (nd_record_v_player_energy == energy)
         return;
@@ -1145,7 +1268,7 @@ void newdemo_record_player_energy(int energy)
     start_time();
 }
 
-void newdemo_record_player_shields(int shield)
+void newdemo_v1_record_player_shields(int shield)
 {
     if (nd_record_v_player_shields == shield)
         return;
@@ -1157,7 +1280,7 @@ void newdemo_record_player_shields(int shield)
     start_time();
 }
 
-void newdemo_record_player_flags(uint flags)
+void newdemo_v1_record_player_flags(uint flags)
 {
     if (nd_record_v_player_flags == flags)
         return;
@@ -1168,7 +1291,7 @@ void newdemo_record_player_flags(uint flags)
     start_time();
 }
 
-void newdemo_record_player_weapon(int weapon_type, int weapon_num)
+void newdemo_v1_record_player_weapon(int weapon_type, int weapon_num)
 {
     if (nd_record_v_weapon_type == weapon_type && nd_record_v_weapon_num == weapon_num)
         return;
@@ -1185,7 +1308,7 @@ void newdemo_record_player_weapon(int weapon_type, int weapon_num)
     start_time();
 }
 
-void newdemo_record_effect_blowup(short segment, int side, vms_vector *pnt)
+void newdemo_v1_record_effect_blowup(short segment, int side, vms_vector *pnt)
 {
     stop_time();
     nd_write_byte (ND_EVENT_EFFECT_BLOWUP);
@@ -1195,7 +1318,7 @@ void newdemo_record_effect_blowup(short segment, int side, vms_vector *pnt)
     start_time();
 }
 
-void newdemo_record_homing_distance(fix distance)
+void newdemo_v1_record_homing_distance(fix distance)
 {
     if ((nd_record_v_homing_distance>>16) == (distance>>16))
         return;
@@ -1206,35 +1329,35 @@ void newdemo_record_homing_distance(fix distance)
     start_time();
 }
 
-void newdemo_record_letterbox(void)
+void newdemo_v1_record_letterbox(void)
 {
     stop_time();
     nd_write_byte(ND_EVENT_LETTERBOX);
     start_time();
 }
 
-void newdemo_record_rearview(void)
+void newdemo_v1_record_rearview(void)
 {
     stop_time();
     nd_write_byte(ND_EVENT_REARVIEW);
     start_time();
 }
 
-void newdemo_record_restore_cockpit(void)
+void newdemo_v1_record_restore_cockpit(void)
 {
     stop_time();
     nd_write_byte(ND_EVENT_RESTORE_COCKPIT);
     start_time();
 }
 
-void newdemo_record_restore_rearview(void)
+void newdemo_v1_record_restore_rearview(void)
 {
     stop_time();
     nd_write_byte(ND_EVENT_RESTORE_REARVIEW);
     start_time();
 }
 
-void newdemo_record_wall_set_tmap_num1(short seg,ubyte side,short cseg,ubyte cside,short tmap)
+void newdemo_v1_record_wall_set_tmap_num1(short seg,ubyte side,short cseg,ubyte cside,short tmap)
 {
     stop_time();
     nd_write_byte(ND_EVENT_WALL_SET_TMAP_NUM1);
@@ -1246,7 +1369,7 @@ void newdemo_record_wall_set_tmap_num1(short seg,ubyte side,short cseg,ubyte csi
     start_time();
 }
 
-void newdemo_record_wall_set_tmap_num2(short seg,ubyte side,short cseg,ubyte cside,short tmap)
+void newdemo_v1_record_wall_set_tmap_num2(short seg,ubyte side,short cseg,ubyte cside,short tmap)
 {
     stop_time();
     nd_write_byte(ND_EVENT_WALL_SET_TMAP_NUM2);
@@ -1258,7 +1381,7 @@ void newdemo_record_wall_set_tmap_num2(short seg,ubyte side,short cseg,ubyte csi
     start_time();
 }
 
-void newdemo_record_multi_cloak(int pnum)
+void newdemo_v1_record_multi_cloak(int pnum)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_CLOAK);
@@ -1266,7 +1389,7 @@ void newdemo_record_multi_cloak(int pnum)
     start_time();
 }
 
-void newdemo_record_multi_decloak(int pnum)
+void newdemo_v1_record_multi_decloak(int pnum)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_DECLOAK);
@@ -1274,7 +1397,7 @@ void newdemo_record_multi_decloak(int pnum)
     start_time();
 }
 
-void newdemo_record_multi_death(int pnum)
+void newdemo_v1_record_multi_death(int pnum)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_DEATH);
@@ -1282,7 +1405,7 @@ void newdemo_record_multi_death(int pnum)
     start_time();
 }
 
-void newdemo_record_multi_kill(int pnum, sbyte kill)
+void newdemo_v1_record_multi_kill(int pnum, sbyte kill)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_KILL);
@@ -1291,7 +1414,7 @@ void newdemo_record_multi_kill(int pnum, sbyte kill)
     start_time();
 }
 
-void newdemo_record_multi_connect(int pnum, int new_player, char *new_callsign)
+void newdemo_v1_record_multi_connect(int pnum, int new_player, char *new_callsign)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_CONNECT);
@@ -1306,7 +1429,7 @@ void newdemo_record_multi_connect(int pnum, int new_player, char *new_callsign)
     start_time();
 }
 
-void newdemo_record_multi_reconnect(int pnum)
+void newdemo_v1_record_multi_reconnect(int pnum)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_RECONNECT);
@@ -1314,7 +1437,7 @@ void newdemo_record_multi_reconnect(int pnum)
     start_time();
 }
 
-void newdemo_record_multi_disconnect(int pnum)
+void newdemo_v1_record_multi_disconnect(int pnum)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_DISCONNECT);
@@ -1322,7 +1445,7 @@ void newdemo_record_multi_disconnect(int pnum)
     start_time();
 }
 
-void newdemo_record_player_score(int score)
+void newdemo_v1_record_player_score(int score)
 {
     stop_time();
     nd_write_byte(ND_EVENT_PLAYER_SCORE);
@@ -1330,7 +1453,7 @@ void newdemo_record_player_score(int score)
     start_time();
 }
 
-void newdemo_record_multi_score(int pnum, int score)
+void newdemo_v1_record_multi_score(int pnum, int score)
 {
     stop_time();
     nd_write_byte(ND_EVENT_MULTI_SCORE);
@@ -1339,7 +1462,7 @@ void newdemo_record_multi_score(int pnum, int score)
     start_time();
 }
 
-void newdemo_record_primary_ammo(int new_ammo)
+void newdemo_v1_record_primary_ammo(int new_ammo)
 {
     if (nd_record_v_primary_ammo == new_ammo)
         return;
@@ -1371,7 +1494,7 @@ void newdemo_record_bomb_ammo(int bomb)
     start_time();
 }
 
-void newdemo_record_secondary_ammo(int new_ammo)
+void newdemo_v1_record_secondary_ammo(int new_ammo)
 {
     if (nd_record_v_secondary_ammo == new_ammo)
         return;
@@ -1386,7 +1509,7 @@ void newdemo_record_secondary_ammo(int new_ammo)
     start_time();
 }
 
-void newdemo_record_door_opening(int segnum, int side)
+void newdemo_v1_record_door_opening(int segnum, int side)
 {
     stop_time();
     nd_write_byte(ND_EVENT_DOOR_OPENING);
@@ -1395,7 +1518,7 @@ void newdemo_record_door_opening(int segnum, int side)
     start_time();
 }
 
-void newdemo_record_laser_level(sbyte old_level, sbyte new_level)
+void newdemo_v1_record_laser_level(sbyte old_level, sbyte new_level)
 {
     stop_time();
     nd_write_byte(ND_EVENT_LASER_LEVEL);
@@ -1405,7 +1528,7 @@ void newdemo_record_laser_level(sbyte old_level, sbyte new_level)
 }
 
 
-void newdemo_set_new_level(int level_num)
+void newdemo_v1_set_new_level(int level_num)
 {
     stop_time();
     nd_write_byte(ND_EVENT_NEW_LEVEL);
@@ -1420,19 +1543,19 @@ void newdemo_set_new_level(int level_num)
  * re-record these events. It will "simulate" those events without using functions older game
  * versions cannot handle.
  */
-void newdemo_record_oneframeevent_update(int wallupdate)
+void newdemo_v1_record_oneframeevent_update(int wallupdate)
 {
     int i = 0;
 
     if (Player_is_dead)
-        newdemo_record_letterbox();
+        newdemo_v1_record_letterbox();
     else
-        newdemo_record_restore_cockpit();
+        newdemo_v1_record_restore_cockpit();
 
     if (Rear_view)
-        newdemo_record_rearview();
+        newdemo_v1_record_rearview();
     else
-        newdemo_record_restore_rearview();
+        newdemo_v1_record_restore_rearview();
 
     // This will record tmaps for all walls and properly show doors which were opened before demo recording started.
     if (wallupdate)
@@ -1446,9 +1569,9 @@ void newdemo_record_oneframeevent_update(int wallupdate)
             side = Walls[i].sidenum;
             // actually this is kinda stupid: when playing ther same tmap will be put on front and back side of the wall ... for doors this is stupid so just record the front side which will do for doors just fine ...
             if (seg->sides[side].tmap_num != 0)
-                newdemo_record_wall_set_tmap_num1(Walls[i].segnum,side,Walls[i].segnum,side,seg->sides[side].tmap_num);
+                newdemo_v1_record_wall_set_tmap_num1(Walls[i].segnum,side,Walls[i].segnum,side,seg->sides[side].tmap_num);
             if (seg->sides[side].tmap_num2 != 0)
-                newdemo_record_wall_set_tmap_num2(Walls[i].segnum,side,Walls[i].segnum,side,seg->sides[side].tmap_num2);
+                newdemo_v1_record_wall_set_tmap_num2(Walls[i].segnum,side,Walls[i].segnum,side,seg->sides[side].tmap_num2);
         }
     }
 }
@@ -1913,7 +2036,7 @@ int newdemo_read_frame_information(int rewrite)
                     nd_write_int( loop_end );
                     break;
                 }
-                objnum = newdemo_find_object( signature );
+				objnum = newdemo_v1_find_object( signature );
                 if ( objnum > -1 && Newdemo_vcr_state == ND_STATE_PLAYBACK)  {   //  @mk, 2/22/96, John told me to.
                     digi_link_sound_to_object3( soundno, objnum, 1, max_volume, max_distance, loop_start, loop_end );
                 }
@@ -1929,7 +2052,7 @@ int newdemo_read_frame_information(int rewrite)
                     nd_write_int( signature );
                     break;
                 }
-                objnum = newdemo_find_object( signature );
+				objnum = newdemo_v1_find_object( signature );
                 if ( objnum > -1 && Newdemo_vcr_state == ND_STATE_PLAYBACK)  {   //  @mk, 2/22/96, John told me to.
                     digi_kill_sound_linked_to_object(objnum);
                 }
@@ -2753,23 +2876,23 @@ int newdemo_read_frame_information(int rewrite)
     return done;
 }
 
-void newdemo_goto_beginning()
+void newdemo_v1_goto_beginning()
 {
     //if (nd_playback_v_framecount == 0)
     //	return;
     PHYSFS_seek(infile, 0);
     Newdemo_vcr_state = ND_STATE_PLAYBACK;
     if (newdemo_read_demo_start(0))
-        newdemo_stop_playback();
+		newdemo_v1_stop_playback();
     if (newdemo_read_frame_information(0) == -1)
-        newdemo_stop_playback();
+		newdemo_v1_stop_playback();
     if (newdemo_read_frame_information(0) == -1)
-        newdemo_stop_playback();
+		newdemo_v1_stop_playback();
     Newdemo_vcr_state = ND_STATE_PAUSED;
     nd_playback_v_at_eof = 0;
 }
 
-void newdemo_goto_end(int to_rewrite)
+void newdemo_v1_goto_end(int to_rewrite)
 {
     short frame_length=0, byte_count=0, bshort=0;
     sbyte level=0, bbyte=0, laser_level=0, c=0, cloaked=0;
@@ -2784,7 +2907,7 @@ void newdemo_goto_end(int to_rewrite)
         if ((level < Last_secret_level) || (level > Last_level)) {
             nm_messagebox( NULL, 1, TXT_OK, "%s\n%s\n%s", TXT_CANT_PLAYBACK, TXT_LEVEL_CANT_LOAD, TXT_DEMO_OLD_CORRUPT );
             free_mission();
-            newdemo_stop_playback();
+			newdemo_v1_stop_playback();
             return;
         }
         if (level != Current_level_num)
@@ -2905,7 +3028,7 @@ void newdemo_back_frames(int frames)
         PHYSFS_seek(infile, PHYSFS_tell(infile) + 8 - last_frame_length);
 
         if (!nd_playback_v_at_eof && newdemo_read_frame_information(0) == -1) {
-            newdemo_stop_playback();
+			newdemo_v1_stop_playback();
             return;
         }
         if (nd_playback_v_at_eof)
@@ -2974,7 +3097,7 @@ void interpolate_frame(fix d_play, fix d_recorded)
     Newdemo_vcr_state = ND_STATE_PAUSED;
     if (newdemo_read_frame_information(0) == -1) {
         d_free(cur_objs);
-        newdemo_stop_playback();
+        newdemo_v1_stop_playback();
         return;
     }
 
@@ -3051,7 +3174,7 @@ void interpolate_frame(fix d_play, fix d_recorded)
     newdemo_back_frames(1);
     newdemo_back_frames(1);
     if (newdemo_read_frame_information(0) == -1)
-        newdemo_stop_playback();
+        newdemo_v1_stop_playback();
     Newdemo_vcr_state = ND_STATE_PLAYBACK;
 
     for (i = 0; i <= num_cur_objs; i++)
@@ -3069,7 +3192,7 @@ void interpolate_frame(fix d_play, fix d_recorded)
     }
 }
 
-void newdemo_playback_one_frame()
+void newdemo_v1_playback_one_frame()
 {
     int frames_back, i, level;
     static fix base_interpol_time = 0;
@@ -3095,7 +3218,7 @@ void newdemo_playback_one_frame()
         if (nd_playback_v_framecount == 0)
             return;
         else if ((Newdemo_vcr_state == ND_STATE_REWINDING) && (nd_playback_v_framecount < 10)) {
-            newdemo_goto_beginning();
+            newdemo_v1_goto_beginning();
             return;
         }
         if (Newdemo_vcr_state == ND_STATE_REWINDING) {
@@ -3134,7 +3257,7 @@ void newdemo_playback_one_frame()
                     if (nd_playback_v_at_eof)
                         Newdemo_vcr_state = ND_STATE_PAUSED;
                     else
-                        newdemo_stop_playback();
+                        newdemo_v1_stop_playback();
                     break;
                 }
             }
@@ -3147,12 +3270,12 @@ void newdemo_playback_one_frame()
             level = Current_level_num;
             if (newdemo_read_frame_information(0) == -1) {
                 if (!nd_playback_v_at_eof)
-                    newdemo_stop_playback();
+                    newdemo_v1_stop_playback();
             }
             if (level != Current_level_num) {
                 if (newdemo_read_frame_information(0) == -1) {
                     if (!nd_playback_v_at_eof)
-                        newdemo_stop_playback();
+                        newdemo_v1_stop_playback();
                 }
             }
             Newdemo_vcr_state = ND_STATE_PAUSED;
@@ -3208,13 +3331,13 @@ void newdemo_playback_one_frame()
                     level = Current_level_num;
                     if (newdemo_read_frame_information(0) == -1) {
                         d_free(cur_objs);
-                        newdemo_stop_playback();
+						newdemo_v1_stop_playback();
                         return;
                     }
                     if (level != Current_level_num) {
                         d_free(cur_objs);
                         if (newdemo_read_frame_information(0) == -1)
-                            newdemo_stop_playback();
+							newdemo_v1_stop_playback();
                         break;
                     }
 
@@ -3245,13 +3368,13 @@ void newdemo_playback_one_frame()
         }
         else {
             if (newdemo_read_frame_information(0) == -1) {
-                newdemo_stop_playback();
+                newdemo_v1_stop_playback();
                 return;
             }
             if (nd_playback_v_style == SKIP_PLAYBACK) {
                 while (nd_playback_total > nd_recorded_total) {
                     if (newdemo_read_frame_information(0) == -1) {
-                        newdemo_stop_playback();
+                        newdemo_v1_stop_playback();
                         return;
                     }
                 }
@@ -3264,7 +3387,7 @@ void newdemo_playback_one_frame()
 // store roughly one keyframe per rendered frame instead of a flat 20Hz.
 //
 // Recording is still time-based: each recorded frame stores the elapsed
-// GameTime64 delta (see newdemo_record_start_frame), so playback speed stays
+// GameTime64 delta (see newdemo_v1_record_start_frame), so playback speed stays
 // wall-clock accurate and identical regardless of what rate a demo was
 // recorded at. This only affects how finely the motion is sampled, i.e.
 // playback smoothness at high framerates.
@@ -3293,7 +3416,7 @@ static void newdemo_set_record_delay(void)
         nd_rec_delay = 1;
 }
 
-void newdemo_start_recording(int is_autorecord)
+void newdemo_v1_start_recording(int is_autorecord)
 {
     newdemo_set_record_delay();
 
@@ -3316,7 +3439,7 @@ void newdemo_start_recording(int is_autorecord)
         nm_messagebox(NULL, 1, TXT_OK, "Cannot open demo temp file");
     }
     else
-        newdemo_record_start_demo();
+        newdemo_v1_record_start_demo();
 }
 
 void newdemo_write_end()
@@ -3513,14 +3636,14 @@ int newdemo_prompt_filename(char* filename_buffer, unsigned int filename_buffer_
     return 1;
 }
 
-void newdemo_stop_recording(int is_manual)
+void newdemo_v1_stop_recording(int is_manual, bool show_filename_ui)
 {
     char demo_name[PATH_MAX] = "";
     int was_autorecord = Newdemo_is_autorecord;
 
     if (!nd_record_v_no_space)
     {
-        newdemo_record_oneframeevent_update(0);
+		newdemo_v1_record_oneframeevent_update(0);
         newdemo_write_end();
     }
 
@@ -3533,7 +3656,7 @@ void newdemo_stop_recording(int is_manual)
     newdemo_get_default_filename(demo_name, SDL_arraysize(demo_name));
     // If we're suppressing auto-record UI, don't ask for the name, just use the default.
     // If the player presses F5 while auto-recording, we do prompt for a name though.
-    if (is_manual || !was_autorecord || !PlayerCfg.AutoDemoHideUi)
+	if (show_filename_ui && (is_manual || !was_autorecord || !PlayerCfg.AutoDemoHideUi))
         if (!newdemo_prompt_filename(demo_name, SDL_arraysize(demo_name)))
             return;
 
@@ -3547,7 +3670,7 @@ void newdemo_stop_recording(int is_manual)
 // Estimated framerate a demo was RECORDED at.
 //
 // Demos store a time delta per recorded frame (nd_recorded_time in
-// newdemo_record_start_frame) rather than an explicit rate, so the rate is
+// newdemo_v1_record_start_frame) rather than an explicit rate, so the rate is
 // derived by averaging those deltas over the frames in the file.
 //
 // This is purely informational: playback speed is wall-clock based and does not
@@ -3718,7 +3841,7 @@ int newdemo_count_demos()
     return NumFiles;
 }
 
-void newdemo_start_playback(char * filename)
+void newdemo_v1_start_playback(char * filename)
 {
     char **find = NULL, **i;
     int rnd_demo = 0;
@@ -3804,13 +3927,13 @@ void newdemo_start_playback(char * filename)
     HUD_clear_messages();
     if (!Game_wind)
         hide_menus();
-    newdemo_playback_one_frame();       // this one loads new level
-    newdemo_playback_one_frame();       // get all of the objects to renderb game
+    newdemo_v1_playback_one_frame();       // this one loads new level
+    newdemo_v1_playback_one_frame();       // get all of the objects to renderb game
     if (!Game_wind)
         Game_wind = game_setup();							// create game environment
 }
 
-void newdemo_stop_playback()
+void newdemo_v1_stop_playback()
 {
     PHYSFS_close(infile);
     Newdemo_state = ND_STATE_NORMAL;
@@ -3832,7 +3955,7 @@ void newdemo_stop_playback()
 }
 
 
-int newdemo_swap_endian(char *filename)
+int newdemo_v1_swap_endian(char *filename)
 {
     char inpath[PATH_MAX+FILENAME_LEN] = DEMO_DIR;
     int complete = 0;
@@ -3869,7 +3992,7 @@ int newdemo_swap_endian(char *filename)
 
     while (newdemo_read_frame_information(1) == 1) {}	// rewrite all frames
 
-    newdemo_goto_end(1);	// get end of demo data
+	newdemo_v1_goto_end(1);	// get end of demo data
     newdemo_write_end();	// and write it
 
     swap_endian = 0;
@@ -3913,17 +4036,17 @@ void newdemo_strip_frames(char *outname, int bytes_to_strip)
     outfile = PHYSFSX_openWriteBuffered(outname);
     if (outfile == NULL) {
         nm_messagebox( NULL, 1, TXT_OK, "Can't open output file" );
-        newdemo_stop_playback();
+		newdemo_v1_stop_playback();
         return;
     }
     buf = d_malloc(BUF_SIZE);
     if (buf == NULL) {
         nm_messagebox( NULL, 1, TXT_OK, "Can't malloc output buffer" );
         PHYSFS_close(outfile);
-        newdemo_stop_playback();
+		newdemo_v1_stop_playback();
         return;
     }
-    newdemo_goto_end(0);
+	newdemo_v1_goto_end(0);
     trailer_start = PHYSFS_tell(infile);
     PHYSFS_seek(infile, PHYSFS_tell(infile) + 11);
     bytes_back = 0;
@@ -3955,7 +4078,7 @@ void newdemo_strip_frames(char *outname, int bytes_to_strip)
     PHYSFS_seek(outfile, PHYSFS_tell(infile) + 1);
     PHYSFS_write(outfile, &last_frame_length, 2, 1);
     PHYSFS_close(outfile);
-    newdemo_stop_playback();
+	newdemo_v1_stop_playback();
 
 }
 #endif

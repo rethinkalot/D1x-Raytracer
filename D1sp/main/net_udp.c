@@ -2802,6 +2802,10 @@ void net_udp_send_game_info(struct _sockaddr sender_addr, ubyte info_upid, ubyte
         buf[len] = Netgame.AllowShieldEffects; len++; // last, so builds without it just ignore it
         buf[len] = Netgame.AllowEnhancedTurning; len++; // after it, the same way
         buf[len] = Netgame.EnhancedTurningMax; len++;
+        buf[len] = Netgame.LimitProxDup; len++; // and these after that, the same way
+        buf[len] = Netgame.AllowParticles; len++;
+        buf[len] = Netgame.AllowCustomTextures; len++;
+        buf[len] = Netgame.ReducedGauss; len++;
 
         Assert(len <= sizeof(buf));
 
@@ -3061,6 +3065,19 @@ int net_udp_process_game_info(ubyte *data, int data_len, struct _sockaddr game_a
         if (len + 2 <= data_len) {
             Netgame.AllowEnhancedTurning = data[len]; len++;
             Netgame.EnhancedTurningMax = data[len]; len++;
+        }
+        // a host without these: no proxy limit, particles allowed, textures follow the models switch
+        Netgame.LimitProxDup = 0;
+        Netgame.AllowParticles = 1;
+        Netgame.AllowCustomTextures = Netgame.AllowCustomModelsTextures;
+        Netgame.ReducedGauss = 0;
+        if (len + 3 <= data_len) {
+            Netgame.LimitProxDup = data[len]; len++;
+            Netgame.AllowParticles = data[len]; len++;
+            Netgame.AllowCustomTextures = data[len]; len++;
+        }
+        if (len < data_len) {
+            Netgame.ReducedGauss = data[len]; len++;
         }
         if (len > data_len) {
             char err_mess[200];
@@ -3926,6 +3943,68 @@ static void net_udp_slikenet_report(const char *prefix, const char *word, int pn
     net_udp_slikenet_chat(msg);
 }
 
+// A failed link, with the culprit named. Judged from the other lanes:
+//   no lane on this PC, or no other player linked either        -> YOU (your SLikeNet, firewall or port)
+//   other players linked fine, or their SLikeNet is full         -> THEM (their firewall, port or version)
+//   the only other player                                        -> THEM: they are in the game, so the game port works
+//                                                                   and it is their SLikeNet that isn't answering
+// On this PC a full sentence; in everyone's chat (34 bytes) "<name>'s port closed to <me>", only when it is clearly their fault.
+// Returns 0 = their fault, 1 = ours, 2 = can't tell: only a clear "theirs" ever gets the player removed.
+static int net_udp_slikenet_report_failure(int pnum, const char *reason, int others_linked, int others_total)
+{
+    enum { V_THEM, V_YOU, V_UNSURE } v;
+    char msg[MAX_MESSAGE_LEN], full[150];
+    char red = (char)BM_XRGB(31, 0, 0), green = (char)BM_XRGB(0, 28, 0), gchat = (char)BM_XRGB(0, 31, 0);
+
+    if (!strcmp(reason, "no lane"))
+        v = V_YOU;
+    else if (!strcmp(reason, "full"))
+        v = V_THEM;
+    else if (others_linked > 0)
+        v = V_THEM;
+    else if (others_total > 0)
+        v = V_YOU;
+    else
+        v = V_THEM; // the only other player: they are in the game, so the game port works; their SLikeNet isn't answering
+
+    // This PC's own line, in plain words: what failed, with whom, what to check
+    {
+        const char *name = Players[pnum].callsign;
+        char cause[130];
+        unsigned my_port = 0, d1, d2, d3, d4;
+        unsigned their_port = ntohs(((struct sockaddr_in *)&Netgame.players[pnum].protocol.udp.addr)->sin_port);
+
+        slikenet_get_stats(&my_port, &d1, &d2, &d3, &d4);
+        if (!strcmp(reason, "no lane"))
+            snprintf(cause, sizeof(cause), "SLikeNet is off on this PC");
+        else if (!strcmp(reason, "full"))
+            snprintf(cause, sizeof(cause), "%s's SLikeNet has no room for another link", name);
+        else if (!strcmp(reason, "no hello"))
+            snprintf(cause, sizeof(cause), "%s connected but the game didn't sync - version mismatch?", name);
+        else if (v == V_YOU)
+            snprintf(cause, sizeof(cause), "can't reach anyone - open and forward UDP port %u (firewall and router)", my_port);
+        else if (v == V_THEM)
+            snprintf(cause, sizeof(cause), "%s's lane is not active", name);
+        else
+            snprintf(cause, sizeof(cause), "can't link with %s - check UDP port %u on both sides", name, their_port);
+        snprintf(full, sizeof(full), "SLikeNet %c%cfailed%c%c: %s", CC_COLOR, red, CC_COLOR, green, cause);
+        // This PC is linked to the host, only this other player didn't answer: say so (it clears this PC)
+        if (v == V_THEM && strcmp(reason, "full") && strcmp(reason, "no hello") && pnum != multi_who_is_master()
+            && (multi_i_am_master() || slikenet_peer_state(&Netgame.players[multi_who_is_master()].protocol.udp.addr, sizeof(struct _sockaddr)) == SLIKENET_LINK_READY))
+            snprintf(full, sizeof(full), "SLikeNet: successful link to host: %c%c%s did not answer", CC_COLOR, red, name);
+    }
+    HUD_init_message_literal(HM_MULTI, full);
+    // Everyone's chat (sender in front), only when it is clearly the other player: "jediluke: diablo did not answer".
+    // When the fault is this PC, or unclear, nobody else is told: it is not their problem and nobody is sure.
+    (void)gchat;
+    if (v == V_THEM)
+    {
+        snprintf(msg, sizeof(msg), "%s's port closed to %s", Players[pnum].callsign, Players[Player_num].callsign);
+        net_udp_slikenet_chat(msg);
+    }
+    return v == V_THEM ? 0 : v == V_YOU ? 1 : 2;
+}
+
 // Tell the player on the HUD, and everyone in chat, whether the SLikeNet lane to each other player came up, as soon as that is known.
 // A host never dials, so it has no failed attempt to go by: a lane still not up 8 s after the player appeared counts as failed.
 // A failure that later connects is followed by the success line.
@@ -3936,6 +4015,9 @@ static void net_udp_slikenet_announce(void)
     static fix64 seen[MAX_PLAYERS], lost_at[MAX_PLAYERS], down_since[MAX_PLAYERS];
     static ubyte shown[MAX_PLAYERS]; // 1 = failure or drop shown, 2 = success shown
     static ubyte chat_sent[MAX_PLAYERS]; // the success chat line went out (1 s after the HUD line)
+    static ubyte blame[MAX_PLAYERS]; // who the last failure was put on: 0 them, 1 us, 2 can't tell
+    static int warned; // the "SLikeNet could not link" box was shown this game
+    int want_warning = 0;
     fix64 now = timer_query();
     int i;
 
@@ -3946,8 +4028,19 @@ static void net_udp_slikenet_announce(void)
         memset(lost_at, 0, sizeof(lost_at));
         memset(down_since, 0, sizeof(down_since));
         memset(chat_sent, 0, sizeof(chat_sent));
+        memset(blame, 0, sizeof(blame));
+        warned = 0;
         return;
     }
+    // how the other lanes stand, for naming the culprit of a failure
+    int n_active = 0, n_ready = 0;
+    for (i = 0; i < MAX_PLAYERS; i++)
+        if (!(i == Player_num || !Players[i].connected || !Players[i].callsign[0] || (is_observer() && i != 0)))
+        {
+            n_active++;
+            if (slikenet_peer_state(&Netgame.players[i].protocol.udp.addr, sizeof(struct _sockaddr)) == SLIKENET_LINK_READY)
+                n_ready++;
+        }
     for (i = 0; i < MAX_PLAYERS; i++)
     {
         int link;
@@ -3973,7 +4066,7 @@ static void net_udp_slikenet_announce(void)
         // No plain UDP fallback: a player whose link to the host failed or dropped gets no game traffic.
         // Once that was reported and the link has been down 5 s, the host removes them for everyone.
         // An idle or paused player keeps the link, so is never removed here.
-        if (multi_i_am_master() && shown[i] == 1 && down_since[i] && now >= down_since[i] + F1_0*5)
+        if (multi_i_am_master() && shown[i] == 1 && down_since[i] && now >= down_since[i] + F1_0*5 && blame[i] == 0)
         {
             multibuf[0] = (char)MULTI_QUIT; // same message multi_send_quit() sends
             multibuf[1] = (char)i;
@@ -3988,15 +4081,7 @@ static void net_udp_slikenet_announce(void)
         }
         if (shown[i] == 2)
         {
-            // Everyone else hears about the handshake in chat at 3 s, after this PC's own line at 2 s
-            if (!chat_sent[i] && link == SLIKENET_LINK_READY && now >= seen[i] + F1_0 * 3)
-            {
-                char msg[MAX_MESSAGE_LEN];
-
-                snprintf(msg, sizeof(msg), "SLikeNet Link Success: %s", Players[i].callsign);
-                net_udp_slikenet_chat(msg);
-                chat_sent[i] = 1;
-            }
+            // (the one "Linked: ..." line for everyone is sent after this loop, once per batch of new links)
             if (link == SLIKENET_LINK_READY)
                 lost_at[i] = 0;
             else if (!lost_at[i])
@@ -4004,6 +4089,9 @@ static void net_udp_slikenet_announce(void)
             else if (now >= lost_at[i] + F1_0)
             {
                 net_udp_slikenet_report("Peer Link ", "Dropped", i, NULL);
+                blame[i] = n_ready > 0 ? 0 : 1; // others still linked: this one dropped; nobody linked: it is this PC
+                if (blame[i] == 1)
+                    want_warning = 1;
                 shown[i] = 1;
                 chat_sent[i] = 0; // a link that comes back is announced again
                 lost_at[i] = 0;
@@ -4014,18 +4102,65 @@ static void net_udp_slikenet_announce(void)
         {
             // This PC's handshake line waits until 2 s after the player appeared (after joining, for the joiner),
             // so it is not lost while the level is still coming up; the chat line for everyone follows at 3 s
-            if (now < seen[i] + F1_0 * 2)
+            if (now < seen[i] + F1_0 * 3)
                 continue;
-            HUD_init_message(HM_MULTI, "SLikeNet Peer Link Success: %s", Players[i].callsign);
-            if (!PlayerCfg.NoChatSound)
-                digi_play_sample(Sound_slikenet_msg >= 0 ? Sound_slikenet_msg : SOUND_HUD_MESSAGE, F1_0);
-            shown[i] = 2;
+            shown[i] = 2; // linked: named in the next "Linked: ..." line (chat_sent[i] stays 0 until then)
         }
         else if (!shown[i] && (link == SLIKENET_LINK_FAILED || now >= seen[i] + F1_0 * 8))
         {
-            net_udp_slikenet_report("Link ", "Failure", i,
-                slikenet_peer_reason(&Netgame.players[i].protocol.udp.addr, sizeof(struct _sockaddr)));
+            blame[i] = (ubyte)net_udp_slikenet_report_failure(i, slikenet_peer_reason(&Netgame.players[i].protocol.udp.addr, sizeof(struct _sockaddr)),
+                n_ready, n_active - 1 - n_ready);
+            if (blame[i] == 1)
+                want_warning = 1;
             shown[i] = 1;
+        }
+    }
+
+    // Nobody could link to this PC (or everyone dropped): a box, like the tracker one, so it can't be missed
+    if (want_warning && !warned)
+    {
+        unsigned my_port = 0, d1, d2, d3, d4;
+
+        warned = 1;
+        slikenet_get_stats(&my_port, &d1, &d2, &d3, &d4);
+        nm_messagebox(TXT_WARNING, 1, TXT_OK, "SLikeNet could not link to anyone!\nPossible causes:\nYour port is likely not open!\nSLikeNet is off or blocked\n\nGame port: %u", my_port);
+    }
+
+    // One line on this PC only, naming every newly linked player: "SLikeNet linked to: jediluke, rethink, verran".
+    // Links that come up within a second of each other share the line. Nothing is sent to the others for a success;
+    // a failure or drop is still shown in red here and sent to everyone's chat (net_udp_slikenet_report).
+    {
+        static fix64 batch_at;
+        int pending = 0;
+
+        for (i = 0; i < MAX_PLAYERS; i++)
+            if (shown[i] == 2 && !chat_sent[i])
+                pending++;
+        if (!pending)
+            batch_at = 0;
+        else if (!batch_at)
+            batch_at = now;
+        else if (now >= batch_at + F1_0)
+        {
+            char line[120];
+            int used = snprintf(line, sizeof(line), "SLikeNet linked to: "), names = 0;
+
+            batch_at = 0;
+            for (i = 0; i < MAX_PLAYERS; i++)
+            {
+                if (shown[i] != 2 || chat_sent[i])
+                    continue;
+                chat_sent[i] = 1; // named
+                if (used < (int)sizeof(line))
+                    used += snprintf(line + used, sizeof(line) - used, "%s%s", names ? ", " : "", Players[i].callsign);
+                names++;
+            }
+            if (names)
+            {
+                HUD_init_message_literal(HM_MULTI, line);
+                if (!PlayerCfg.NoChatSound)
+                    digi_play_sample(Sound_slikenet_msg >= 0 ? Sound_slikenet_msg : SOUND_HUD_MESSAGE, F1_0);
+            }
         }
     }
 }

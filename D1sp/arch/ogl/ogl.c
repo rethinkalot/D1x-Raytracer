@@ -60,6 +60,7 @@
 #include "vr.h"
 #include "oglprog.h"
 #include "ogl_fx.h"
+#include "newdemo.h"
 
 //change to 1 for lots of spew.
 #if 0
@@ -270,7 +271,7 @@ void ogl_smash_texture_list_internal(void){
 }
 
 int ogl_allow_png(void){
-	return GameCfg.UseCustomTextures && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures);
+	return GameCfg.UseCustomTextures && (!(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowCustomTextures);
 }
 
 void ogl_smash_png_textures(void){
@@ -1088,7 +1089,13 @@ bool g3_draw_bitmap_full(vms_vector *pos,fix width,fix height,grs_bitmap *bm,
 	{
 		// soft edges where the sprite meets a wall, glow in HDR (ogl_fx)
 		int fx_soft = ogl_fx_sprite_begin(vertex_array, 4, f2glf(width < height ? width : height));
+		// A sprite's see-through edge pixels must not write depth: they cut holes in the smoke and other
+		// sprites drawn behind them (dark rings and blotches round an explosion).
+		GLboolean dmask = GL_TRUE;
+		glGetBooleanv(GL_DEPTH_WRITEMASK, &dmask);
+		glDepthMask(GL_FALSE);
 		glDrawArrays(GL_TRIANGLE_FAN, 0, 4); // Replaced GL_QUADS
+		glDepthMask(dmask);
 		if (fx_soft)
 			ogl_fx_sprite_end();
 	}

@@ -21,12 +21,12 @@ extern "C" {
 #define OGL_PT_IMPACT 1   /* a hit, not a blast: a small spray of sparks, whatever its size */
 #define OGL_PT_QUIET  2   /* a light or monitor shot out: a few sparks only (no smoke, no shimmer) */
 /* an explosion (fireball.c): world position, its size in world units, OGL_PT_ flags */
-void ogl_particles_explosion(const float pos[3], float size, int flags);
+void ogl_particles_explosion(const float pos[3], float size, int flags, const float tint[3]); /* tint: the sparks' colour (strongest channel 1), or NULL for the usual hot orange */
 /* a ship's afterburner (fireball.c drop_afterburner_blobs): a wisp of exhaust smoke left behind
    at pos (an engine), size the blob's size in world units */
 void ogl_particles_trail(const float pos[3], float size);
 /* a missile in flight (once a frame): a thin smoke trail behind it */
-void ogl_particles_missile(int objnum, int signature, const float pos[3], float size);
+void ogl_particles_missile(int objnum, int signature, const float pos[3], float size, const float tint[3]); /* tint: the trail's colour, or NULL for grey */
 /* render_face: a lava face in view (id: segment * 6 + side; its corners in world units). Lava
    floors give off thin smoke over their surface, lava falls from their bottom edge (the pool) */
 void ogl_particles_lava_face(int id, int nv, const float *xyz);

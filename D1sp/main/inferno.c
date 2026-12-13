@@ -178,6 +178,7 @@ void print_commandline_help()
 	printf( "  -glcompat                     Don't ask for an OpenGL core profile context\n");
 	printf( "  -gldebug                      Log OpenGL errors from the driver to the console\n");
 	printf( "  -nohdr                        No HDR, tone mapping or bloom in the 3D view\n");
+	printf( "  -noblastsmoke                 No smoke from explosions (missile and afterburner trails stay)\n");
 	printf( "  -bloom <n>                    Bloom strength in percent (default: 100, 0 = off)\n");
 	printf( "  -noppl                        Dynamic lights per vertex, as before (no per-pixel lighting)\n");
 	printf( "  -nobump                       No surface relief from the wall textures\n");
@@ -352,6 +353,8 @@ int main(int argc, char *argv[])
 		// MinGW has no __try: catch crashes this way, so they're written to the gamelog (arch/win32/crashdump.c)
 		LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* exceptionPointers);
 		SetUnhandledExceptionFilter(win32_exception_handler);
+		void win32_install_abort_logger(void);
+		win32_install_abort_logger(); // abort() / C++ terminate leave a line in the gamelog too
 	}
 #endif
 
@@ -369,6 +372,9 @@ int main(int argc, char *argv[])
 		{
 			HANDLE hOut;
 			DWORD mode;
+
+			/* Not the exe's name, so window managers (PowerToys) can tell this window from the game's */
+			SetConsoleTitleA("D1x-Redux Console");
 
 			freopen("CONOUT$", "w", stdout);
 			freopen("CONOUT$", "w", stderr);

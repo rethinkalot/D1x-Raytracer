@@ -124,17 +124,18 @@ void gauss_apply(void)
 
 	if (gauss_mode())
 	{
-		// D2's Gauss (descent2.ham weapon 32) with D2's "Disable Gauss Splash" changes: no splash,
-		// 12.5 damage and a small push instead of 25 damage, splash radius 10 and mass 0.2.
+		// D2's Gauss (descent2.ham weapon 32): splash radius 10 and mass 0.2. With Reduced Gauss
+		// (D2's "Disable Gauss Splash") it is no splash and a small push instead. 12.5 damage per hit both ways.
+		int reduced = (Game_mode & GM_MULTI) ? Netgame.ReducedGauss : 1; // single player keeps the reduced form
 		w->fire_wait = fl2f(0.15);
 		w->ammo_usage = 2;
 		for (i = 0; i < NDL; i++)
 		{
-			w->strength[i] = i2f(12) + F0_5;
+			w->strength[i] = i2f(12) + F0_5; // 12.5 a hit either way (a splash weapon does its damage in the blast, up to this at the centre)
 			w->speed[i] = i2f(700);
 		}
-		w->mass = F1_0 / 20;
-		w->damage_radius = 0;
+		w->mass = reduced ? F1_0 / 20 : F1_0 / 5;
+		w->damage_radius = reduced ? 0 : i2f(10);
 		w->impact_size = fl2f(3.5);
 		w->lifetime = i2f(3);
 		if (GAUSS_DRONE_ROBOT < N_robot_types)
@@ -175,6 +176,6 @@ void gauss_apply(void)
 // D2's maybe_gauss_fireball: with no splash, a Gauss hit on a ship, reactor or debris still shows the fireball
 void gauss_fireball(object *weapon, vms_vector *pos)
 {
-	if (weapon->id == VULCAN_ID && gauss_mode() && Weapon_info[VULCAN_ID].robot_hit_vclip >= 0)
+	if (weapon->id == VULCAN_ID && gauss_mode() && !Weapon_info[VULCAN_ID].damage_radius && Weapon_info[VULCAN_ID].robot_hit_vclip >= 0)
 		object_create_explosion(weapon->segnum, pos, Weapon_info[VULCAN_ID].impact_size, Weapon_info[VULCAN_ID].robot_hit_vclip);
 }

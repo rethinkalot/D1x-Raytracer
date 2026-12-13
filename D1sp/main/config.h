@@ -76,7 +76,7 @@ int VSync;
 	int ClassicDepth;
 	int FOV; // horizontal field of view, 90-120 (Graphics menu)
 	int BorderlessWindow;
-	int GamePort; // Join Manually GAME PORT: the port games are searched on; 0 = use -udp_gameport or the default
+	int GamePort; // unused: the search port is -udp_gameport (d1x.ini); an old GamePort= line in descent.cfg is ignored
 	// Screen Resolution menu "use custom values": while on, the list shows only the ResFilterW:ResFilterH
 	// shape (0 = every shape) plus up to 2 custom resolutions (SM() modes, 0 = empty)
 	int ResCustom;

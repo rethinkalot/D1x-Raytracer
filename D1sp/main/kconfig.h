@@ -51,23 +51,30 @@ typedef struct _control_info {
 #define NUM_JOYSTICK_CONTROLS 48
 #define NUM_MOUSE_CONTROLS 29
 #define MAX_CONTROLS 50
-#define NUM_OBSERVER_CONTROLS 3
+#define NUM_OBSERVER_CONTROLS 7
 #define NUM_OBSERVER_BINDINGS_PER_ACTION 2
-#define NUM_OBSERVER_BINDING_SLOTS (NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDINGS_PER_ACTION)
+#define NUM_OBSERVER_BINDING_SLOTS (NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDINGS_PER_ACTION) /* bindings of one device, all actions */
 #define NUM_OBSERVER_BINDING_TYPES 3
+#define NUM_OBSERVER_ROW_SLOTS (NUM_OBSERVER_BINDING_TYPES * NUM_OBSERVER_BINDINGS_PER_ACTION) /* items on one menu row */
 #define NUM_VR_RECENTER_BINDINGS 2      // "Recenter VR": two bindings each for keyboard, joystick and mouse
 
 enum observer_control_action {
 	OBSERVER_CONTROL_NONE,
 	OBSERVER_CONTROL_PREVIOUS_PLAYER,
 	OBSERVER_CONTROL_NEXT_PLAYER,
-	OBSERVER_CONTROL_TOGGLE_MODE
+	OBSERVER_CONTROL_TOGGLE_MODE,
+	OBSERVER_CONTROL_DEMO_PLAY,      /* demo playback: play / pause */
+	OBSERVER_CONTROL_DEMO_FF,        /* demo playback: fast forward while held (one frame step with the modifier) */
+	OBSERVER_CONTROL_DEMO_RW,        /* demo playback: rewind while held (one frame step back with the modifier) */
+	OBSERVER_CONTROL_DEMO_MODIFIER   /* demo playback: held with FF / RW = single frames */
 };
 
 extern control_info Controls;
 extern void kconfig_read_controls(d_event *event, int automap_flag);
 extern void kconfig(int n, char *title);
 extern int kconfig_observer_action(d_event *event);
+extern int kconfig_observer_held(int action, int flight_wins); // an observer bind (keyboard or mouse button) is held down right now; flight_wins: a key that is also a flight key does not count
+extern int kconfig_key_is_flight(d_event *event); // the key is bound to a flight control
 extern int kconfig_vr_recenter_event(d_event *event);
 
 extern const ubyte DefaultKeySettingsD1X[MAX_D1X_CONTROLS];

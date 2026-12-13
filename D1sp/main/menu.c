@@ -735,7 +735,7 @@ int demo_menu_handler( listbox *lb, d_event *event, void *userdata )
 int select_demo(void)
 {
 	char **list;
-	static const char *const types[] = { DEMO_EXT, NULL };
+	static const char *const types[] = { DEMO_EXT, ".dem2", NULL };
 	int NumItems;
 
 	list = PHYSFSX_findFiles(DEMO_DIR, types);

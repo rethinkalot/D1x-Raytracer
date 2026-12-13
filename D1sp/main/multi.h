@@ -311,6 +311,7 @@ void multi_reset_object_texture(object* objp);
 void multi_send_obs_update(ubyte event, ubyte event_data);
 void multi_send_ship_status_for_frame();
 bool is_observing_player();
+void multi_observer_auto_pick(void);
 bool object_is_observer(object* obj);
 int get_observer_game_mode();
 
@@ -533,6 +534,10 @@ typedef struct netgame_info
 	ubyte AllowShieldEffects; // host: shield bubbles allowed (sent at the very end of the game info)
 	ubyte AllowEnhancedTurning; // host: Enhanced Turning allowed (sent after AllowShieldEffects)
 	ubyte EnhancedTurningMax;   // host: highest turn limit allowed, 0 = classic .. 16 = uncapped
+	ubyte LimitProxDup;         // host: Extra Secondaries (x2 and up) leave proximity packs at their original count
+	ubyte AllowParticles;       // host: Enhanced Explosions particles (smoke, sparks, heat shimmer) allowed
+	ubyte AllowCustomTextures;  // host: custom textures allowed (AllowCustomModelsTextures now covers models only)
+	ubyte ReducedGauss;         // host: Gauss with a small push and no splash damage (D2 Disable Gauss Splash); off = full Gauss with splash
 	ubyte						ReducedFlash;
 	ubyte						GaussAmmoStyle;
 	ubyte						team_color[2];

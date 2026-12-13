@@ -53,6 +53,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "collide.h"
 #include "lighting.h"
 #include "newdemo.h"
+#include "newdemo2.h"
 #include "player.h"
 #include "weapon.h"
 #include "newmenu.h"
@@ -761,6 +762,10 @@ void render_object(object *obj)
     int mld_save;
 
     if ( obj == Viewer )
+        return;
+
+    // Demo playback: the ship the camera sits in is not drawn around it
+    if (Newdemo_state == ND_STATE_PLAYBACK && obj == newdemo2_first_person_ship())
         return;
     
     // Don't draw a player if we are observing them in first person.

@@ -41,6 +41,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "vclip.h"
 #include "polyobj.h"
 #include "fireball.h"
+#include "lighting.h"
 #include "laser.h"
 #include "dxxerror.h"
 #include "ai.h"
@@ -544,7 +545,11 @@ void collide_weapon_and_wall( object * weapon, fix hitspeed, short hitseg, short
 			if ( Weapon_info[weapon->id].damage_radius )
 				explode_badass_weapon(weapon);
 			else
-				object_create_explosion( weapon->segnum, &weapon->pos, Weapon_info[weapon->id].impact_size, Weapon_info[weapon->id].wall_hit_vclip );
+			{
+				Explosion_weapon = weapon->id; // the hit takes this weapon's colour (lighting.c)
+				object_create_explosion( weapon->segnum, &weapon->pos, explosion_hit_size(weapon->id, Weapon_info[weapon->id].impact_size), Weapon_info[weapon->id].wall_hit_vclip );
+				Explosion_weapon = -1;
+			}
 		}
 	}
 
@@ -1481,7 +1486,11 @@ void collide_player_and_weapon( object * player, object * weapon, vms_vector *co
 
 	// Show local hit if it won't be received from player
 	if (!(Game_mode & GM_MULTI) || !Netgame.RemoteHitSpark || player->id == Player_num)
+	{
+		Explosion_weapon = weapon->id; // the hit takes this weapon's colour (lighting.c)
 		object_create_explosion( player->segnum, collision_point, i2f(10)/2, VCLIP_PLAYER_HIT );
+		Explosion_weapon = -1;
+	}
 
 	if ( Weapon_info[weapon->id].damage_radius ) {
 		vms_vector player2weapon;

@@ -37,9 +37,16 @@ static int event_exclusive_fullscreen(void)
 	return s && (s->flags & SDL_FULLSCREEN);
 }
 
+// The game never holds the mouse while it is not the active window (another window on top, alt-tab),
+// not even in fullscreen exclusive; it takes it again only once it has focus.
+static int event_has_focus(void)
+{
+	return (SDL_GetAppState() & SDL_APPINPUTFOCUS) != 0;
+}
+
 static void event_apply_grab(void)
 {
-	int grab = event_exclusive_fullscreen() || (focus_wanted && GameCfg.Grabinput && mouse_hooked);
+	int grab = event_has_focus() && (event_exclusive_fullscreen() || (focus_wanted && GameCfg.Grabinput && mouse_hooked));
 	SDL_WM_GrabInput(grab ? SDL_GRAB_ON : SDL_GRAB_OFF);
 }
 
@@ -49,6 +56,16 @@ void event_poll()
 	int clean_uniframe=1;
 	window *wind = window_get_front();
 	int idle = 1;
+	static int last_focus = -1;
+	int focus_now = event_has_focus();
+
+	if (focus_now != last_focus) // focus changed (even without an activate event): grab or release right away
+	{
+		last_focus = focus_now;
+		if (!focus_now)
+			mouse_hooked = 0;
+		event_apply_grab();
+	}
 	
 	// If the front window changes, exit this loop, otherwise unintended behavior can occur
 	// like pressing 'Return' really fast at 'Difficulty Level' causing multiple games to be started

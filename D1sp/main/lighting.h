@@ -64,8 +64,16 @@ typedef struct weapon_fx {
 	float core;          // x -lasercore
 	float white;         // 0-1: how far the core goes toward white
 	float vivid;         // 0 = as drawn; >0 pushes a flat-coloured bolt's colours away from white
+	float scale;         // hit explosions: size of the explosion picture, x (1 = as the game has it)
+	float on_vivid;      // with Enhanced Lighting on: this vividness instead of the one above eased by -enhshot (-1 = eased)
+	float on_core, on_white; // with Enhanced Lighting on: this core / whiteness instead (-1 = the ones above, eased by -enhshot)
 } weapon_fx;
-const weapon_fx *weapon_fx_get(const object *obj);   // NULL unless a shot or an explosion
+extern int Explosion_weapon;                          // set around a shot's hit explosion so it can take that weapon's colour (-1 = none)
+fix explosion_hit_size(int weapon_id, fix size);    // a weapon's hit explosion size, with its "_hit" scale
+void explosion_note_source(int objnum);              // called for each new explosion
+const weapon_fx *weapon_fx_get(const object *obj);
+int explosion_spark_tint(const object *obj, float tint[3]);  // a hit explosion in its weapon's colour for the sparks; 0 = the usual orange
+extern int Explosion_muzzle;                         // set around a muzzle flash: the weapon id + 1, 0 = not one   // NULL unless a shot or an explosion
 void weapon_fx_poll(void);                           // read the file again if it changed
 float object_glow_fx(object *obj, float base);      // set a shot's glow up for ogl_fx; its glow strength
 void object_glow_reset(void);

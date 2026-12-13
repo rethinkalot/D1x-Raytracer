@@ -260,7 +260,7 @@ void show_framerate()
 		{
 			if (!demo_rate)
 				demo_rate = Newdemo_recorded_fps;
-			snprintf(buf, sizeof(buf), "DEMO: %i", demo_rate);
+			snprintf(buf, sizeof(buf), "%s: %i", Newdemo_is_obs_demo ? "OBS" : "DEMO", demo_rate);
 			gr_get_string_size(buf, &sw, &sh, &aw);
 			x = SWIDTH - FSPACX(4) - sw;
 			gr_printf(x, y + LINE_SPACING, "%s", buf);

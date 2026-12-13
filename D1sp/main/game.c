@@ -1245,7 +1245,7 @@ int game_handler(window *wind, d_event *event, void *data)
 			digi_stop_digi_sounds();
 
 			if ( (Newdemo_state == ND_STATE_RECORDING) || (Newdemo_state == ND_STATE_PAUSED) )
-				newdemo_stop_recording(0);
+				newdemo_stop_recording(0, 1);
 
 #ifdef NETWORK
 			multi_leave_game();
@@ -1342,6 +1342,7 @@ void GameProcessFrame(void)
 #ifdef NETWORK
 	if (Game_mode & GM_MULTI)
 	{
+		multi_observer_auto_pick();
 		multi_do_frame();
 		if (Netgame.PlayTimeAllowed && ThisLevelTime>=i2f((Netgame.PlayTimeAllowed*5*60)))
 			multi_check_for_killgoal_winner();
@@ -1701,5 +1702,10 @@ bool can_draw_observer_cockpit()
 
 	// We can only draw a cockpit in observer mode if the relevant setting is enabled, and we're
 	// observing in first-person mode.
-	return PlayerCfg.ObsShowCockpit[get_observer_game_mode()] && is_observing_player() && !Obs_at_distance;
+	if (!PlayerCfg.ObsShowCockpit[get_observer_game_mode()])
+		return false;
+	if (is_observing_player())
+		return !Obs_at_distance;
+	// free flight in a demo: keep the cockpit / status bar (the gauges then show the empty observer slot, like a ghost)
+	return Newdemo_state == ND_STATE_PLAYBACK;
 }

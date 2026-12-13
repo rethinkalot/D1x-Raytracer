@@ -59,6 +59,7 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "morph.h"
 #include "lighting.h"
 #include "newdemo.h"
+#include "newdemo2.h"
 #include "weapon.h"
 #include "sounds.h"
 #include "args.h"
@@ -132,9 +133,7 @@ extern void dump_used_textures_all();
 
 int FinalCheats(unsigned char ch);
 
-#ifndef RELEASE
-void do_cheat_menu(void);
-#endif
+void do_cheat_menu(void); // the cheat menu: reached only with -cheatmenu in d1x.ini, single player
 
 int HandleGameKey(int key);
 int HandleSystemKey(int key);
@@ -154,6 +153,8 @@ fix64 newdemo_single_frame_time;
 
 void update_vcr_state(void)
 {
+    if (newdemo2_playing())
+        return; // dem2 demos use the pilot's own demo binds; the classic Shift/arrow VCR keys fired on flight keys
     if ((keyd_pressed[KEY_LSHIFT] || keyd_pressed[KEY_RSHIFT]) && keyd_pressed[KEY_RIGHT] && d_tick_step)
         Newdemo_vcr_state = ND_STATE_FASTFORWARD;
     else if ((keyd_pressed[KEY_LSHIFT] || keyd_pressed[KEY_RSHIFT]) && keyd_pressed[KEY_LEFT] && d_tick_step)
@@ -426,26 +427,8 @@ int HandleDemoKey(int key)
                     newdemo_stop_playback();
             }
             break;
-        case KEY_UP:
-            Newdemo_vcr_state = ND_STATE_PLAYBACK;
-            break;
-        case KEY_DOWN:
-            Newdemo_vcr_state = ND_STATE_PAUSED;
-            break;
-        case KEY_LEFT:
-            newdemo_single_frame_time = GameTime64;
-            Newdemo_vcr_state = ND_STATE_ONEFRAMEBACKWARD;
-            break;
-        case KEY_RIGHT:
-            newdemo_single_frame_time = GameTime64;
-            Newdemo_vcr_state = ND_STATE_ONEFRAMEFORWARD;
-            break;
-        case KEY_CTRLED + KEY_RIGHT:
-            newdemo_goto_end(0);
-            break;
-        case KEY_CTRLED + KEY_LEFT:
-            newdemo_goto_beginning();
-            break;
+        // Demo playback keys (play / pause, fast forward, rewind, frame modifier) are the pilot's own binds:
+        // Controls > Observer controls. No fixed keys here, so no flight key is taken.
 
         KEY_MAC(case KEY_COMMAND+KEY_P:)
         case KEY_PAUSE:
@@ -673,7 +656,7 @@ int HandleSystemKey(int key)
         KEY_MAC(case KEY_COMMAND+KEY_5:)
         case KEY_F5:
             if ( Newdemo_state == ND_STATE_RECORDING )
-                newdemo_stop_recording(1);
+                newdemo_stop_recording(1, 1);
             else if ( Newdemo_state == ND_STATE_NORMAL )
                 newdemo_start_recording(0);
             break;
@@ -831,7 +814,10 @@ static int handle_observer_control_event(d_event *event)
 {
     int action = kconfig_observer_action(event);
 
-    if (!action || !is_observer())
+    if (!action || !is_observer() || action > OBSERVER_CONTROL_TOGGLE_MODE)
+        return 0;
+    // free flight: a key that is also a flight key flies, it does not act as an observer bind
+    if (!is_observing_player() && kconfig_key_is_flight(event))
         return 0;
 
     if (action == OBSERVER_CONTROL_TOGGLE_MODE)
@@ -861,10 +847,7 @@ static int handle_observer_control_event(d_event *event)
         return 1;
     }
 
-    // Previous / Next player: only while following a player, otherwise let the key fall through
-    if (!is_observing_player())
-        return 0;
-
+    // Previous / Next player: always, also from free flight (it then picks a player to follow)
     cycle_observed_player(action == OBSERVER_CONTROL_PREVIOUS_PLAYER ? -1 : 1, 0);
     return 1;
 }
@@ -872,6 +855,13 @@ static int handle_observer_control_event(d_event *event)
 int HandleGameKey(int key)
 {
     switch (key) {
+        case KEY_DEBUGGED + KEY_C:
+            // the cheat menu (Delete+C): only with -cheatmenu in d1x.ini, and never in a netgame
+            if (GameArg.DbgCheatMenu && !(Game_mode & GM_MULTI))
+                do_cheat_menu();
+            else
+                return 0;
+            break;
         case KEY_ALTED+KEY_F7:
         KEY_MAC(case KEY_COMMAND+KEY_ALTED+KEY_7:)
             cycle_hud_mode();
@@ -913,22 +903,32 @@ int HandleGameKey(int key)
         case KEY_CTRLED + KEY_5:
         case KEY_CTRLED + KEY_6:
         case KEY_CTRLED + KEY_7:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 set_obs(key - KEY_CTRLED - KEY_1);
             break;
         case KEY_CTRLED + KEY_8:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 reset_obs();
             break;
         case KEY_CTRLED + KEY_9:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 cycle_observed_player(-1, 1);
             break;
         case KEY_CTRLED + KEY_0:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 cycle_observed_player(1, 1);
             break;
         case KEY_CTRLED + KEY_MINUS:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 if (Obs_at_distance && is_observing_player()) {
                     HUD_init_message_literal(HM_MULTI, "Observing first person.");
@@ -937,6 +937,8 @@ int HandleGameKey(int key)
                 }
             break;
         case KEY_CTRLED + KEY_EQUAL:
+            if (Newdemo_state == ND_STATE_PLAYBACK && is_observer())
+                return newdemo2_handle_observer_key(key);
             if (is_observer())
                 if (!Obs_at_distance && is_observing_player()) {
                     HUD_init_message_literal(HM_MULTI, "Observing third person.");
@@ -1401,63 +1403,61 @@ int FinalCheats(unsigned char ch)
     return 1;
 }
 
-// Internal Cheat Menu
-//#ifndef RELEASE
-//void do_cheat_menu()
-//{
-//	int mmn;
-//	newmenu_item mm[16];
-//	char score_text[21];
-//
-//	sprintf( score_text, "%d", Players[Player_num].score );
-//
-//	mm[0].type=NM_TYPE_CHECK; mm[0].value=Players[Player_num].flags & PLAYER_FLAGS_INVULNERABLE; mm[0].text="Invulnerability";
-//	mm[1].type=NM_TYPE_CHECK; mm[1].value=Players[Player_num].flags & PLAYER_FLAGS_CLOAKED; mm[1].text="Cloaked";
-//	mm[2].type=NM_TYPE_CHECK; mm[2].value=0; mm[2].text="All keys";
-//	mm[3].type=NM_TYPE_NUMBER; mm[3].value=f2i(Players[Player_num].energy); mm[3].text="% Energy"; mm[3].min_value=0; mm[3].max_value=200;
-//	mm[4].type=NM_TYPE_NUMBER; mm[4].value=f2i(Players[Player_num].shields); mm[4].text="% Shields"; mm[4].min_value=0; mm[4].max_value=200;
-//	mm[5].type=NM_TYPE_TEXT; mm[5].text = "Score:";
-//	mm[6].type=NM_TYPE_INPUT; mm[6].text_len = 10; mm[6].text = score_text;
-//	mm[7].type=NM_TYPE_RADIO; mm[7].value=(Players[Player_num].laser_level==0); mm[7].group=0; mm[7].text="Laser level 1";
-//	mm[8].type=NM_TYPE_RADIO; mm[8].value=(Players[Player_num].laser_level==1); mm[8].group=0; mm[8].text="Laser level 2";
-//	mm[9].type=NM_TYPE_RADIO; mm[9].value=(Players[Player_num].laser_level==2); mm[9].group=0; mm[9].text="Laser level 3";
-//	mm[10].type=NM_TYPE_RADIO; mm[10].value=(Players[Player_num].laser_level==3); mm[10].group=0; mm[10].text="Laser level 4";
-//	mm[11].type=NM_TYPE_NUMBER; mm[11].value=Players[Player_num].secondary_ammo[CONCUSSION_INDEX]; mm[11].text="Missiles"; mm[11].min_value=0; mm[11].max_value=200;
-//
-//	mmn = newmenu_do("Wimp Menu",NULL,12, mm, NULL, NULL );
-//
-//	if (mmn > -1 )  {
-//		if ( mm[0].value )  {
-//			Players[Player_num].flags |= PLAYER_FLAGS_INVULNERABLE;
-//			Players[Player_num].invulnerable_time = GameTime64+i2f(1000);
-//		} else
-//			Players[Player_num].flags &= ~PLAYER_FLAGS_INVULNERABLE;
-//		if ( mm[1].value )
-//		{
-//			Players[Player_num].flags |= PLAYER_FLAGS_CLOAKED;
-//			#ifdef NETWORK
-//			if (Game_mode & GM_MULTI)
-//				multi_send_cloak();
-//			#endif
-//			ai_do_cloak_stuff();
-//			Players[Player_num].cloak_time = GameTime64;
-//		}
-//		else
-//			Players[Player_num].flags &= ~PLAYER_FLAGS_CLOAKED;
-//
-//		if (mm[2].value) Players[Player_num].flags |= PLAYER_FLAGS_BLUE_KEY | PLAYER_FLAGS_RED_KEY | PLAYER_FLAGS_GOLD_KEY;
-//		Players[Player_num].energy=i2f(mm[3].value);
-//		Players[Player_num].shields=i2f(mm[4].value);
-//		Players[Player_num].score = atoi(mm[6].text);
-//		if (mm[7].value) Players[Player_num].laser_level=0;
-//		if (mm[8].value) Players[Player_num].laser_level=1;
-//		if (mm[9].value) Players[Player_num].laser_level=2;
-//		if (mm[10].value) Players[Player_num].laser_level=3;
-//		Players[Player_num].secondary_ammo[CONCUSSION_INDEX] = mm[11].value;
-//		init_gauges();
-//	}
-//}
-//#endif
+// Internal Cheat Menu (-cheatmenu, Delete+C)
+void do_cheat_menu()
+{
+	int mmn;
+	newmenu_item mm[16];
+	char score_text[21];
+
+	sprintf( score_text, "%d", Players[Player_num].score );
+
+	mm[0].type=NM_TYPE_CHECK; mm[0].value=Players[Player_num].flags & PLAYER_FLAGS_INVULNERABLE; mm[0].text="Invulnerability";
+	mm[1].type=NM_TYPE_CHECK; mm[1].value=Players[Player_num].flags & PLAYER_FLAGS_CLOAKED; mm[1].text="Cloaked";
+	mm[2].type=NM_TYPE_CHECK; mm[2].value=0; mm[2].text="All keys";
+	mm[3].type=NM_TYPE_NUMBER; mm[3].value=f2i(Players[Player_num].energy); mm[3].text="% Energy"; mm[3].min_value=0; mm[3].max_value=200;
+	mm[4].type=NM_TYPE_NUMBER; mm[4].value=f2i(Players[Player_num].shields); mm[4].text="% Shields"; mm[4].min_value=0; mm[4].max_value=200;
+	mm[5].type=NM_TYPE_TEXT; mm[5].text = "Score:";
+	mm[6].type=NM_TYPE_INPUT; mm[6].text_len = 10; mm[6].text = score_text;
+	mm[7].type=NM_TYPE_RADIO; mm[7].value=(Players[Player_num].laser_level==0); mm[7].group=0; mm[7].text="Laser level 1";
+	mm[8].type=NM_TYPE_RADIO; mm[8].value=(Players[Player_num].laser_level==1); mm[8].group=0; mm[8].text="Laser level 2";
+	mm[9].type=NM_TYPE_RADIO; mm[9].value=(Players[Player_num].laser_level==2); mm[9].group=0; mm[9].text="Laser level 3";
+	mm[10].type=NM_TYPE_RADIO; mm[10].value=(Players[Player_num].laser_level==3); mm[10].group=0; mm[10].text="Laser level 4";
+	mm[11].type=NM_TYPE_NUMBER; mm[11].value=Players[Player_num].secondary_ammo[CONCUSSION_INDEX]; mm[11].text="Missiles"; mm[11].min_value=0; mm[11].max_value=200;
+
+	mmn = newmenu_do("Wimp Menu",NULL,12, mm, NULL, NULL );
+
+	if (mmn > -1 )  {
+		if ( mm[0].value )  {
+			Players[Player_num].flags |= PLAYER_FLAGS_INVULNERABLE;
+			Players[Player_num].invulnerable_time = GameTime64+i2f(1000);
+		} else
+			Players[Player_num].flags &= ~PLAYER_FLAGS_INVULNERABLE;
+		if ( mm[1].value )
+		{
+			Players[Player_num].flags |= PLAYER_FLAGS_CLOAKED;
+			#ifdef NETWORK
+			if (Game_mode & GM_MULTI)
+				multi_send_cloak();
+			#endif
+			ai_do_cloak_stuff();
+			Players[Player_num].cloak_time = GameTime64;
+		}
+		else
+			Players[Player_num].flags &= ~PLAYER_FLAGS_CLOAKED;
+
+		if (mm[2].value) Players[Player_num].flags |= PLAYER_FLAGS_BLUE_KEY | PLAYER_FLAGS_RED_KEY | PLAYER_FLAGS_GOLD_KEY;
+		Players[Player_num].energy=i2f(mm[3].value);
+		Players[Player_num].shields=i2f(mm[4].value);
+		Players[Player_num].score = atoi(mm[6].text);
+		if (mm[7].value) Players[Player_num].laser_level=0;
+		if (mm[8].value) Players[Player_num].laser_level=1;
+		if (mm[9].value) Players[Player_num].laser_level=2;
+		if (mm[10].value) Players[Player_num].laser_level=3;
+		Players[Player_num].secondary_ammo[CONCUSSION_INDEX] = mm[11].value;
+		init_gauges();
+	}
+}
 
 
 
@@ -1517,6 +1517,8 @@ void observer_camera_update(void)
                     Real_pos.x += move.x;
                     Real_pos.y += move.y;
                     Real_pos.z += move.z;
+                    // and a little above the ship's back (4 units), like a chase cam (not straight behind its engines)
+                    vm_vec_scale_add2(&Real_pos, &Real_orient.uvec, F1_0 * 4);
 
                     // Stop the camera at the first wall behind the ship, so it stays inside the mine.
                     object *obs_obj = &Objects[Players[Current_obs_player].objnum];
@@ -1673,6 +1675,10 @@ int ReadControls(d_event *event)
         }
         else if (Newdemo_state == ND_STATE_PLAYBACK )
         {
+            if (newdemo2_handle_observer_key(key))
+                return 1;
+            if (newdemo2_handle_observer_action((newdemo2_observer_flying() && kconfig_key_is_flight(event)) ? 0 : kconfig_observer_action(event)))
+                return 1;
             if (frametime_code(key_ascii())) return 1;
             if (HandleDemoKey(key))
                 return 1;
@@ -1701,8 +1707,14 @@ int ReadControls(d_event *event)
         handle_observer_control_event(event))
         return 1;
 
+    if (event->type != EVENT_KEY_COMMAND && Newdemo_state == ND_STATE_PLAYBACK &&
+        newdemo2_handle_observer_action((newdemo2_observer_flying() && kconfig_key_is_flight(event)) ? 0 : kconfig_observer_action(event)))
+        return 1;
+
     int should_read_controls;
-    if (!Endlevel_sequence && !Player_is_dead && (Newdemo_state != ND_STATE_PLAYBACK)) {
+    if (Newdemo_state == ND_STATE_PLAYBACK && newdemo2_observer_playback_active()) {
+        should_read_controls = 1;
+    } else if (!Endlevel_sequence && !Player_is_dead && Newdemo_state != ND_STATE_PLAYBACK) {
         should_read_controls = 1;
     } else {
         should_read_controls = 0; 
@@ -1710,7 +1722,9 @@ int ReadControls(d_event *event)
 
     #ifdef NETWORK
     if((Game_mode & GM_NETWORK) && (Netgame.SpawnStyle == SPAWN_STYLE_PREVIEW) && Player_is_dead && Player_exploded) {
-        if (!Endlevel_sequence && (Newdemo_state != ND_STATE_PLAYBACK)) {
+        if (Newdemo_state == ND_STATE_PLAYBACK && newdemo2_observer_playback_active()) {
+            should_read_controls = 1; 
+        } else if (!Endlevel_sequence && (Newdemo_state != ND_STATE_PLAYBACK)) {
             should_read_controls = 1; 
         }
     }
@@ -1720,20 +1734,24 @@ int ReadControls(d_event *event)
     {
         kconfig_read_controls(event, 0);
 
-        check_rear_view();
+        if (Newdemo_state == ND_STATE_PLAYBACK && is_observer()) {
+            newdemo2_move_observer_camera(ConsoleObject);
+        } else {
+            check_rear_view();
 
-        // If automap key pressed, enable automap unless you are in network mode, control center destroyed and < 10 seconds left
-        if ( Controls.automap_count > 0 )
-        {
-            Controls.automap_count = 0;
-            if (!((Game_mode & GM_MULTI) && Control_center_destroyed && (Countdown_seconds_left < 10)))
+            // If automap key pressed, enable automap unless you are in network mode, control center destroyed and < 10 seconds left
+            if ( Controls.automap_count > 0 )
             {
-                do_automap();
-                return 1;
+                Controls.automap_count = 0;
+                if (!((Game_mode & GM_MULTI) && Control_center_destroyed && (Countdown_seconds_left < 10)))
+                {
+                    do_automap();
+                    return 1;
+                }
             }
-        }
 
-        do_weapon_n_item_stuff();
+            do_weapon_n_item_stuff();
+        }
     }
 
     return 0;

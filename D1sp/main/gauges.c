@@ -62,6 +62,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "internal.h"   // last_width / last_height
 #endif
 #include <math.h>
+#include "timer.h"
 
 //bitmap numbers for gauges
 #define GAUGE_SHIELDS			0		//0..9, in decreasing order (100%,90%...0%)
@@ -1703,6 +1704,22 @@ void draw_player_ship(int cloak_state,int x, int y)
     bm = &GameBitmaps[Gauges[GAUGE_SHIPS+color].index];
 
     cloak_fade_value = get_cloak_fade_value(cloak_state);
+
+#ifdef OGL
+    if (is_observer() && !is_observing_player())
+    {
+        // Free flight: nobody's ship. The gauge shows a white ghost of the ship that is almost always off and
+        // breathes in and out once every 10 seconds (a flat white silhouette, no textures).
+        const float ph = f2fl((fix)(timer_query() % (F1_0 * 10))) / 10.0f;
+        const float swell = sinf(3.14159265f * ph) * sinf(3.14159265f * ph);   // one slow breath every 10 seconds
+
+        gr_set_current_canvas(NULL);
+        ogl_set_bitmap_tint(1.0f, 1.0f, 1.0f, 0.03f + 0.82f * swell);
+        hud_bitblt( HUD_SCALE_X(x), HUD_SCALE_Y(y), bm);
+        ogl_set_bitmap_tint(1.0f, 1.0f, 1.0f, -1.0f);
+        return;
+    }
+#endif
 
     gr_set_current_canvas(NULL);
     hud_bitblt( HUD_SCALE_X(x), HUD_SCALE_Y(y), bm);
@@ -4070,7 +4087,16 @@ int see_object(int objnum)
     fq.p0 					= &Viewer->pos;
     fq.p1 					= &Objects[objnum].pos;
     fq.rad 					= 0;
+    // The viewer can be a camera copy outside the Objects array (observer playback); then use the
+    // object being watched, or our own, so the collision code never indexes Objects[] out of range.
     fq.thisobjnum			= Viewer - Objects;
+    if (fq.thisobjnum < 0 || fq.thisobjnum > Highest_object_index)
+    {
+        int self = (Current_obs_player >= 0 && Current_obs_player < MAX_PLAYERS) ? Players[Current_obs_player].objnum : -1;
+        if (self < 0 || self > Highest_object_index)
+            self = Players[Player_num].objnum;
+        fq.thisobjnum = (self >= 0 && self <= Highest_object_index) ? self : -1;
+    }
     fq.flags 				= FQ_TRANSWALL | FQ_CHECK_OBJS | FQ_GET_SEGLIST;
     fq.startseg				= Viewer->segnum;
     fq.ignore_obj_list	= NULL;
@@ -4249,35 +4275,7 @@ void show_HUD_names()
                         }
                     }
 
-                    /* Draw box on HUD */
-                    if (show_indi)
-                    {
-                        fix w,h;
-
-                        w = dx/4;
-                        h = dy/4;
-
-// 						if (Game_mode & GM_CAPTURE)
-// 							gr_setcolor((get_team(pnum) == TEAM_BLUE)?BM_XRGB(31,0,0):BM_XRGB(0,0,31));
-// 						else if (Game_mode & GM_HOARD)
-// 						{
-// 							if (Game_mode & GM_TEAM)
-// 								gr_setcolor((get_team(pnum) == TEAM_RED)?BM_XRGB(31,0,0):BM_XRGB(0,0,31));
-// 							else
-// 								gr_setcolor(BM_XRGB(0,31,0));
-// 						}
-// 						else if( Game_mode & GM_BOUNTY )
-                            gr_setcolor( BM_XRGB( selected_player_rgb[pnum].r, selected_player_rgb[pnum].g, selected_player_rgb[pnum].b ) );
-
-                        gr_line(x+dx-w,y-dy,x+dx,y-dy);
-                        gr_line(x+dx,y-dy,x+dx,y-dy+h);
-                        gr_line(x-dx,y-dy,x-dx+w,y-dy);
-                        gr_line(x-dx,y-dy,x-dx,y-dy+h);
-                        gr_line(x+dx-w,y+dy,x+dx,y+dy);
-                        gr_line(x+dx,y+dy,x+dx,y+dy-h);
-                        gr_line(x-dx,y+dy,x-dx+w,y+dy);
-                        gr_line(x-dx,y+dy,x-dx,y+dy-h);
-                    }
+                    /* The box that used to be drawn around the bounty target is gone: the red bubble around the ship (shieldfx.c) shows it */
                 }
             }
         }

@@ -182,12 +182,14 @@ void digi_play_sample( int soundno, fix max_volume )
 }
 
 
+static int Digi_sound_at_recorded; // set while digi_play_sound_at has recorded the sound by place
+
 void digi_play_sample_3d( int soundno, int angle, int volume, int no_dups )
 {
 
 	no_dups = 1;
 
-	if ( Newdemo_state == ND_STATE_RECORDING )		{
+	if ( Newdemo_state == ND_STATE_RECORDING && !Digi_sound_at_recorded )		{
 		if ( no_dups )
 			newdemo_record_sound_3d_once( soundno, angle, volume );
 		else
@@ -326,6 +328,18 @@ void digi_start_sound_object(int i)
 //sounds longer than this get their 3d aspects updated
 #define SOUND_3D_THRESHHOLD  (digi_sample_rate * 3 / 2)	//1.5 seconds
 
+// A one-shot sound at a place, played from where the viewer is. A demo records it by place, so watching
+// another player plays it from their point of view; older demos and v1 recordings keep the pan and volume.
+void digi_play_sound_at( int org_soundnum, short segnum, vms_vector *pos, fix max_volume, fix max_distance )
+{
+	int volume, pan;
+	if ( Newdemo_state == ND_STATE_RECORDING && newdemo_record_sound_at( org_soundnum, segnum, pos, max_volume, max_distance ) )
+		Digi_sound_at_recorded = 1;
+	digi_get_sound_loc( &Viewer->orient, &Viewer->pos, Viewer->segnum, pos, segnum, max_volume, &volume, &pan, max_distance );
+	digi_play_sample_3d( org_soundnum, pan, volume, 0 );
+	Digi_sound_at_recorded = 0;
+}
+
 int digi_link_sound_to_object3( int org_soundnum, short objnum, int forever, fix max_volume, fix  max_distance, int loop_start, int loop_end )
 {
 
@@ -348,8 +362,7 @@ int digi_link_sound_to_object3( int org_soundnum, short objnum, int forever, fix
 
 	if ( !forever ) { 		// && GameSounds[soundnum - SOUND_OFFSET].length < SOUND_3D_THRESHHOLD)	{
 		// Hack to keep sounds from building up...
-		digi_get_sound_loc( &Viewer->orient, &Viewer->pos, Viewer->segnum, &Objects[objnum].pos, Objects[objnum].segnum, max_volume,&volume, &pan, max_distance );
-		digi_play_sample_3d( org_soundnum, pan, volume, 0 );
+		digi_play_sound_at( org_soundnum, Objects[objnum].segnum, &Objects[objnum].pos, max_volume, max_distance );
 		return -1;
 	}
 
@@ -436,8 +449,7 @@ int digi_link_sound_to_pos2( int org_soundnum, short segnum, short sidenum, vms_
 
 	if ( !forever ) { 	//&& GameSounds[soundnum - SOUND_OFFSET].length < SOUND_3D_THRESHHOLD)	{
 		// Hack to keep sounds from building up...
-		digi_get_sound_loc( &Viewer->orient, &Viewer->pos, Viewer->segnum, pos, segnum, max_volume, &volume, &pan, max_distance );
-		digi_play_sample_3d( org_soundnum, pan, volume, 0 );
+		digi_play_sound_at( org_soundnum, segnum, pos, max_volume, max_distance );
 		return -1;
 	}
 

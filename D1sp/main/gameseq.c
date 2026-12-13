@@ -1261,7 +1261,7 @@ int AdvanceLevel(int secret_flag)
     if (Current_level_num == Last_level) {		//player has finished the game!
 
         if ((Newdemo_state == ND_STATE_RECORDING) || (Newdemo_state == ND_STATE_PAUSED))
-            newdemo_stop_recording(0);
+			newdemo_stop_recording(0, 1);
 
         do_end_briefing_screens(Ending_text_filename);
 

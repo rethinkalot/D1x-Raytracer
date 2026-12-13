@@ -26,6 +26,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "multi.h"
 #include "config.h"
 #include "xmodel.h"
+#include "newdemo.h"
 
 //----------------- Variables for video clips -------------------
 int 					Num_vclips = 0;
@@ -65,7 +66,7 @@ void draw_weapon_vclip(object *obj)
 	vclip_num = Weapon_info[obj->id].weapon_vclip;
 
 #ifdef OGL
-	if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Netgame.AllowCustomModelsTextures) &&
+	if (GameCfg.UseCustomModels && (!(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowCustomModelsTextures) &&
 		xmodel_exists(XM_WEAPON, obj->id)) {
 		vms_matrix orient;
 		vms_angvec angles = { 0, 0, 0 };

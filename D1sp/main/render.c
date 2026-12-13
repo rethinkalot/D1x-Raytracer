@@ -107,6 +107,8 @@ fix Render_zoom = 0x9000;					//the player's zoom factor
 #define GAME_FOV_ANARCHY_MAX 110
 int game_fov_max(void)
 {
+	if (Newdemo_state == ND_STATE_PLAYBACK)
+		return GAME_FOV_ANARCHY_MAX; // every demo is capped at 110, whatever game it came from
 	return ((Game_mode & GM_MULTI) && !(Game_mode & GM_MULTI_COOP)) ? GAME_FOV_ANARCHY_MAX : 120;
 }
 

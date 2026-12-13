@@ -51,6 +51,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "cntrlcen.h"
 #include "gameseg.h"
 #include "shieldfx.h"
+#include "lighting.h"
 #ifdef OGL
 #include "ogl_particles.h"
 #endif
@@ -77,18 +78,20 @@ object *object_create_explosion_sub(object *objp, short segnum, vms_vector * pos
 	}
 
 	obj = &Objects[objnum];
+	explosion_note_source(objnum);
 
 #ifdef OGL
 	{
 		// Enhanced Explosions: sparks, embers, smoke and heat shimmer (ogl_particles); not for
 		// the effects that only use the explosion machinery (a ship or robot appearing, a powerup
 		// vanishing)
+		// A weapon's muzzle flash makes no sparks (they read as a hit on somebody), except the Vulcan's.
 		if (vclip_type != VCLIP_PLAYER_APPEARANCE && vclip_type != VCLIP_MORPHING_ROBOT &&
-			vclip_type != VCLIP_POWERUP_DISAPPEARANCE)
+			vclip_type != VCLIP_POWERUP_DISAPPEARANCE && (!Explosion_muzzle || Explosion_muzzle - 1 == VULCAN_ID))
 		{
-			float p[3];
+			float p[3], tint[3];
 			p[0] = f2fl(position->x); p[1] = f2fl(position->y); p[2] = f2fl(position->z);
-			ogl_particles_explosion(p, f2fl(size), vclip_type == VCLIP_PLAYER_HIT ? OGL_PT_IMPACT : 0);
+			ogl_particles_explosion(p, f2fl(size), vclip_type == VCLIP_PLAYER_HIT ? OGL_PT_IMPACT : 0, explosion_spark_tint(obj, tint) ? tint : NULL);
 		}
 	}
 #endif

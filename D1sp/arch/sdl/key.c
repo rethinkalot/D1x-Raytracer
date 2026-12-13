@@ -385,6 +385,10 @@ void key_handler(SDL_KeyboardEvent *kevent)
 	// Print Screen: one screenshot per press, never repeated. On Windows the release can go
 	// missing (the Snipping Tool takes Print Screen) and the key would then repeat on and on,
 	// so a press only counts after the key has been quiet for half a second.
+	// The game ignores Print Screen altogether now: Windows' Snipping Tool takes it, and the game's
+	// own screenshot (a re-render and flip) disturbed the frame being cropped.
+	if (keycode == KEY_PRINT_SCREEN)
+		return;
 	if (keycode == KEY_PRINT_SCREEN)
 	{
 		static fix64 prscr_seen = 0;

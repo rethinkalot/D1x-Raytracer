@@ -294,25 +294,49 @@ kc_item kc_d1x[NUM_D1X_CONTROLS] = {
     { 29, 15,141,258, 26, 26,  0, 28,  0,"MEGA MISSILE", BT_MOUSE_BUTTON, 255, NULL, 0, &Controls.select_weapon_count },
 };
 
-static kc_item kc_observer_controls[NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDING_SLOTS] = {
+static kc_item kc_observer_controls[NUM_OBSERVER_CONTROLS * NUM_OBSERVER_ROW_SLOTS] = {
     {  0,  8, 68, 86, 26, -1, -1, -1, -1, "Previous player", BT_KEY, 255, NULL, 0, NULL },
     {  1,  0, 68,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
     {  2,  0, 68,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
     {  3,  0, 68,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
     {  4,  0, 68,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
     {  5,  0, 68,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
-    {  6,  8,108, 86, 26, -1, -1, -1, -1, "Next player", BT_KEY, 255, NULL, 0, NULL },
-    {  7,  0,108,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
-    {  8,  0,108,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
-    {  9,  0,108,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
-    { 10,  0,108,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
-    { 11,  0,108,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
-    { 12,  8,148, 86, 26, -1, -1, -1, -1, "Cycle camera",     BT_KEY, 255, NULL, 0, NULL },
-    { 13,  0,148,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
-    { 14,  0,148,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
-    { 15,  0,148,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
-    { 16,  0,148,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
-    { 17,  0,148,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    {  6,  8, 85, 86, 26, -1, -1, -1, -1, "Next player", BT_KEY, 255, NULL, 0, NULL },
+    {  7,  0, 85,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    {  8,  0, 85,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    {  9,  0, 85,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 10,  0, 85,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 11,  0, 85,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 12,  8,102, 86, 26, -1, -1, -1, -1, "Cycle camera", BT_KEY, 255, NULL, 0, NULL },
+    { 13,  0,102,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    { 14,  0,102,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 15,  0,102,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 16,  0,102,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 17,  0,102,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 18,  8,119, 86, 26, -1, -1, -1, -1, "Demo play / pause", BT_KEY, 255, NULL, 0, NULL },
+    { 19,  0,119,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    { 20,  0,119,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 21,  0,119,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 22,  0,119,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 23,  0,119,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 24,  8,136, 86, 26, -1, -1, -1, -1, "Demo fast forward", BT_KEY, 255, NULL, 0, NULL },
+    { 25,  0,136,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    { 26,  0,136,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 27,  0,136,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 28,  0,136,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 29,  0,136,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 30,  8,153, 86, 26, -1, -1, -1, -1, "Demo rewind", BT_KEY, 255, NULL, 0, NULL },
+    { 31,  0,153,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    { 32,  0,153,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 33,  0,153,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 34,  0,153,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 35,  0,153,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 36,  8,170, 86, 26, -1, -1, -1, -1, "Demo frame modifier", BT_KEY, 255, NULL, 0, NULL },
+    { 37,  0,170,131, 26, -1, -1, -1, -1, "", BT_KEY, 255, NULL, 0, NULL },
+    { 38,  0,170,165, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 39,  0,170,201, 26, -1, -1, -1, -1, "", BT_JOY_BUTTON, 255, NULL, 0, NULL },
+    { 40,  0,170,236, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
+    { 41,  0,170,276, 26, -1, -1, -1, -1, "", BT_MOUSE_BUTTON, 255, NULL, 0, NULL },
 };
 
 // Controls > Customize VR Controls: one action, laid out like the observer page.
@@ -555,12 +579,12 @@ void kconfig_draw(kc_menu *menu)
         gr_string( FSPACX(261), FSPACY(43), "MOUSE" );
         for (i = 0; i < rows; i++)
         {
-            int y = 68 + i * 40;
+            int y = 68 + i * 17;
             int j;
 
             for (j = 0; j < NUM_OBSERVER_BINDING_TYPES; j++)
             {
-                kc_item *first = &menu->items[i * NUM_OBSERVER_BINDING_SLOTS + j * NUM_OBSERVER_BINDINGS_PER_ACTION];
+                kc_item *first = &menu->items[i * NUM_OBSERVER_ROW_SLOTS + j * NUM_OBSERVER_BINDINGS_PER_ACTION];
                 kc_item *second = first + 1;
                 int first_x = first->x + first->w1;
                 int second_x = second->x + second->w1;
@@ -718,7 +742,7 @@ int kconfig_key_command(window *wind, d_event *event, kc_menu *menu)
                 for(i=0;i<NUM_D1X_CONTROLS;i++)
                     menu->items[i].value=DefaultKeySettingsD1X[i];
             if ( menu->items==kc_observer_controls )
-                for(i=0;i<NUM_OBSERVER_CONTROLS*NUM_OBSERVER_BINDING_SLOTS;i++)
+                for(i=0;i<NUM_OBSERVER_CONTROLS*NUM_OBSERVER_ROW_SLOTS;i++)
                     menu->items[i].value=255;
             if ( menu->items==kc_vr_controls )
                 for(i=0;i<3*NUM_VR_RECENTER_BINDINGS;i++)
@@ -935,9 +959,9 @@ int kconfig_handler(window *wind, d_event *event, kc_menu *menu)
             
         case EVENT_WINDOW_CLOSE:
             if (menu->items == kc_observer_controls)
-                for (i = 0; i < NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDING_SLOTS; i++)
-                    PlayerCfg.ObserverControlSettings[(i % NUM_OBSERVER_BINDING_SLOTS) / NUM_OBSERVER_BINDINGS_PER_ACTION]
-                        [(i / NUM_OBSERVER_BINDING_SLOTS) * NUM_OBSERVER_BINDINGS_PER_ACTION + (i % NUM_OBSERVER_BINDINGS_PER_ACTION)] = menu->items[i].value;
+                for (i = 0; i < NUM_OBSERVER_CONTROLS * NUM_OBSERVER_ROW_SLOTS; i++)
+                    PlayerCfg.ObserverControlSettings[(i % NUM_OBSERVER_ROW_SLOTS) / NUM_OBSERVER_BINDINGS_PER_ACTION]
+                        [(i / NUM_OBSERVER_ROW_SLOTS) * NUM_OBSERVER_BINDINGS_PER_ACTION + (i % NUM_OBSERVER_BINDINGS_PER_ACTION)] = menu->items[i].value;
             if (menu->items == kc_vr_controls)
                 for (i = 0; i < 3 * NUM_VR_RECENTER_BINDINGS; i++)
                     PlayerCfg.VRRecenterSettings[i / NUM_VR_RECENTER_BINDINGS][i % NUM_VR_RECENTER_BINDINGS] = kc_vr_controls[i].value;
@@ -1200,10 +1224,10 @@ void kconfig(int n, char * title)
         case 2:kconfig_sub( kc_mouse,   NUM_MOUSE_CONTROLS,    title); break;
         case 3:kconfig_sub( kc_d1x, NUM_D1X_CONTROLS, title ); break;
         case 4:
-            for (int i = 0; i < NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDING_SLOTS; i++)
-                kc_observer_controls[i].value = PlayerCfg.ObserverControlSettings[(i % NUM_OBSERVER_BINDING_SLOTS) / NUM_OBSERVER_BINDINGS_PER_ACTION]
-                    [(i / NUM_OBSERVER_BINDING_SLOTS) * NUM_OBSERVER_BINDINGS_PER_ACTION + (i % NUM_OBSERVER_BINDINGS_PER_ACTION)];
-            kconfig_sub(kc_observer_controls, NUM_OBSERVER_CONTROLS * NUM_OBSERVER_BINDING_SLOTS, title);
+            for (int i = 0; i < NUM_OBSERVER_CONTROLS * NUM_OBSERVER_ROW_SLOTS; i++)
+                kc_observer_controls[i].value = PlayerCfg.ObserverControlSettings[(i % NUM_OBSERVER_ROW_SLOTS) / NUM_OBSERVER_BINDINGS_PER_ACTION]
+                    [(i / NUM_OBSERVER_ROW_SLOTS) * NUM_OBSERVER_BINDINGS_PER_ACTION + (i % NUM_OBSERVER_BINDINGS_PER_ACTION)];
+            kconfig_sub(kc_observer_controls, NUM_OBSERVER_CONTROLS * NUM_OBSERVER_ROW_SLOTS, title);
             break;
         case 5:
             for (int i = 0; i < 3 * NUM_VR_RECENTER_BINDINGS; i++)
@@ -1214,6 +1238,57 @@ void kconfig(int n, char * title)
             Int3();
             return;
     }
+}
+
+// 1 if this key press is bound to a flight control (thrust, slide, pitch, turn, bank): while flying the free camera,
+// flight wins over an observer bind on the same key
+static int key_code_is_flight(int raw);
+
+// 1 while a bound key or mouse button of this observer action is held down (joystick buttons have no held state here)
+int kconfig_observer_held(int action, int flight_wins)
+{
+    int binding;
+
+    if (action <= OBSERVER_CONTROL_NONE || action > NUM_OBSERVER_CONTROLS)
+        return 0;
+    for (binding = 0; binding < NUM_OBSERVER_BINDINGS_PER_ACTION; binding++)
+    {
+        ubyte key = PlayerCfg.ObserverControlSettings[0][(action - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION + binding];
+        ubyte btn = PlayerCfg.ObserverControlSettings[2][(action - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION + binding];
+
+        if (key != 255 && keyd_pressed[key] && !(flight_wins && key_code_is_flight(key)))
+            return 1;
+        if (btn != 255 && (PlayerCfg.ControlType & CONTROL_USING_MOUSE) && (mouse_get_btns() & (1 << btn)))
+            return 1;
+    }
+    return 0;
+}
+
+static int is_flight_name(const char *t)
+{
+    static const char *const flight[] = { "Pitch", "Turn", "Slide", "Bank", "Accelerate", "Reverse", "Cruise" };
+    int i;
+    for (i = 0; i < (int)(sizeof(flight) / sizeof(flight[0])); i++)
+        if (!strncmp(t, flight[i], strlen(flight[i])))
+            return 1;
+    return 0;
+}
+
+static int key_code_is_flight(int raw)
+{
+    int i;
+
+    for (i = 0; i < NUM_KEY_CONTROLS; i++)
+        if (kc_keyboard[i].type == BT_KEY && kc_keyboard[i].value != 255 && kc_keyboard[i].value == raw && is_flight_name(kc_keyboard[i].text))
+            return 1;
+    return 0;
+}
+
+int kconfig_key_is_flight(d_event *event)
+{
+    if (event->type != EVENT_KEY_COMMAND)
+        return 0;
+    return key_code_is_flight(event_key_get_raw(event));
 }
 
 int kconfig_observer_action(d_event *event)

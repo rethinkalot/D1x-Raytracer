@@ -55,6 +55,7 @@ void ogl_vivid_rgb(float rgb[3], float vivid); // arch/ogl/ogl.c
 #include "physfsx.h"
 #include "strutil.h"
 #include "console.h"
+#include "newdemo.h"
 #endif
 
 int	Do_dynamic_light=1;
@@ -99,31 +100,93 @@ static void light_color_vivid(float col[3], float k)
 #define WFX_EXPLOSIONS MAX_WEAPON_TYPES   // the slot after the weapons
 #define WFX_DEFAULT    (MAX_WEAPON_TYPES + 1)
 
-static weapon_fx Weapon_fx[MAX_WEAPON_TYPES + 2];
+#define WFX_HIT_BASE   (MAX_WEAPON_TYPES + 2)   // then one slot per weapon: the look of that weapon's hit explosion
+static weapon_fx Weapon_fx[MAX_WEAPON_TYPES * 2 + 2];
+static unsigned char Weapon_fx_hit_cfg[MAX_WEAPON_TYPES]; // 1 = the cfg file has its own "<weapon>_hit" line
+int Explosion_weapon = -1;
+int Explosion_muzzle;
+static short Explosion_src[MAX_OBJECTS];                  // weapon id + 1 behind each explosion object, 0 = none
+
+static PHYSFS_sint64 Weapon_fx_mtime; // (set properly below)
+int explosion_spark_tint(const object *obj, float tint[3])
+{
+	const weapon_fx *w;
+	float mx;
+	int src = (obj - Objects >= 0 && obj - Objects < MAX_OBJECTS) ? Explosion_src[obj - Objects] - 1 : -1;
+	if (src < 0 || src >= MAX_WEAPON_TYPES)
+		return 0;
+	if (Weapon_fx_mtime == -2)
+		weapon_fx_poll();
+	w = &Weapon_fx[WFX_HIT_BASE + src];
+	if (!w->set || !w->has_color || (w->color[0] == Weapon_fx[WFX_EXPLOSIONS].color[0] && w->color[1] == Weapon_fx[WFX_EXPLOSIONS].color[1] && w->color[2] == Weapon_fx[WFX_EXPLOSIONS].color[2]))
+		return 0;
+	mx = w->color[0] > w->color[1] ? (w->color[0] > w->color[2] ? w->color[0] : w->color[2]) : (w->color[1] > w->color[2] ? w->color[1] : w->color[2]);
+	if (mx <= 0.0f)
+		return 0;
+	tint[0] = w->color[0] / mx; tint[1] = w->color[1] / mx; tint[2] = w->color[2] / mx;
+	return 1;
+}
+
+// the size of a weapon's hit explosion picture: its game size times the weapon's "_hit" scale (1 = as it is)
+fix explosion_hit_size(int weapon_id, fix size)
+{
+	if (weapon_id < 0 || weapon_id >= MAX_WEAPON_TYPES)
+		return size;
+	if (Weapon_fx_mtime == -2)
+		weapon_fx_poll();
+	if (!Weapon_fx[WFX_HIT_BASE + weapon_id].set || Weapon_fx[WFX_HIT_BASE + weapon_id].scale == 1.0f)
+		return size;
+	return fixmul(size, fl2f(Weapon_fx[WFX_HIT_BASE + weapon_id].scale));
+}
+
+void explosion_note_source(int objnum)
+{
+	if (objnum >= 0 && objnum < MAX_OBJECTS)
+		Explosion_src[objnum] = (short)(Explosion_weapon + 1);
+}
+
+// Hit explosions take the colour of the weapon that made them (RETHINK's picks); every other value
+// follows the "explosions" line. Laser 1 keeps the plain explosion. Vulcan and Gauss keep it too, with more white.
+static const struct { int id; int r, g, b; float white, light, scale; } Weapon_fx_hit_defaults[] = { // light 0 = as the "explosions" line, scale = size of the picture, percent
+	{ SPREADFIRE_ID, 70,  90, 255, 25, 110, 100 },  // blue, as it used to be
+	{ LASER_ID_L2, 210, 160, 255, 20, 0, 100 },  // light purple
+	{ LASER_ID_L3, 200, 225, 255, 20, 0, 100 },  // light white-blue
+	{ LASER_ID_L4,  90, 255, 110, 20, 0, 100 },  // green, like the light on the floor
+	{ PLASMA_ID,   100, 255, 120, 20, 0, 100 },  // green
+	{ FUSION_ID,   190, 110, 255, 20, 0, 100 },  // purple
+	{ VULCAN_ID,   127,  43,  10, 35, 0, 100 },  // the plain explosion, a little whiter
+};
+
 static int Weapon_fx_loaded;
 static PHYSFS_sint64 Weapon_fx_mtime = -2;
 static fix64 Weapon_fx_checked;
 
+// Enhanced Lighting ON: the lasers keep the look RETHINK approved while their lights-off look got brighter
+// (core, white and vividness in percent, as the on_core on_white on_vivid columns of weapon_fx.cfg)
+static const struct { int id; float core, white, vivid; } Weapon_fx_on_defaults[] = {
+	{ LASER_ID_L1, 154, 28, 0 }, { LASER_ID_L2, 154, 35, 0 }, { LASER_ID_L3, 320, 90, 70 }, { LASER_ID_L4, 154, 32, 0 },
+};
+
 static const struct { const char *name; int id; int r, g, b; float light, radius, glow, core, white, vivid; } Weapon_fx_defaults[] = {
 	// RETHINK's stock values (2026-12-03): homing light blue, explosions dark orange
 	// name                   id                         colour        light rad  glow  core white
-	{ "flare",               FLARE_ID,                     -1,   0,   0,   100,  20,    50,   25,  10 },
-	{ "laser1",              LASER_ID_L1,                  -1,   0,   0,    40,  60,    20,  120,  35 },
-	{ "laser2",              LASER_ID_L2,                  -1,   0,   0,    40,  35,    20,  100,  20 },
-	{ "laser3",              LASER_ID_L3,                  -1,   0,   0,    40,  35,    20,  100,   0, 200 }, // vivid: stock bolt washed out to white
-	{ "laser4",              LASER_ID_L4,                  -1,   0,   0,    40,  20,    20,  100,  35 },
-	{ "vulcan",              VULCAN_ID,                   255, 179,  67,   125,  80,    30,   50,  10 },
-	{ "spreadfire",          SPREADFIRE_ID,                42,  39, 255,    60,  35,    40,   60,  20 },
-	{ "plasma",              PLASMA_ID,                    -1,   0,   0,    40,  35,    15,   20,  20 },
-	{ "fusion",              FUSION_ID,                    -1,   0,   0,    40,  40,     2,    5,   5 },
-	{ "concussion",          CONCUSSION_ID,                -1,   0,   0,    60,  40,    10,  100,  35 },
-	{ "homing",              HOMING_ID,                   120, 200, 255,    60,  35,    20,   40,  35 },
-	{ "smart",               SMART_ID,                    130, 255,  12,    40,  40,    10,  100,  35 },
-	{ "smartblob",           PLAYER_SMART_HOMING_ID,       -1,   0,   0,    50,  35,    10,   20,  20 },
-	{ "mega",                MEGA_ID,                      -1,   0,   0,    20,  50,    15,  100,  35 },
-	{ "proximity",           PROXIMITY_ID,                255,  71,  76,     0,  25,    10,   30,  35 },
-	{ "explosions",          WFX_EXPLOSIONS,              127,  43,  10,    60,  70,   100,  100,  35 },
-	{ "default",             WFX_DEFAULT,                  -1,   0,   0,    50,  50,    20,   30,  35 },
+	{ "flare",               FLARE_ID,                    255, 230, 185,    100,  120,    50,   25,  30 }, // warm white (was a strong yellow), reaching wider
+	{ "laser1",              LASER_ID_L1,                  -1,   0,   0,     40,  120,    17,  275,  45,  60 }, // lights off: more core, whiter, vivid; the on values are pinned below
+	{ "laser2",              LASER_ID_L2,                  -1,   0,   0,     40,  70,    17,  275,  57,  60 },
+	{ "laser3",              LASER_ID_L3,                  -1,   0,   0,     40,  70,    17,  300,  85, 140 }, // vivid: stock flat bolt washed out to white
+	{ "laser4",              LASER_ID_L4,                  -1,   0,   0,     40,  40,    17,  275,  50,  60 },
+	{ "vulcan",              VULCAN_ID,                   255, 179,  67,    125,  160,    30,   50,  10 },
+	{ "spreadfire",          SPREADFIRE_ID,                42,  39, 255,     140,  70,    40,   60,  20 },
+	{ "plasma",              PLASMA_ID,                    -1,   0,   0,     40,  70,    15,   20,  20 },
+	{ "fusion",              FUSION_ID,                    -1,   0,   0,     40,  80,     2,    5,   5 },
+	{ "concussion",          CONCUSSION_ID,                -1,   0,   0,     60,  80,    10,  100,  60 },
+	{ "homing",              HOMING_ID,                   120, 200, 255,     60,  70,    20,   40,  60 },
+	{ "smart",               SMART_ID,                    130, 255,  12,     40,  80,    10,  100,  60 },
+	{ "smartblob",           PLAYER_SMART_HOMING_ID,       -1,   0,   0,     50,  70,    10,   20,  20 },
+	{ "mega",                MEGA_ID,                      -1,   0,   0,     20,  100,    15,  100,  35 },
+	{ "proximity",           PROXIMITY_ID,                255,  71,  76,     30,  80,    40,   30,  35 },
+	{ "explosions",          WFX_EXPLOSIONS,              127,  43,  10,     40,  170,   100,  70,  20 },
+	{ "default",             WFX_DEFAULT,                  -1,   0,   0,     50,  100,    20,   30,  35 },
 };
 #define N_WEAPON_FX_DEFAULTS ((int)(sizeof(Weapon_fx_defaults) / sizeof(Weapon_fx_defaults[0])))
 // Descent 2 weapons: the same weapon_fx.cfg works in both games, so these names are
@@ -137,6 +200,7 @@ static void weapon_fx_set_defaults(void)
 {
 	int i;
 	memset(Weapon_fx, 0, sizeof(Weapon_fx));
+	memset(Weapon_fx_hit_cfg, 0, sizeof(Weapon_fx_hit_cfg));
 	for (i = 0; i < MAX_WEAPON_TYPES + 2; i++)
 		Weapon_fx[i].set = 0;
 	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
@@ -157,6 +221,38 @@ static void weapon_fx_set_defaults(void)
 		w->core = Weapon_fx_defaults[i].core / 100.0f;
 		w->white = Weapon_fx_defaults[i].white / 100.0f;
 		w->vivid = Weapon_fx_defaults[i].vivid / 100.0f;
+		w->on_core = w->on_white = w->on_vivid = -1.0f;
+		w->scale = 1.0f;
+	}
+	for (i = 0; i < (int)(sizeof(Weapon_fx_on_defaults) / sizeof(Weapon_fx_on_defaults[0])); i++)
+	{
+		weapon_fx *w = &Weapon_fx[Weapon_fx_on_defaults[i].id];
+		w->on_core = Weapon_fx_on_defaults[i].core / 100.0f;
+		w->on_white = Weapon_fx_on_defaults[i].white / 100.0f;
+		w->on_vivid = Weapon_fx_on_defaults[i].vivid / 100.0f;
+	}
+}
+
+// the hit slots without their own cfg line: the current "explosions" look in the weapon's colour
+static void weapon_fx_build_hits(void)
+{
+	int i;
+	for (i = 0; i < (int)(sizeof(Weapon_fx_hit_defaults) / sizeof(Weapon_fx_hit_defaults[0])); i++)
+	{
+		int id = Weapon_fx_hit_defaults[i].id;
+		weapon_fx *w = &Weapon_fx[WFX_HIT_BASE + id];
+		if (Weapon_fx_hit_cfg[id])
+			continue;
+		*w = Weapon_fx[WFX_EXPLOSIONS];
+		w->set = 1;
+		w->has_color = 1;
+		w->color[0] = Weapon_fx_hit_defaults[i].r / 255.0f;
+		w->color[1] = Weapon_fx_hit_defaults[i].g / 255.0f;
+		w->color[2] = Weapon_fx_hit_defaults[i].b / 255.0f;
+		w->white = Weapon_fx_hit_defaults[i].white / 100.0f;
+		if (Weapon_fx_hit_defaults[i].light > 0.0f)
+			w->light = Weapon_fx_hit_defaults[i].light / 100.0f;
+		w->scale = Weapon_fx_hit_defaults[i].scale / 100.0f;
 	}
 }
 
@@ -165,6 +261,18 @@ static int weapon_fx_slot(const char *name)
 	int i;
 	char *end;
 	long id;
+	size_t nl = strlen(name);
+	if (nl > 4 && !d_stricmp(name + nl - 4, "_hit")) // "<weapon>_hit": that weapon's hit explosion
+	{
+		char base[64];
+		int w;
+		snprintf(base, sizeof(base), "%.*s", (int)(nl - 4), name);
+		w = weapon_fx_slot(base);
+		if (w < 0 || w >= MAX_WEAPON_TYPES)
+			return w < 0 ? w : -1;
+		Weapon_fx_hit_cfg[w] = 1;
+		return WFX_HIT_BASE + w;
+	}
 	for (i = 0; i < N_WEAPON_FX_DEFAULTS; i++)
 		if (!d_stricmp(name, Weapon_fx_defaults[i].name))
 			return Weapon_fx_defaults[i].id;
@@ -187,7 +295,10 @@ static void weapon_fx_load(void)
 	weapon_fx_set_defaults();
 	f = PHYSFSX_openReadBuffered(WEAPON_FX_CFG);
 	if (!f)
+	{
+		weapon_fx_build_hits();
 		return; // no file: the built-in values above (the game no longer writes one)
+	}
 	len = PHYSFS_fileLength(f);
 	text = len > 0 ? (char *)malloc((size_t)len + 1) : NULL;
 	if (!text || PHYSFS_read(f, text, 1, (PHYSFS_uint32)len) != len)
@@ -201,7 +312,7 @@ static void weapon_fx_load(void)
 	for (line = text; line && *line; line = next)
 	{
 		char name[64], c1[16];
-		float v[9];
+		float v[13];
 		int slot, n, pos = 0;
 		weapon_fx *w;
 		lineno++;
@@ -228,13 +339,13 @@ static void weapon_fx_load(void)
 		w = &Weapon_fx[slot];
 		if (!d_stricmp(c1, "auto"))
 		{
-			n = sscanf(line + pos, "%f %f %f %f %f %f", &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]);
+			n = sscanf(line + pos, "%f %f %f %f %f %f %f %f %f %f", &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]);
 			w->has_color = 0;
 		}
 		else
 		{
 			v[0] = (float)atof(c1);
-			n = sscanf(line + pos, "%f %f %f %f %f %f %f %f", &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) - 2;
+			n = sscanf(line + pos, "%f %f %f %f %f %f %f %f %f %f %f %f", &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]) - 2;
 			if (n < 0)
 			{
 				con_printf(CON_NORMAL, "%s line %d: expected r g b\n", WEAPON_FX_CFG, lineno);
@@ -250,8 +361,13 @@ static void weapon_fx_load(void)
 		if (n >= 4) w->core = v[6] / 100.0f;
 		if (n >= 5) w->white = v[7] / 100.0f;
 		if (n >= 6) w->vivid = v[8] / 100.0f;
+		if (n >= 7) w->on_core = v[9] / 100.0f;   // optional: core and whiteness with Enhanced Lighting on
+		if (n >= 8) w->on_white = v[10] / 100.0f;
+		if (n >= 9) w->on_vivid = v[11] / 100.0f;
+		if (n >= 10 && v[12] > 0.0f) w->scale = v[12] / 100.0f; // a "<weapon>_hit" line: the size of its explosion, percent
 	}
 	free(text);
+	weapon_fx_build_hits();
 	Weapon_fx_loaded = 1;
 }
 
@@ -284,7 +400,12 @@ const weapon_fx *weapon_fx_get(const object *obj)
 	if (Weapon_fx_mtime == -2)
 		weapon_fx_poll();
 	if (obj->type == OBJ_FIREBALL)
+	{
+		int src = (obj - Objects >= 0 && obj - Objects < MAX_OBJECTS) ? Explosion_src[obj - Objects] - 1 : -1;
+		if (src >= 0 && src < MAX_WEAPON_TYPES && Weapon_fx[WFX_HIT_BASE + src].set)
+			return &Weapon_fx[WFX_HIT_BASE + src];
 		return &Weapon_fx[WFX_EXPLOSIONS];
+	}
 	if (obj->type != OBJ_WEAPON)
 		return NULL;
 	if (obj->id < MAX_WEAPON_TYPES && Weapon_fx[obj->id].set)
@@ -320,7 +441,9 @@ void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, 
 			float lum, avg, k = 1.0f;
 			const weapon_fx *wfx = weapon_fx_get(&Objects[objnum]);
 			const int full_colour = enhanced_lighting_effects_on(); // off: the grey light with its faint tint stays as it is
-			if (full_colour && wfx && wfx->has_color)
+			// Off keeps the grey light of the original game for shots, but a blast's light is warm: its colour from
+			// weapon_fx.cfg (the dark orange), not the pale average of its picture
+			if ((full_colour || Objects[objnum].type == OBJ_FIREBALL) && wfx && wfx->has_color)
 			{
 				// its colour from weapon_fx.cfg, at the same strength
 				float sum = col[0] + col[1] + col[2], csum = wfx->color[0] + wfx->color[1] + wfx->color[2];
@@ -329,10 +452,24 @@ void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, 
 					col[0] = wfx->color[0] * sum / csum;
 					col[1] = wfx->color[1] * sum / csum;
 					col[2] = wfx->color[2] * sum / csum;
+					if (!full_colour)
+					{
+						// off: a blast's light is plain white (the red of the cfg colour taken out), same strength
+						col[0] = col[1] = col[2] = sum / 3.0f;
+					}
 				}
 			}
 			else if (full_colour)
 				light_color_vivid(col, 1.4f);
+			else if (Objects[objnum].type == OBJ_WEAPON)
+			{
+				// off: a shot's light is the plain white-ish light of the original game, not the colour of its picture
+				// (spreadfire's blue blob lit nothing: blue light on a grey floor). Nearly all the way to grey, same strength.
+				float grey = (col[0] + col[1] + col[2]) / 3.0f;
+				col[0] += (grey - col[0]) * 0.85f;
+				col[1] += (grey - col[1]) * 0.85f;
+				col[2] += (grey - col[2]) * 0.85f;
+			}
 			// about as bright to the eye as the white light it replaces: blue and red read darker
 			// than white at the same strength (up to 1.5 times)
 			avg = (col[0] + col[1] + col[2]) / 3.0f;
@@ -349,15 +486,22 @@ void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, 
 			}
 			if (wfx)
 				k *= wfx->light;
+			// off is lifted a little and on is eased back (-offlight 130, -enhlight 85): the middle between them
+			k *= (full_colour ? GameArg.GfxEnhLight : GameArg.GfxOffLight) / 100.0f;
 			col[0] *= k; col[1] *= k; col[2] *= k;
 		}
 		{
 			// shots and explosions light the walls around them, not the whole corridor (-shotradius)
 			// (per weapon from weapon_fx.cfg; -shotradius scales them, 35 = as written)
 			float radius = 0;
+			const int full_colour_light = enhanced_lighting_effects_on();
 			const weapon_fx *wfx = objnum != -1 ? weapon_fx_get(&Objects[objnum]) : NULL;
 			if (wfx)
+			{
 				radius = wfx->radius * GameArg.GfxShotRadius / 35.0f;
+				if (!full_colour_light) // off: no bloom to carry the light, so it reaches further (-offreach)
+					radius *= GameArg.GfxOffReach / 100.0f;
+			}
 			// a ship's own light (Descent 1 ships light the walls around them): per pixel it
 			// floods the walls right around the ship and hides the colour of shots and blasts,
 			// so it is dimmer (-shiplight, 40% by default) and lights only the walls nearby
@@ -365,9 +509,26 @@ void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, 
 			{
 				float k = GameArg.GfxShipLight / 100.0f;
 				col[0] *= k; col[1] *= k; col[2] *= k;
-				radius = 100.0f;
+				radius = (float)GameArg.GfxShipRadius;
 			}
-			ogl_fx_add_light_radius(type, pos, col, f2fl(obji), dir, radius);
+			// Off: the original game lit the corners of a dim light's segment and let the graphics card blend that
+			// across the floor, so even a weak light filled its cube. Per pixel it is a tight puddle, so the light's
+			// own reach (not only the cfg radius cap) is stretched by -offreach: its reach grows by that much
+			// (a dim light's reach goes with the square root of its range, hence the square).
+			float range = f2fl(obji);
+			if (!full_colour_light && objnum != -1 && (Objects[objnum].type == OBJ_WEAPON || Objects[objnum].type == OBJ_FIREBALL))
+			{
+				float reach_scale = GameArg.GfxOffReach / 100.0f;
+				if (Objects[objnum].type == OBJ_FIREBALL) // blasts: wider again (-offblast)
+				{
+					reach_scale *= GameArg.GfxOffBlast / 100.0f;
+					radius *= GameArg.GfxOffBlast / 100.0f;
+				}
+				range *= type == OGL_FX_LIGHT_DIM ? reach_scale * reach_scale : reach_scale;
+			}
+			// Off: as in the original game, a spreadfire shot lights nothing while it flies (its explosion does)
+			if (!(!full_colour_light && objnum != -1 && Objects[objnum].type == OBJ_WEAPON && Objects[objnum].id == SPREADFIRE_ID))
+				ogl_fx_add_light_radius(type, pos, col, range, dir, radius);
 		}
 	}
 #endif
@@ -482,17 +643,14 @@ void apply_light(g3s_lrgb obj_light_emission, int obj_seg, vms_vector *obj_pos, 
 // ----------------------------------------------------------------------------------------------
 void cast_muzzle_flash_light(int n_render_vertices, int *render_vertices, int *vert_segnum_list)
 {
-	fix64 current_time;
 	int i;
 	short time_since_flash;
-
-	current_time = timer_query();
 
 	for (i=0; i<MUZZLE_QUEUE_MAX; i++)
 	{
 		if (Muzzle_data[i].create_time)
 		{
-			time_since_flash = current_time - Muzzle_data[i].create_time;
+			time_since_flash = GameTime64 - Muzzle_data[i].create_time;
 			if (time_since_flash < FLASH_LEN_FIXED_SECONDS)
 			{
 				g3s_lrgb ml;
@@ -666,11 +824,24 @@ void object_glow_core(object *obj, float core[4])
 float object_glow_fx(object *obj, float base)
 {
 	const weapon_fx *wfx = weapon_fx_get(obj);
+	// Enhanced Lighting off has no bloom to help a shot show, so its core is as vivid as weapon_fx.cfg says;
+	// on, the bloom adds to it, so the core, whiteness and vividness come down by -enhshot (70% by default)
+	const float k = enhanced_lighting_effects_on() ? GameArg.GfxEnhShot / 100.0f : 1.0f;
 	object_glow_tint(obj, ogl_fx_face_tint);
 	ogl_fx_face_shot[0] = 1.0f;
-	ogl_fx_face_shot[1] = wfx ? wfx->core : 1.0f;
-	ogl_fx_face_shot[2] = wfx ? wfx->white : 0.35f;
-	ogl_flat_vivid = wfx ? wfx->vivid : 0.0f;
+	ogl_fx_face_shot[1] = (wfx ? wfx->core : 1.0f) * k;
+	ogl_fx_face_shot[2] = (wfx ? wfx->white : 0.35f) * k;
+	// a weapon's own numbers for Enhanced Lighting on (extra columns in weapon_fx.cfg) are used as written
+	if (wfx && enhanced_lighting_effects_on())
+	{
+		if (wfx->on_core >= 0.0f)
+			ogl_fx_face_shot[1] = wfx->on_core;
+		if (wfx->on_white >= 0.0f)
+			ogl_fx_face_shot[2] = wfx->on_white;
+	}
+	ogl_flat_vivid = (wfx ? wfx->vivid : 0.0f) * k;
+	if (wfx && enhanced_lighting_effects_on() && wfx->on_vivid >= 0.0f)
+		ogl_flat_vivid = wfx->on_vivid;
 	// VR eyes: energy weapons' shots glow (and so bloom) more, -vrglow (missiles and other
 	// matter weapons as on the desktop)
 	if (ogl_fx_vr_eye && obj->type == OBJ_WEAPON && !Weapon_info[obj->id].matter)
@@ -690,7 +861,7 @@ void object_glow_reset(void)
 // "Allow Colored Dynamic Lighting") also turns HDR off for everyone (ogl_fx.c)
 int ogl_fx_enhanced_allowed(void)
 {
-	return !(Game_mode & GM_MULTI) || Netgame.AllowColoredLighting;
+	return !(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowColoredLighting; // a demo has no host switches
 }
 
 int enhanced_lighting_effects_on(void)
@@ -767,7 +938,7 @@ static int grey_tint(const object *obj, int rgb[3])
 		{ VULCAN_ID, 255, 190, 90 },                                           // vulcan (and D1's Gauss): orange-yellow
 		{ SPREADFIRE_ID, 150, 170, 255 }, { HOMING_ID, 150, 170, 255 },        // spreadfire, homers: bluish
 		{ SMART_ID, 140, 255, 140 }, { PLAYER_SMART_HOMING_ID, 140, 255, 140 },// smart missile and its children: green
-		{ FLARE_ID, 255, 240, 100 },                                           // flare: yellow
+		{ FLARE_ID, 255, 235, 195 },                                           // flare: warm white
 	};
 	int i;
 	if (obj->type == OBJ_FIREBALL)
@@ -865,7 +1036,7 @@ g3s_lrgb compute_light_emission(int objnum)
 	if (!PlayerCfg.DynLightColor) // colored lights not desired so use intensity only OR no intensity (== no light == no color) at all
 		return grey_tinted(obj, lemission);
 
-	if(Game_mode & GM_MULTI && ! Netgame.AllowColoredLighting)
+	if(Game_mode & GM_MULTI && Newdemo_state != ND_STATE_PLAYBACK && ! Netgame.AllowColoredLighting)
 		return grey_tinted(obj, lemission);
 
 	switch (obj->type) // find out if given object should cast colored light and compute if so
@@ -1101,6 +1272,8 @@ g3s_lrgb compute_object_light(object *obj,vms_vector *rotated_pnt)
 	fix mlight;
 	g3s_point objpnt;
 	int objnum = obj-Objects;
+	// the observer camera is a copy outside the object list: no per-object smoothing slot for it
+	const int own = obj >= Objects && obj < Objects + MAX_OBJECTS;
 
 	if (!rotated_pnt)
 	{
@@ -1112,7 +1285,7 @@ g3s_lrgb compute_object_light(object *obj,vms_vector *rotated_pnt)
 	light.r = light.g = light.b = Segments[obj->segnum].static_light;
 
 	//Now, maybe return different value to smooth transitions
-	if (!reset_lighting_hack && object_sig[objnum] == obj->signature)
+	if (own && !reset_lighting_hack && object_sig[objnum] == obj->signature)
 	{
 		fix frame_delta;
 		g3s_lrgb delta_light;
@@ -1144,7 +1317,7 @@ g3s_lrgb compute_object_light(object *obj,vms_vector *rotated_pnt)
 		}
 
 	}
-	else //new object, initialize 
+	else if (own) //new object, initialize 
 	{
 		object_sig[objnum] = obj->signature;
 		object_light[objnum].r = light.r;

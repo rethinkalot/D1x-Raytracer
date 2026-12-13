@@ -16,7 +16,11 @@
 #include "ogl_fx.h"
 #include "ogl_particles.h"
 #include "console.h"
+#include "game.h"
+#include "args.h"
+#include "multi.h"
 #include "../../3d/globvars.h"
+#include "newdemo.h"
 
 #define PT_MAX      4096
 #define PT_HEAT_MAX 8
@@ -33,6 +37,8 @@ typedef struct
 	float alpha;           /* smoke: how thick at its thickest */
 	unsigned char kind;
 	unsigned char lava;    /* smoke off lava: lit warm from below all its life */
+	unsigned char tinted;  /* a missile's trail: glows in tint, fading to grey */
+	float tint[3];
 } pt_particle;
 
 typedef struct { float p[3], radius, age, life; } pt_heat;
@@ -54,7 +60,7 @@ extern int ogl_fx_enhanced_allowed(void);
 
 int ogl_particles_enabled(void)
 {
-	return GameCfg.EnhancedExplosions && ogl_fx_enhanced_allowed();
+	return GameCfg.EnhancedExplosions && ogl_fx_enhanced_allowed() && (!(Game_mode & GM_MULTI) || Newdemo_state == ND_STATE_PLAYBACK || Netgame.AllowParticles); // the host can switch particles off for everyone
 }
 
 static float pt_rand(void)
@@ -95,7 +101,7 @@ void ogl_particles_clear(void)
 
 int ogl_particles_quiet;
 
-void ogl_particles_explosion(const float pos[3], float size, int flags)
+void ogl_particles_explosion(const float pos[3], float size, int flags, const float tint[3])
 {
 	int i, n_sparks, n_embers, n_smoke;
 	float k;
@@ -119,7 +125,7 @@ void ogl_particles_explosion(const float pos[3], float size, int flags)
 			size = 3.5f;
 		n_sparks = 4 + (int)(size * 2);
 		n_embers = 0;
-		n_smoke = size >= 2.5f ? 1 : 0;
+		n_smoke = 0;   /* no smoke puff on a hit: it showed as a dark blotch behind the flash */
 		k = 0.6f + size * 0.15f;
 	}
 	else
@@ -157,6 +163,7 @@ void ogl_particles_explosion(const float pos[3], float size, int flags)
 		s->drag = impact ? 6.0f : 4.0f;
 		s->shade = pt_range(0.8f, 1.0f);
 		s->kind = PT_SPARK;
+		if (tint) { s->tinted = 1; s->tint[0] = tint[0]; s->tint[1] = tint[1]; s->tint[2] = tint[2]; }
 	}
 	for (i = 0; i < n_embers; i++)
 	{
@@ -173,7 +180,10 @@ void ogl_particles_explosion(const float pos[3], float size, int flags)
 		s->drag = 1.8f;
 		s->shade = pt_range(0.6f, 1.0f);
 		s->kind = PT_EMBER;
+		if (tint) { s->tinted = 1; s->tint[0] = tint[0]; s->tint[1] = tint[1]; s->tint[2] = tint[2]; }
 	}
+	if (GameArg.GfxNoBlastSmoke)
+		n_smoke = 0; /* -noblastsmoke: the blast's own smoke only; trails and lava haze are made elsewhere */
 	for (i = 0; i < n_smoke; i++)
 	{
 		pt_particle *s = pt_new();
@@ -187,9 +197,10 @@ void ogl_particles_explosion(const float pos[3], float size, int flags)
 		s->size = size < 4.0f ? size * 0.35f : size * pt_range(0.22f, 0.36f);
 		s->grow = size < 4.0f ? size * 0.3f : size * pt_range(0.1f, 0.18f);
 		s->drag = 0.9f;
-		s->shade = pt_range(0.12f, 0.24f);
-		s->alpha = size < 4.0f ? 0.35f : 0.5f;
+		s->shade = pt_range(0.28f, 0.40f);       /* lighter: dark smoke showed as black blotches behind a blast */
+		s->alpha = size < 4.0f ? 0.20f : 0.30f;
 		s->kind = PT_SMOKE;
+		if (tint) { s->tinted = 2; s->tint[0] = tint[0]; s->tint[1] = tint[1]; s->tint[2] = tint[2]; }  /* the blast's light on it takes the weapon's colour, not orange */
 	}
 }
 
@@ -263,8 +274,10 @@ void ogl_particles_trail(const float pos[3], float size)
 static float pt_mis_last[PT_MISSILE_OBJS][3];
 static double pt_mis_when[PT_MISSILE_OBJS];
 static int pt_mis_sig[PT_MISSILE_OBJS];
+static float pt_mis_tint[PT_MISSILE_OBJS][3];
+static unsigned char pt_mis_tinted[PT_MISSILE_OBJS];
 
-static void pt_missile_puff(const float pos[3], float size, float young)
+static void pt_missile_puff(const float pos[3], float size, float young, const float *tint)
 {
 	pt_particle *s = pt_new();
 	float d[3], sp = pt_range(0.2f, 0.8f);
@@ -273,17 +286,23 @@ static void pt_missile_puff(const float pos[3], float size, float young)
 	pt_dir(d);
 	memcpy(s->p, pos, sizeof(s->p));
 	s->v[0] = d[0] * sp; s->v[1] = d[1] * sp; s->v[2] = d[2] * sp;
-	s->life = pt_range(0.8f, 1.3f);
+	s->life = pt_range(0.27f, 0.43f);     /* a short trail */
 	s->age = young * 0.05f;               /* the ones filled in behind are a moment older */
-	s->size = size * pt_range(0.4f, 0.55f);
-	s->grow = size * pt_range(1.0f, 1.4f);
+	s->size = size * pt_range(0.3f, 0.4f);   /* thin, not plumy */
+	s->grow = size * pt_range(0.45f, 0.7f);
 	s->drag = 2.0f;
 	s->shade = pt_range(0.38f, 0.5f);     /* pale exhaust */
 	s->alpha = 0.24f;
 	s->kind = PT_SMOKE;
+	if (tint)
+	{
+		s->tinted = 1;
+		s->tint[0] = tint[0]; s->tint[1] = tint[1]; s->tint[2] = tint[2];
+		s->alpha = 0.34f;                /* a coloured trail reads thicker than grey */
+	}
 }
 
-void ogl_particles_missile(int objnum, int signature, const float pos[3], float size)
+void ogl_particles_missile(int objnum, int signature, const float pos[3], float size, const float tint[3])
 {
 	int i, n;
 	if (!ogl_particles_enabled() || objnum < 0 || objnum >= PT_MISSILE_OBJS)
@@ -308,10 +327,13 @@ void ogl_particles_missile(int objnum, int signature, const float pos[3], float 
 			{
 				float t = (float)i / n, m[3];
 				m[0] = q[0] + dx * t; m[1] = q[1] + dy * t; m[2] = q[2] + dz * t;
-				pt_missile_puff(m, size, 1.0f - t);
+				pt_missile_puff(m, size, 1.0f - t, pt_mis_tinted[objnum] ? pt_mis_tint[objnum] : NULL);
 			}
 	}
 	memcpy(pt_mis_last[objnum], pos, sizeof(pt_mis_last[objnum]));
+	pt_mis_tinted[objnum] = tint != NULL;
+	if (tint)
+		memcpy(pt_mis_tint[objnum], tint, sizeof(pt_mis_tint[objnum]));
 	pt_mis_when[objnum] = pt_now;
 	pt_mis_sig[objnum] = signature;
 }
@@ -732,6 +754,24 @@ void ogl_particles_draw(void)
 		col[0] = s->shade + warm * 0.9f;
 		col[1] = s->shade + warm * 0.45f;
 		col[2] = s->shade + warm * 0.15f;
+		if (s->tinted == 2)
+		{
+			/* a coloured blast's smoke: lit in the weapon's colour at first, then grey */
+			col[0] = s->shade + warm * s->tint[0] * 0.9f;
+			col[1] = s->shade + warm * s->tint[1] * 0.9f;
+			col[2] = s->shade + warm * s->tint[2] * 0.9f;
+		}
+		else if (s->tinted)
+		{
+			/* a missile's own colour at the head of its trail, cooling to pale grey behind */
+			float k = 1.0f - t, g = 0.4f * (1.0f - k); /* no grey at the head: a crisp colour */
+			col[0] = s->tint[0] * k + g;
+			col[1] = s->tint[1] * k + g;
+			col[2] = s->tint[2] * k + g;
+			if (col[0] > 1.0f) col[0] = 1.0f;
+			if (col[1] > 1.0f) col[1] = 1.0f;
+			if (col[2] > 1.0f) col[2] = 1.0f;
+		}
 		col[3] = a;
 		v = pt_quad(v, (const float (*)[3])q, col, 1.0f);
 	}
@@ -785,6 +825,13 @@ void ogl_particles_draw(void)
 		col[0] = 1.3f * (0.35f + 0.65f * heat) * (1.0f - t * 0.5f);
 		col[1] = 1.3f * heat * heat * 0.85f;
 		col[2] = 1.3f * heat * heat * heat * 0.6f;
+		if (s->tinted)
+		{
+			/* the weapon's colour: white-hot at first, then its own colour, then dim */
+			float hh = heat * heat, fade = 1.0f - t * 0.5f, c;
+			for (c = 0; c < 3; c++)
+				col[(int)c] = 1.3f * (s->tint[(int)c] * (0.35f + 0.65f * heat) + (1.0f - s->tint[(int)c]) * hh * 0.5f) * fade;
+		}
 		if (s->kind == PT_EMBER)
 		{
 			col[0] *= 0.6f; col[1] *= 0.5f; col[2] *= 0.4f;

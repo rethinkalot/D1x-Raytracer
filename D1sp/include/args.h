@@ -95,6 +95,7 @@ typedef struct Arg
 	int DbgGlGetTexLevelParamOk;
 	int DbgGlCompat;
 	int DbgGlDebug;
+	int DbgCheatMenu; // -cheatmenu: Delete+C opens the cheat menu in single player (testing); never in a netgame
 	int GfxNoHdr;
 	int GfxNoPpl;
 	int GfxBloom;
@@ -104,9 +105,17 @@ typedef struct Arg
 	int GfxGrade;
 	int GfxSpec;
 	int GfxNoSoft;
+	int GfxSoftFade; // -softfade <n>: sprites fade out within n/10 units of a wall (0 = no fade, the default)
 	int GfxShotLight;
 	int GfxLampGlow;
 	int GfxLaserCore;
+	int GfxOffBlast; // -offblast <pct>: with Enhanced Lighting off, blasts (explosions) reach this much further on top of -offreach
+	int GfxOffReach; // -offreach <pct>: with Enhanced Lighting off, the radius of shots and blasts in weapon_fx.cfg is this much of itself (100 = as written)
+	int GfxNoBlastSmoke; // -noblastsmoke: no smoke from explosions (missile trails, afterburner trails and lava haze stay)
+	int GfxBountyGlow; // -bountyglow <pct>: strength of the red bubble around the bounty target (always on in bounty mode)
+	int GfxShipRadius; // -shipradius <units>: how far a ship's own light reaches (100 = as before; a cube is 20)
+	int GfxOffLight, GfxEnhLight; // -offlight / -enhlight <pct>: the light of shots and blasts with Enhanced Lighting off / on
+	int GfxEnhShot; // -enhshot <pct>: the cores of shots (core, white, vivid) with Enhanced Lighting on; off keeps them as weapon_fx.cfg says
 	int GfxVRLights;         // -vrlights: most moving lights per VR eye
 	int GfxVRGlow;           // -vrglow: energy weapons' glow in VR, percent
 	int GfxHeadlight;

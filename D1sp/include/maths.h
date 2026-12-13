@@ -12,6 +12,8 @@
 
 void d_srand (unsigned int seed);
 int d_rand ();			// Random number function which returns in the range 0-0x7FFF
+unsigned int d_rand_get_state(void);
+void d_rand_set_state(unsigned int state);
 
 
 //=============================== FIXED POINT ===============================

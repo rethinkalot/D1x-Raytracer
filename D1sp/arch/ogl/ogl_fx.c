@@ -57,6 +57,7 @@ static GLint fx_sprite_prev_prog;
 static GLuint fx_bloom_tex[FX_BLOOM_LEVELS], fx_bloom_fbo[FX_BLOOM_LEVELS];
 static int fx_bloom_w[FX_BLOOM_LEVELS], fx_bloom_h[FX_BLOOM_LEVELS], fx_bloom_n;
 static int fx_w, fx_h, fx_samples;
+static int fx_soft_fresh; /* the view began: the depth under the sprites is copied at the first sprite (-softfade) */
 static GLint fx_fmt;               /* the colour targets' format: GL_RGBA16F, or GL_R11F_G11F_B10F for VR eyes */
 static int fx_env_taken;           /* fx_env_tex holds a copy taken this frame (see ogl_fx_cockpit_env) */
 int ogl_fx_vr_eye;
@@ -435,13 +436,16 @@ static int fx_ready(void)
 	fx_set_samplers(fx_soft_prog, "gx_Tex0", "soft_depth");
 	glUseProgram(prev);
 	ogl_gx_texture_changed = fx_texture_changed;
-	con_printf(CON_NORMAL, "OpenGL effects: HDR %s, bloom %d%%, per-pixel lighting %s, bump maps %s, FXAA %s, linear light %s, grade %d%%, specular %d%%, soft sprites %s, anisotropic filtering %s\n",
-		GameArg.GfxNoHdr || !GameCfg.Hdr ? "off" : "on", GameArg.GfxNoHdr || !GameCfg.Hdr ? 0 : GameArg.GfxBloom, GameArg.GfxNoPpl ? "off" : "on",
-		GameArg.GfxNoPpl || GameArg.GfxNoBump ? "off" : "on",
-		GameArg.GfxNoHdr || GameArg.GfxNoFxaa ? "off" : "on (when multisampling is off)",
-		GameArg.GfxNoPpl || GameArg.GfxNoLinear ? "off" : "on", GameArg.GfxNoHdr ? 0 : GameArg.GfxGrade,
-		GameArg.GfxNoPpl ? 0 : GameArg.GfxSpec, GameArg.GfxNoHdr || GameArg.GfxNoSoft ? "off" : "on",
-		ogl_maxanisotropy <= 1.0f ? "not supported" : GameCfg.TexFilt >= 3 ? "on" : "off (Options > Graphics > Texture Filtering: Anisotropic)");
+	/* Enhanced Lighting off (or -nohdr): only the plain per-pixel light stays, so the extras read off here */
+	{
+	const int fx_off = GameArg.GfxNoHdr || !GameCfg.Hdr;
+	con_printf(CON_NORMAL, "OpenGL effects: HDR %s, bloom %d%%, per-pixel lighting %s, bump maps %s, FXAA %s, linear light %s, grade %d%%, specular %d%%, soft sprites %s\n",
+		fx_off ? "off" : "on", fx_off ? 0 : GameArg.GfxBloom, GameArg.GfxNoPpl ? "off" : "on",
+		fx_off || GameArg.GfxNoPpl || GameArg.GfxNoBump ? "off" : "on",
+		fx_off || GameArg.GfxNoFxaa ? "off" : "on (when multisampling is off)",
+		GameArg.GfxNoPpl || GameArg.GfxNoLinear ? "off" : "on", fx_off ? 0 : GameArg.GfxGrade,
+		fx_off || GameArg.GfxNoPpl ? 0 : GameArg.GfxSpec, fx_off || GameArg.GfxNoSoft ? "off" : "on");
+	}
 	return 1;
 }
 
@@ -534,9 +538,9 @@ static void fx_upload(GLuint p)
 	glUniform1f(glGetUniformLocation(p, "fx_area"), GameArg.GfxAreaLight / 100.0f);
 	glUniform1f(glGetUniformLocation(p, "fx_core"), 4.0f * GameArg.GfxLaserCore / 100.0f);
 	glUniform1f(glGetUniformLocation(p, "fx_hl"), GameArg.GfxHeadlight / 100.0f);
-	glUniform1i(glGetUniformLocation(p, "fx_linear"), !GameArg.GfxNoLinear);
+	glUniform1i(glGetUniformLocation(p, "fx_linear"), !GameArg.GfxNoLinear && fx_hdr_on); /* off: the light adds up as the game does, not squared down */
 	glUniform1i(glGetUniformLocation(p, "fx_bump"), OGL_FX_BUMP_UNIT);
-	glUniform1f(glGetUniformLocation(p, "fx_spec"), fx_ppl_on ? GameArg.GfxSpec / 100.0f : 0.0f);
+	glUniform1f(glGetUniformLocation(p, "fx_spec"), fx_ppl_on && fx_hdr_on ? GameArg.GfxSpec / 100.0f : 0.0f);
 }
 
 static void fx_upload_all(void)
@@ -705,7 +709,7 @@ void ogl_fx_face_detail(unsigned texture)
 	GLuint bump;
 
 	fx_face_bump = 0;
-	if (!texture || fx_depth <= 0 || !fx_ppl_on || GameArg.GfxNoBump || !ogl_fx_face_lit)
+	if (!texture || fx_depth <= 0 || !fx_ppl_on || !fx_hdr_on || GameArg.GfxNoBump || !ogl_fx_face_lit)
 		return;
 	s = fx_bump_slot(texture, 0);
 	if (s != FX_BUMP_SLOTS)
@@ -1057,6 +1061,7 @@ void ogl_fx_scene_begin(void)
 	fx_hdr_on = !GameArg.GfxNoHdr && GameCfg.Hdr && ogl_fx_enhanced_allowed();
 	fx_nheat = 0;
 	fx_heat_mvp_ok = 0;
+	fx_soft_fresh = 1;
 	fx_compute_view();
 
 	if (fx_hdr_on)
@@ -1187,10 +1192,22 @@ int ogl_fx_sprite_begin(const float *v, int n, float size)
 	if (vp[2] <= 0 || vp[3] <= 0)
 		return 0;
 
-	/* No fading where the sprite meets a wall any more (and so no copy of the depth under
-	   it): Descent puts a shot's impact splash, and a missile's explosion, right on the wall
-	   it hit, so the fade all but erased them (shots looked as if they went through the
-	   wall). The shader is still used for the sprites' glow in HDR. */
+	/* No wall fade by default: Descent puts a shot's impact splash, and a missile's explosion, right on the
+	   wall it hit, so a long fade all but erased them (shots looked as if they went through the wall). With
+	   -softfade <n> they fade over only n/10 units next to a wall; the depth is copied once per view, at the
+	   first sprite. The shader is used for the sprites' glow in HDR either way. */
+	if (GameArg.GfxSoftFade > 0 && fx_soft_fresh && fx_w > 0 && fx_h > 0)
+	{
+		GLint rd = 0, dr = 0;
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rd);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dr);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_soft_fbo);
+		glBlitFramebuffer(0, 0, fx_w, fx_h, 0, 0, fx_w, fx_h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, rd);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dr);
+		fx_soft_fresh = 0;
+	}
 
 	glGetIntegerv(GL_BLEND_SRC_RGB, &src);
 	glGetIntegerv(GL_BLEND_DST_RGB, &dst);
@@ -1198,7 +1215,7 @@ int ogl_fx_sprite_begin(const float *v, int n, float size)
 	glUseProgram(fx_soft_prog);
 	glUniformMatrix4fv(glGetUniformLocation(fx_soft_prog, "soft_iproj"), 1, GL_FALSE, iproj);
 	glUniform4f(glGetUniformLocation(fx_soft_prog, "soft_vp"), (float)vp[0], (float)vp[1], (float)vp[2], (float)vp[3]);
-	glUniform1f(glGetUniformLocation(fx_soft_prog, "soft_fade"), 0.0f); /* no fade (see above) */
+	glUniform1f(glGetUniformLocation(fx_soft_prog, "soft_fade"), GameArg.GfxSoftFade > 0 && !fx_soft_fresh ? GameArg.GfxSoftFade / 10.0f : 0.0f);
 	glUniform1f(glGetUniformLocation(fx_soft_prog, "soft_emissive"), ogl_fx_face_emissive);
 	glUniform3fv(glGetUniformLocation(fx_soft_prog, "soft_tint"), 1, ogl_fx_face_tint);
 	glUniform3fv(glGetUniformLocation(fx_soft_prog, "soft_shot"), 1, ogl_fx_face_shot);

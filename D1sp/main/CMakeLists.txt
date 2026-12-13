@@ -45,6 +45,9 @@ add_executable (d1x-redux
     multi.c
     multibot.c
     newdemo.c
+    newdemo2.c
+    nd2_state.c
+    newdemo_dispatch.c
     newmenu.c
     object.c
     paging.c
@@ -185,6 +188,7 @@ if(PNG)
     endif()
 endif()
 target_link_libraries(d1x-redux PRIVATE 2d 3d arch_sdl iff maths mem misc texmap)
+target_link_libraries(d1x-redux PRIVATE -l:libzstd.a) # newdemo2.c (.dem2 demos) uses zstd; static so no extra DLL
 if(TARGET slikenet_modern)
     target_link_libraries(d1x-redux PRIVATE
         "$<LINK_LIBRARY:WHOLE_ARCHIVE,slikenet_modern>"

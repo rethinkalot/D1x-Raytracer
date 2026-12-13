@@ -47,6 +47,7 @@ extern int digi_link_sound_to_object2( int soundnum, short objnum, int forever, 
 extern int digi_link_sound_to_pos2( int soundnum, short segnum, short sidenum, vms_vector * pos, int forever, fix max_volume, fix max_distance );
 
 extern void digi_play_sample_3d( int soundno, int angle, int volume, int no_dups ); // Volume from 0-0x7fff
+extern void digi_play_sound_at( int org_soundnum, short segnum, vms_vector *pos, fix max_volume, fix max_distance ); // a one-shot sound at a place, heard from the viewer
 
 extern void digi_init_sounds();
 extern void digi_sync_sounds();

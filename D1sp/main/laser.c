@@ -39,6 +39,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "robot.h"
 #include "weapon.h"
 #include "gauss.h"
+#include "lighting.h"
 #include "timer.h"
 #include "player.h"
 #include "sounds.h"
@@ -184,7 +185,7 @@ int laser_are_related( int o1, int o2 )
 
 void do_muzzle_stuff(int segnum, vms_vector *pos)
 {
-	Muzzle_data[Muzzle_queue_index].create_time = timer_query();
+	Muzzle_data[Muzzle_queue_index].create_time = GameTime64;
 	Muzzle_data[Muzzle_queue_index].segnum = segnum;
 	Muzzle_data[Muzzle_queue_index].pos = *pos;
 	Muzzle_queue_index++;
@@ -333,7 +334,11 @@ int Laser_create_new( vms_vector * direction, vms_vector * position, int segnum,
 		(!is_observer() || !PlayerCfg.ObsHideEnergyWeaponMuzzle[get_observer_game_mode()] || weapon_type == VULCAN_ID || Weapon_info[weapon_type].damage_radius)) {
 		// Muzzle flash
 		if (Weapon_info[obj->id].flash_vclip > -1 )
+		{
+			Explosion_muzzle = obj->id + 1; // fireball.c: no sparks from it, except the Vulcan's
 			object_create_muzzle_flash( obj->segnum, &obj->pos, Weapon_info[obj->id].flash_size, Weapon_info[obj->id].flash_vclip );
+			Explosion_muzzle = 0;
+		}
 	}
 
 //	Re-enable, 09/09/94:
@@ -975,7 +980,17 @@ void Laser_do_weapon_sequence(object *obj, int doHomerFrame, fix idealHomerFrame
 		p[0] = f2fl(obj->pos.x - fixmul(obj->orient.fvec.x, back));
 		p[1] = f2fl(obj->pos.y - fixmul(obj->orient.fvec.y, back));
 		p[2] = f2fl(obj->pos.z - fixmul(obj->orient.fvec.z, back));
-		ogl_particles_missile(obj-Objects, obj->signature, p, f2fl(obj->size));
+		// each missile's own trail colour (D3 style); others stay grey
+		static const struct { int id; float c[3]; } trail_tints[] = {
+			{ CONCUSSION_ID, { 1.0f, 0.70f, 0.28f } }, { HOMING_ID, { 0.30f, 0.62f, 1.0f } },
+			{ SMART_ID, { 0.55f, 1.0f, 0.25f } }, { MEGA_ID, { 1.0f, 0.35f, 0.22f } },
+		};
+		const float *tint = NULL;
+		int ti;
+		for (ti = 0; ti < (int)(sizeof(trail_tints) / sizeof(trail_tints[0])); ti++)
+			if (trail_tints[ti].id == obj->id)
+				tint = trail_tints[ti].c;
+		ogl_particles_missile(obj-Objects, obj->signature, p, f2fl(obj->size), tint);
 	}
 #endif
 

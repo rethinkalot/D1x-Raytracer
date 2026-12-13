@@ -292,7 +292,7 @@ int ReadConfigFile()
 			else if (!strcmp(token, BorderlessWindowStr))
 				GameCfg.BorderlessWindow = strtol(value, NULL, 10);
 			else if (!strcmp(token, GamePortStr))
-				GameCfg.GamePort = strtol(value, NULL, 10);
+				GameCfg.GamePort = strtol(value, NULL, 10); // an old GamePort= line is read and ignored; it is no longer saved (use -udp_gameport in d1x.ini)
 			else if (!strcmp(token, ResCustomStr))
 				GameCfg.ResCustom = strtol(value, NULL, 10);
 			else if (!strcmp(token, ResFilterStr))
@@ -366,7 +366,6 @@ int WriteConfigFile()
 	PHYSFSX_printf(infile, "%s=%i\n", FPSIndicatorStr, GameCfg.FPSIndicator);
 	PHYSFSX_printf(infile, "%s=%i\n", GrabinputStr, GameCfg.Grabinput);
 	PHYSFSX_printf(infile, "%s=%i\n", BorderlessWindowStr, GameCfg.BorderlessWindow);
-	PHYSFSX_printf(infile, "%s=%i\n", GamePortStr, GameCfg.GamePort);
 	PHYSFSX_printf(infile, "%s=%i\n", HdrStr, GameCfg.Hdr);
 	PHYSFSX_printf(infile, "%s=%i\n", EnhancedExplosionsStr, GameCfg.EnhancedExplosions);
 	PHYSFSX_printf(infile, "%s=%i\n", ResCustomStr, GameCfg.ResCustom);

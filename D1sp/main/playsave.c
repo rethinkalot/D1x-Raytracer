@@ -27,6 +27,8 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 #include "gameseq.h"
 #include "player.h"
 #include "playsave.h"
+#include "key.h"
+#include "kconfig.h"
 #include "joy.h"
 #include "digi.h"
 #include "newmenu.h"
@@ -74,6 +76,13 @@ int new_player_config()
     for (device = 0; device < NUM_OBSERVER_BINDING_TYPES; device++)
         for (binding = 0; binding < NUM_OBSERVER_BINDING_SLOTS; binding++)
             PlayerCfg.ObserverControlSettings[device][binding] = 255;
+    // demo playback keys (Controls > Observer controls), until the pilot changes them: Space plays / pauses, Left and
+    // Right step a frame (hold Shift with them to rewind / fast forward)
+    PlayerCfg.ObserverControlSettings[0][(OBSERVER_CONTROL_DEMO_PLAY - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION] = KEY_SPACEBAR;
+    PlayerCfg.ObserverControlSettings[0][(OBSERVER_CONTROL_DEMO_FF - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION] = KEY_RIGHT;
+    PlayerCfg.ObserverControlSettings[0][(OBSERVER_CONTROL_DEMO_RW - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION] = KEY_LEFT;
+    PlayerCfg.ObserverControlSettings[0][(OBSERVER_CONTROL_DEMO_MODIFIER - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION] = KEY_LSHIFT;
+    PlayerCfg.ObserverControlSettings[0][(OBSERVER_CONTROL_DEMO_MODIFIER - 1) * NUM_OBSERVER_BINDINGS_PER_ACTION + 1] = KEY_RSHIFT;
     memcpy(PlayerCfg.KeySettingsD1X, DefaultKeySettingsD1X, sizeof(DefaultKeySettingsD1X));
     kc_set_controls();
 
@@ -1590,6 +1599,14 @@ int read_netgame_settings_file(const char *filename, netgame_info *ng, int no_na
             	ng->AllowEnhancedTurning = strtol(value, NULL, 10);
             else if (!strcmp(token, "EnhancedTurningMax"))
             	ng->EnhancedTurningMax = strtol(value, NULL, 10);
+            else if (!strcmp(token, "LimitProxDup"))
+                ng->LimitProxDup = strtol(value, NULL, 10);
+            else if (!strcmp(token, "ReducedGauss"))
+                ng->ReducedGauss = strtol(value, NULL, 10);
+            else if (!strcmp(token, "AllowParticles"))
+                ng->AllowParticles = strtol(value, NULL, 10);
+            else if (!strcmp(token, "AllowCustomTextures"))
+                ng->AllowCustomTextures = strtol(value, NULL, 10);
             else if (!strcmp(token, "ReducedFlash"))
                 ng->ReducedFlash = strtol(value, NULL, 10);
 #ifdef USE_TRACKER
@@ -1664,6 +1681,10 @@ int write_netgame_settings_file(const char *filename, netgame_info *ng, int no_n
     PHYSFSX_printf(file, "AllowShieldEffects=%i\n", ng->AllowShieldEffects);
     PHYSFSX_printf(file, "AllowEnhancedTurning=%i\n", ng->AllowEnhancedTurning);
     PHYSFSX_printf(file, "EnhancedTurningMax=%i\n", ng->EnhancedTurningMax);
+    PHYSFSX_printf(file, "LimitProxDup=%i\n", ng->LimitProxDup);
+    PHYSFSX_printf(file, "ReducedGauss=%i\n", ng->ReducedGauss);
+    PHYSFSX_printf(file, "AllowParticles=%i\n", ng->AllowParticles);
+    PHYSFSX_printf(file, "AllowCustomTextures=%i\n", ng->AllowCustomTextures);
     PHYSFSX_printf(file, "ReducedFlash=%i\n", ng->ReducedFlash);
 #ifdef USE_TRACKER
     PHYSFSX_printf(file, "Tracker=%i\n", ng->Tracker);
